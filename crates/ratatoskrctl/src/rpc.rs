@@ -8,8 +8,11 @@ use std::time::Duration;
 
 use serde_json::{Value, json};
 
+use ratatoskr_core::actions::{self, Http, Message};
+use ratatoskr_core::apps;
 use ratatoskr_core::config::{self, Config};
 use ratatoskr_core::ctl::{self, Request};
+use ratatoskr_core::notice;
 use ratatoskr_core::paths::Paths;
 use ratatoskr_core::state::State;
 use ratatoskr_core::template::{self, Context};
@@ -145,6 +148,8 @@ fn handle(paths: &Paths, target: &str, input: &Value) -> Result<Value, String> {
             crate::ssh::trust(paths, text(input, "target")?, port.as_deref()).map(|l| json!({"lines": l}))
         }
         "import_lucky" => crate::lucky::import(paths, input),
+        "test_channel" => test_channel(paths, text(input, "channel")?),
+        "app_check" => app_check(paths, text(input, "app")?),
         "ui" => set_ui(input),
         _ => Err(format!("未知请求 {target}")),
     }
@@ -195,9 +200,19 @@ fn load(paths: &Paths) -> Result<Value, String> {
         "wan": router::wan_interface(&runner, &cfg.general.wan_interface),
         "ssh_pubkey": pubkey,
         "ui": {"lang": dbus_get(&runner, "ratatoskr_ui_lang"), "mode": dbus_get(&runner, "ratatoskr_ui_mode")},
+        "lan_ip": router::nvram(&runner, "lan_ipaddr"),
         "defaults": {
             "stun_servers": config::DEFAULT_STUN_SERVERS,
             "keepalive_hosts": config::DEFAULT_KEEPALIVE_HOSTS,
+            "templates": notice::KINDS.iter().map(|k| {
+                let (title, body) = notice::default_template(*k);
+                (k.as_str().to_owned(), json!({"title": title, "body": body}))
+            }).collect::<serde_json::Map<String, Value>>(),
+            "app_interval": {
+                "qbittorrent": config::AppKind::default_interval("qbittorrent"),
+                "plex": config::AppKind::default_interval("plex"),
+                "downloadstation": config::AppKind::default_interval("downloadstation"),
+            },
         },
         "template_vars": {
             "notify": vars(Context::Notify),
@@ -230,6 +245,49 @@ fn save(paths: &Paths, input: &Value) -> Result<Value, String> {
         Err(e) => json!(e),
     };
     Ok(json!({"saved": true, "reloaded": reloaded}))
+}
+
+/// Sends a test message through one saved channel.
+fn test_channel(paths: &Paths, id: &str) -> Result<Value, String> {
+    let cfg = Config::load(&paths.config())?;
+    let ch = cfg.channel(id).ok_or("渠道不存在")?;
+    let mut vars = template::Vars::default();
+    vars.set("time", ratatoskr_core::time::rfc3339(ratatoskr_core::time::now()));
+    let msg = Message {
+        title: "Ratatoskr 测试通知".into(),
+        body: format!(
+            "渠道「{}」可以收到通知。",
+            if ch.name.is_empty() { &ch.id } else { &ch.name }
+        ),
+        data: json!({"event": "test", "time": vars.get("time")}),
+        vars,
+    };
+    let secrets = config::secret_values(&cfg);
+    actions::send(&Http::new(), &ch.kind, &msg, Duration::from_secs(20))
+        .map(|m| json!({"message": m}))
+        .map_err(|e| config::scrub(&e, &secrets))
+}
+
+/// Read-only check of one saved app connection. A passing auth step
+/// resumes a paused connection.
+fn app_check(paths: &Paths, id: &str) -> Result<Value, String> {
+    let cfg = Config::load(&paths.config())?;
+    let app = cfg.app(id).ok_or("连接不存在")?;
+    let mut check = apps::check(&Http::new(), app, Duration::from_secs(10));
+    if check.auth_ok() {
+        check.resumed = ctl::call(paths, &Request::Resume { app: id.to_owned() }, Duration::from_secs(5))
+            .ok()
+            .flatten()
+            .is_some_and(|v| v["resumed"] == Value::Bool(true));
+    }
+    // Only messages can carry text from the app or the transport.
+    let secrets = config::secret_values(&cfg);
+    for v in check.items.iter_mut().flat_map(|i| i.params.values_mut()) {
+        if let Value::String(text) = v {
+            *text = config::scrub(text, &secrets);
+        }
+    }
+    serde_json::to_value(check).map_err(|e| e.to_string())
 }
 
 fn nat_check(paths: &Paths, input: &Value) -> Result<Value, String> {

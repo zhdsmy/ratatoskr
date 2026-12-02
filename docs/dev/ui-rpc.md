@@ -60,9 +60,11 @@
 | `ssh_import` | s | `{"key": 私钥文本}` | `{"pubkey": string}` |
 | `ssh_trust` | a | `{"target": "user@host", "port": n}`（`port` 可省略，默认 22） | `{"lines": [string]}`（含主机密钥指纹） |
 | `import_lucky` | a | `{"url": string, "token": string}` 或 `{"json": 导出文本}` | `{"imported": [规则 id], "skipped": [{"name", "reason"}]}` |
+| `test_channel` | a | `{"channel": id}` | `{"message": string}`，用已保存的配置发一条测试通知 |
+| `app_check` | a | `{"app": id}` | `AppCheck`，见下文。只读，用已保存的配置 |
 | `ui` | s | `{"lang": "zh-CN" \| "en", "mode": "dark" \| "light" \| "system"}` | 同输入 |
 
-`probe`、`resync`、`fw_apply` 需要守护进程在运行，否则返回错误「守护进程未运行」。`test_action` 只读取已保存的配置：页面在测试前先保存。
+`probe`、`resync`、`fw_apply` 需要守护进程在运行，否则返回错误「守护进程未运行」。`test_action`、`test_channel`、`app_check` 只读取已保存的配置：页面在测试前先保存。
 
 ### `load`
 
@@ -76,10 +78,18 @@
   "wan": "ppp0",
   "ssh_pubkey": "ssh-ed25519 AAAA… ratatoskr@…" | null,
   "ui": {"lang": "" | "zh-CN" | "en", "mode": "" | "dark" | "light" | "system"},
-  "defaults": {"stun_servers": [...], "keepalive_hosts": [...]},
+  "lan_ip": "192.168.1.1" | "",
+  "defaults": {
+    "stun_servers": [...],
+    "keepalive_hosts": [...],
+    "templates": {"update": {"title", "body"}, "failure": {…}, "down": {…}, "up": {…}},
+    "app_interval": {"qbittorrent": 600, "plex": 600, "downloadstation": 1800}
+  },
   "template_vars": {"notify": [...], "url": [...], "text": [...], "shell": [...]}
 }
 ```
+
+`lan_ip` 是路由器的局域网地址（nvram `lan_ipaddr`），引导文字用它。`defaults.templates` 是内置模板：配置里的模板为空时用它们，页面用它们做占位和「恢复默认」。
 
 `ui` 为空字符串表示用户还没选过：语言默认 zh-CN，外观默认跟随系统。`running` 表示守护进程在控制套接字上应答了 `status`。
 
@@ -89,6 +99,7 @@
 
 - `channels/<渠道 id>/key`（Bark）、`channels/<id>/token`（Telegram）、`channels/<id>/url`（Webhook）
 - `channels/<id>/headers/<头名称>`，只限 `secret: true` 的头
+- `apps/<连接 id>/password`（qBittorrent、Download Station）、`apps/<连接 id>/token`（Plex）
 - `rules/<规则 id>/actions/<动作 id>/token`（Gist）
 - `rules/<规则 id>/actions/<动作 id>/headers/<头名称>`（HTTP 动作里 `secret: true` 的头）
 
@@ -97,13 +108,18 @@
 - 已保存的秘密字段显示为空的密码框，占位文字写「已保存，留空则不变」。
 - 用户输入新值就提交新值。留空提交时，后端保留旧值。
 - 用户点「清除」时，把路径加入 `clear`，并提交空值。
-- 改了渠道 id、规则 id、动作 id 或头名称后，路径变了，旧值不会跟过去：页面提示需要重新输入。
+- 改了渠道 id、连接 id、规则 id、动作 id 或头名称后，路径变了，旧值不会跟过去：页面提示需要重新输入。
 
 ## 5. 校验结果
 
 `Issue` 是 `{"path": "rules.0.local_port", "code": "invalid_port"}`。路径用 `.` 分隔，数组用下标。代码：
 
-`unsupported_schema` `required` `invalid_id` `duplicate_id` `duplicate_port` `invalid_name` `invalid_port` `invalid_interface` `invalid_server` `invalid_url` `invalid_lan_ip` `invalid_value` `invalid_template` `out_of_range` `too_long` `too_many` `unknown_channel`
+`unsupported_schema` `required` `invalid_id` `duplicate_id` `duplicate_port` `invalid_name` `invalid_port` `invalid_interface` `invalid_server` `invalid_url` `invalid_lan_ip` `invalid_value` `invalid_template` `out_of_range` `too_long` `too_many` `unknown_channel` `unknown_app` `app_mode` `app_in_use` `port_sync_required`
+
+- `unknown_app`：`app` 动作引用的连接不存在。
+- `app_mode`：规则的 DNAT 模式不适合这个连接（路径是 `rules.N.dnat.mode`）。监听类（qBittorrent、Download Station）要 `follow`，发布类（Plex）要 `fixed`。
+- `app_in_use`：这个连接已经被另一条启用的规则使用（路径是 `rules.N.actions.M.app`）。
+- `port_sync_required`：监听类连接的 `app` 动作必须打开「端口同步」。
 
 页面在对应字段下显示翻译后的说明。找不到对应字段时，在保存按钮旁列出路径和说明。
 
@@ -111,7 +127,7 @@
 
 动作文本用 `{{name}}` 引用变量。各处可用的变量见 `load.template_vars`：
 
-- `notify`：通知标题和正文
+- `notify`：通知标题和正文、Bark `copy`、Webhook 正文（Webhook 正文里的值按 JSON 字符串转义）。另有 `{{headline}}`（事件的一句话说明）、`{{note}}`（规则备注）、`{{down_for}}`（中断时长）、`{{error}}`（STUN 错误）。一行里的变量全部为空时，这一行不发送
 - `url`：HTTP 动作的 URL，值会做百分号编码
 - `text`：请求体、头的值、Gist 内容、Webhook 正文
 - `shell`：SSH 命令，只含校验过的地址、端口和 ID
@@ -128,3 +144,91 @@
 | `Check` `NatReport` | `crates/ratatoskr-core/src/diag.rs` |
 | 目标分发 | `crates/ratatoskrctl/src/rpc.rs` |
 | 桥接脚本 | `plugin/ratatoskr/scripts/ratatoskr_config.sh` |
+
+## 8. 二期新增结构
+
+### 配置
+
+```json
+{
+  "notify": {
+    "channels": ["bark"],
+    "update": true, "failure": true, "down": true, "up": true,
+    "down_after": 300,
+    "templates": {
+      "update": {"title": "", "body": ""},
+      "failure": {"title": "", "body": ""},
+      "down": {"title": "", "body": ""},
+      "up": {"title": "", "body": ""}
+    }
+  },
+  "channels": [{"id": "bark", "type": "bark", "…": "…", "copy": "", "icon": ""}],
+  "apps": [
+    {"id": "qb", "name": "qBittorrent", "type": "qbittorrent", "url": "http://192.168.1.10:8080", "username": "admin", "password": "", "interval": 600},
+    {"id": "plex", "name": "Plex", "type": "plex", "url": "http://192.168.1.10:32400", "token": "", "interval": 600},
+    {"id": "ds", "name": "Download Station", "type": "downloadstation", "url": "https://192.168.1.10:5001", "username": "ratatoskr", "password": "", "tls_name": "", "fingerprint": "", "interval": 1800}
+  ],
+  "rules": [{
+    "…": "…",
+    "note": "",
+    "notify": true,
+    "actions": [{"id": "sync", "name": "同步端口", "type": "app", "app": "qb", "port_sync": true, "stop_on_failure": true}]
+  }]
+}
+```
+
+- `notify.channels` 为空表示不发全局通知。`down_after` 是秒数，60 到 86400。模板为空时用 `load.defaults.templates`。
+- 规则 `notify: false` 表示这条规则不发全局通知。`note` 最多 200 个字符，不能含控制字符。
+- Bark `copy` 是模板，留空时为公网地址；`icon` 是图标 URL，可以留空。
+- 连接 `url` 只写协议、主机和端口。`username` 留空的 qBittorrent 连接按白名单方式访问。Plex `token` 可以留空。`interval` 是对账间隔（秒），0 表示关闭，否则 60 到 86400。
+- Download Station 的证书：`tls_name` 按内置根证书校验，可以和 `url` 的主机不同；`fingerprint` 是服务器公钥（SPKI）SHA-256 的 64 位小写十六进制，填了就只认这个公钥。两个都空、`url` 又是 IP 时，HTTPS 连接会失败，「检查连接」返回公钥指纹供用户确认。`http://` 不校验证书。
+
+### 状态
+
+`Status` 增加：
+
+```json
+{
+  "apps": [{"id": "qb", "paused": false, "reason": "", "since": 0, "checked": 1767225600, "port": 40001, "error": ""}],
+  "notify": {"time": 1767225600, "ok": true, "message": "Bark 已接受"}
+}
+```
+
+- `paused` 为 true 时，连接因认证失败暂停，`reason` 是中文原因，`since` 是暂停时间。「检查连接」认证通过或修改连接后恢复。
+- `checked`、`port`、`error` 是最近一次对账的时间、读到的端口和中文错误（`port` 可能是 `null`）。
+- `notify` 是最近一次全局通知的结果；还没发过时是 `null`。
+
+`RuleStatus` 增加 `down_since`：STUN 连续失败的开始时间，0 表示没有中断。
+
+`EventRecord` 增加 `notice`：全局通知的处理结果（中文），例如「已通知」「同一失败已通知过」「离线类失败，重试仍失败才通知」，没有全局通知时为空。事件类型增加 `retry`（失败后的自动重试）和 `drift`（对账发现端口不一致）。
+
+`ActionResult` 增加 `class`：失败分类，`offline`、`auth`、`mismatch`、`setup` 或空。
+
+### `app_check`
+
+```json
+{
+  "items": [
+    {"key": "reach", "status": "ok", "code": "ok", "params": {}},
+    {"key": "tls", "status": "fail", "code": "untrusted", "params": {"spki": "…64 位十六进制…"}},
+    {"key": "auth", "status": "skip", "code": "skipped", "params": {}}
+  ],
+  "port": 40001,
+  "resumed": false
+}
+```
+
+`status` 是 `ok`、`warn`、`fail` 或 `skip`。页面按 `check.<key>.<code>` 翻译，`params` 里的值代入说明文字。`port` 是读到的当前端口，读不到时为 `null`。`resumed` 为 true 表示这次检查让暂停的连接恢复了。
+
+| key | code |
+|---|---|
+| `reach` | `ok`；`refused` `timeout` `dns` `error`（`params.message`）`http_status`（`params.status`）`bad_response` |
+| `tls` | `public`（`params.name`）`pinned`；`untrusted`（`params.spki`）`pin_mismatch`（`params.spki`）；`plain_http`（status 为 `warn`） |
+| `auth` | `login` `whitelist` `token` `allowed_network`；`bad_credentials` `banned` `unauthorized`（`params.status`）`dsm`（`params.code`）；`skipped` |
+| `permission` | `ok`；`not_admin` `forbidden` |
+| `port` | `ok`（`params.port`） |
+| `random_port` | `ok`；`on`（warn） |
+| `upnp` | `ok`；`on`（warn） |
+| `manual_port` | `ok`；`off`（fail） |
+
+前一项失败时，后面依赖它的项是 `skip`。

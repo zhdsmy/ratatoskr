@@ -37,8 +37,9 @@ import type { Action, ActionResult, ActionType, DnatMode, EventRecord, Issue, Pr
 import { ACTION_FIELDS, ActionEditor } from "./ActionEditor";
 
 const RULE_FIELDS =
-  /^(id|name|local_port|interface|stun_servers(\.\d+)?|keepalive_hosts(\.\d+)?|keepalive_interval|probe_interval|timeout|retry_interval|dnat\.(host|port))$/;
-const ACTION_TYPES: ActionType[] = ["notify", "http", "gist", "ssh", "script"];
+  /^(id|name|note|notify|local_port|interface|stun_servers(\.\d+)?|keepalive_hosts(\.\d+)?|keepalive_interval|probe_interval|timeout|retry_interval|dnat\.(mode|host|port))$/;
+const ADVANCED_FIELDS = /^(id|keepalive_interval|probe_interval|timeout|retry_interval)$/;
+const ACTION_TYPES: ActionType[] = ["app", "notify", "http", "gist", "ssh", "script"];
 
 /** Does the rule editor show this issue (path relative to `rules.<i>`)? */
 export function ruleClaims(rest: string): boolean {
@@ -60,6 +61,7 @@ export function RuleEditor({ initial, onClose }: { initial: Rule; onClose: () =>
   const [customServers, setCustomServers] = useState(initial.stun_servers.length > 0);
   const [customHosts, setCustomHosts] = useState(initial.keepalive_hosts.length > 0);
   const [addType, setAddType] = useState<ActionType>("notify");
+  const [advanced, setAdvanced] = useState(false);
   const [tests, setTests] = useState<Record<string, { running: boolean; result?: ActionResult; error?: string }>>({});
   const [confirm, setConfirm] = useState<Confirm>(null);
   const [resyncId, setResyncId] = useState<string | null>(null);
@@ -153,10 +155,15 @@ export function RuleEditor({ initial, onClose }: { initial: Rule; onClose: () =>
   const probeErr = useIssueTexts(err("probe_interval"));
   const toErr = useIssueTexts(err("timeout"));
   const retryErr = useIssueTexts(err("retry_interval"));
+  const noteErr = useIssueTexts(err("note"));
+  const notifyErr = useIssueTexts(err("notify"));
+  const dModeErr = useIssueTexts(err("dnat.mode"));
   const dHostErr = useIssueTexts(err("dnat.host"));
   const dPortErr = useIssueTexts(err("dnat.port"));
 
   const general = config?.general;
+  // Issues inside the folded section open it.
+  const advancedOpen = advanced || [...map.keys()].some((k) => ADVANCED_FIELDS.test(k));
   const takenIds = (config?.rules ?? []).filter((_, i) => i !== savedIndex).map((r) => r.id);
 
   return (
@@ -186,17 +193,6 @@ export function RuleEditor({ initial, onClose }: { initial: Rule; onClose: () =>
               set(idTouched ? { name } : { name, id: uniqueId(slugify(name), takenIds, "rule") })
             }
           />
-          <TextField
-            label={t("rule.id")}
-            value={draft.id}
-            errors={idErr}
-            mono
-            description={saved ? t("rule.idChangeDesc") : t("field.idDesc")}
-            onChange={(id) => {
-              setIdTouched(true);
-              set({ id });
-            }}
-          />
           <SelectField<Proto>
             label={t("rule.proto")}
             value={draft.proto}
@@ -218,6 +214,23 @@ export function RuleEditor({ initial, onClose }: { initial: Rule; onClose: () =>
             placeholder={t("rule.interfacePlaceholder")}
             description={t("rule.interfaceDesc")}
             onChange={(v) => set({ interface: v.trim() })}
+          />
+          <SelectField<"inherit" | "off">
+            label={t("rule.notify")}
+            value={draft.notify ? "inherit" : "off"}
+            items={{ inherit: t("rule.notify.inherit"), off: t("rule.notify.off") }}
+            errors={notifyErr}
+            description={t("rule.notifyDesc")}
+            onChange={(v) => set({ notify: v === "inherit" })}
+          />
+          <TextField
+            label={t("rule.note")}
+            className="@md:col-span-2"
+            value={draft.note}
+            errors={noteErr}
+            placeholder={t("rule.notePlaceholder")}
+            description={t("rule.noteDesc", { n: [...draft.note].length })}
+            onChange={(note) => set({ note: note.replace(/[\u0000-\u001f\u007f]/g, "") })}
           />
         </div>
         <SwitchRow
@@ -279,36 +292,6 @@ export function RuleEditor({ initial, onClose }: { initial: Rule; onClose: () =>
               )}
             </>
           )}
-          <div className="grid gap-4 @md:grid-cols-2">
-            <NumberField
-              label={t("rule.keepaliveInterval")}
-              value={draft.keepalive_interval}
-              errors={kaErr}
-              description={t(draft.proto === "tcp" ? "rule.keepaliveIntervalTcp" : "rule.keepaliveIntervalUdp")}
-              onChange={(keepalive_interval) => set({ keepalive_interval })}
-            />
-            <NumberField
-              label={t("rule.probeInterval")}
-              value={draft.probe_interval}
-              errors={probeErr}
-              description={t("rule.probeIntervalDesc")}
-              onChange={(probe_interval) => set({ probe_interval })}
-            />
-            <NumberField
-              label={t("rule.timeout")}
-              value={draft.timeout}
-              errors={toErr}
-              description={t("rule.timeoutDesc")}
-              onChange={(timeout) => set({ timeout })}
-            />
-            <NumberField
-              label={t("rule.retryInterval")}
-              value={draft.retry_interval}
-              errors={retryErr}
-              description={t("rule.retryIntervalDesc")}
-              onChange={(retry_interval) => set({ retry_interval })}
-            />
-          </div>
         </div>
       </SectionCard>
 
@@ -322,6 +305,7 @@ export function RuleEditor({ initial, onClose }: { initial: Rule; onClose: () =>
               fixed: t("rule.dnat.fixed"),
               follow: t("rule.dnat.follow"),
             }}
+            errors={dModeErr}
             onChange={(mode) => set({ dnat: { ...draft.dnat, mode } })}
           />
           {draft.dnat.mode !== "none" && (
@@ -362,7 +346,8 @@ export function RuleEditor({ initial, onClose }: { initial: Rule; onClose: () =>
               size="sm"
               variant="secondary"
               onClick={() => {
-                const a = newAction(addType, draft.actions.map((x) => x.id), config?.channels[0]?.id ?? "");
+                const ref = addType === "app" ? config?.apps[0]?.id : config?.channels[0]?.id;
+                const a = newAction(addType, draft.actions.map((x) => x.id), ref ?? "");
                 set({ actions: [...draft.actions, a] });
                 setOpen((o) => new Set([...o, a.$key!]));
               }}
@@ -504,6 +489,60 @@ export function RuleEditor({ initial, onClose }: { initial: Rule; onClose: () =>
               );
             })}
           </ol>
+        )}
+      </SectionCard>
+
+      <SectionCard
+        title={t("rule.advanced")}
+        description={t("rule.advancedDesc")}
+        action={
+          <Button size="sm" variant="secondary" aria-expanded={advancedOpen} onClick={() => setAdvanced(!advancedOpen)}>
+            {advancedOpen ? t("common.collapse") : t("common.expand")}
+          </Button>
+        }
+      >
+        {advancedOpen && (
+          <div className="grid gap-4 @md:grid-cols-2">
+            <TextField
+              label={t("rule.id")}
+              value={draft.id}
+              errors={idErr}
+              mono
+              description={saved ? t("rule.idChangeDesc") : t("field.idDesc")}
+              onChange={(id) => {
+                setIdTouched(true);
+                set({ id });
+              }}
+            />
+            <NumberField
+              label={t("rule.keepaliveInterval")}
+              value={draft.keepalive_interval}
+              errors={kaErr}
+              description={t(draft.proto === "tcp" ? "rule.keepaliveIntervalTcp" : "rule.keepaliveIntervalUdp")}
+              onChange={(keepalive_interval) => set({ keepalive_interval })}
+            />
+            <NumberField
+              label={t("rule.probeInterval")}
+              value={draft.probe_interval}
+              errors={probeErr}
+              description={t("rule.probeIntervalDesc")}
+              onChange={(probe_interval) => set({ probe_interval })}
+            />
+            <NumberField
+              label={t("rule.timeout")}
+              value={draft.timeout}
+              errors={toErr}
+              description={t("rule.timeoutDesc")}
+              onChange={(timeout) => set({ timeout })}
+            />
+            <NumberField
+              label={t("rule.retryInterval")}
+              value={draft.retry_interval}
+              errors={retryErr}
+              description={t("rule.retryIntervalDesc")}
+              onChange={(retry_interval) => set({ retry_interval })}
+            />
+          </div>
         )}
       </SectionCard>
 

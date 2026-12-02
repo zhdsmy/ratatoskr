@@ -175,7 +175,7 @@ export function RulesPage() {
 
   useEffect(() => {
     if (!editRequest || !config) return;
-    const rule = config.rules.find((r) => r.id === editRequest.id);
+    const rule = editRequest.draft ?? config.rules.find((r) => r.id === editRequest.id);
     if (rule) setEditing(rule);
     // Only a new request opens the editor, not every config reload.
     // eslint-disable-next-line react-hooks/exhaustive-deps

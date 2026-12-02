@@ -1,8 +1,10 @@
 //! The configuration file `config.json` (schema 1): global settings,
-//! notification channels and rules with their actions.
+//! global notifications, notification channels, app connections and rules
+//! with their actions. Phase-2 fields are additive with defaults, so a
+//! phase-1 file still loads as schema 1.
 //!
 //! Secrets (Bark key, Telegram token, webhook URL, gist token, headers
-//! marked secret) live only here. The page gets a copy with every secret
+//! marked secret, app passwords and tokens) live only here. The page gets a copy with every secret
 //! blanked plus the list of secret paths that are set; on save, a blank
 //! secret keeps the stored value unless its path is in `clear`.
 
@@ -35,7 +37,11 @@ pub struct Config {
     #[serde(default)]
     pub general: General,
     #[serde(default)]
+    pub notify: Notify,
+    #[serde(default)]
     pub channels: Vec<Channel>,
+    #[serde(default)]
+    pub apps: Vec<App>,
     #[serde(default)]
     pub rules: Vec<Rule>,
 }
@@ -45,10 +51,180 @@ impl Default for Config {
         Self {
             schema: SCHEMA,
             general: General::default(),
+            notify: Notify::default(),
             channels: Vec::new(),
+            apps: Vec::new(),
             rules: Vec::new(),
         }
     }
+}
+
+/// Global notifications: which channels get them and for which events.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Notify {
+    /// Channel IDs; empty: no global notifications.
+    pub channels: Vec<String>,
+    /// Every action succeeded.
+    pub update: bool,
+    /// An action or the DNAT switch failed.
+    pub failure: bool,
+    /// No mapping for `down_after` seconds.
+    pub down: bool,
+    /// A mapping again after a `down` notification.
+    pub up: bool,
+    pub down_after: u32,
+    pub templates: Templates,
+}
+
+impl Default for Notify {
+    fn default() -> Self {
+        Self {
+            channels: Vec::new(),
+            update: true,
+            failure: true,
+            down: true,
+            up: true,
+            down_after: 300,
+            templates: Templates::default(),
+        }
+    }
+}
+
+/// One template per event; empty fields use the built-in text.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Templates {
+    pub update: Template,
+    pub failure: Template,
+    pub down: Template,
+    pub up: Template,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Template {
+    pub title: String,
+    pub body: String,
+}
+
+/// A connection to a downstream app whose port follows the mapping.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct App {
+    pub id: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(flatten)]
+    pub kind: AppKind,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "lowercase")]
+pub enum AppKind {
+    Qbittorrent {
+        /// `http(s)://host:port` of the WebUI.
+        url: String,
+        /// Empty: the router is in the WebUI auth whitelist.
+        #[serde(default)]
+        username: String,
+        #[serde(default)]
+        password: String,
+        #[serde(default = "interval_short")]
+        interval: u32,
+    },
+    Plex {
+        url: String,
+        /// Optional: the router may be in `allowedNetworks` instead.
+        #[serde(default)]
+        token: String,
+        #[serde(default = "interval_short")]
+        interval: u32,
+    },
+    Downloadstation {
+        /// DSM `http(s)://host:port`.
+        url: String,
+        #[serde(default)]
+        username: String,
+        #[serde(default)]
+        password: String,
+        /// HTTPS: verify the certificate for this name with the bundled roots.
+        #[serde(default)]
+        tls_name: String,
+        /// HTTPS: accept only this SPKI SHA-256 (64 lowercase hex digits).
+        #[serde(default)]
+        fingerprint: String,
+        #[serde(default = "interval_long")]
+        interval: u32,
+    },
+}
+
+const fn interval_short() -> u32 {
+    600
+}
+const fn interval_long() -> u32 {
+    1800
+}
+
+impl AppKind {
+    #[must_use]
+    pub const fn type_name(&self) -> &'static str {
+        match self {
+            Self::Qbittorrent { .. } => "qbittorrent",
+            Self::Plex { .. } => "plex",
+            Self::Downloadstation { .. } => "downloadstation",
+        }
+    }
+
+    /// Default reconciliation interval per type, for the page.
+    #[must_use]
+    pub const fn default_interval(type_name: &str) -> u32 {
+        match type_name.as_bytes() {
+            b"downloadstation" => interval_long(),
+            _ => interval_short(),
+        }
+    }
+
+    /// Does the app listen on the public port itself (so the rule must
+    /// `follow`)? Otherwise it only publishes it (the rule is `fixed`).
+    #[must_use]
+    pub const fn listens(&self) -> bool {
+        !matches!(self, Self::Plex { .. })
+    }
+
+    #[must_use]
+    pub fn url(&self) -> &str {
+        match self {
+            Self::Qbittorrent { url, .. } | Self::Plex { url, .. } | Self::Downloadstation { url, .. } => url,
+        }
+    }
+
+    /// Reconciliation interval in seconds; 0 is off.
+    #[must_use]
+    pub const fn interval(&self) -> u32 {
+        match self {
+            Self::Qbittorrent { interval, .. }
+            | Self::Plex { interval, .. }
+            | Self::Downloadstation { interval, .. } => *interval,
+        }
+    }
+}
+
+/// `http(s)://host[:port][/]`, split. The port defaults by scheme.
+#[must_use]
+pub fn parse_base_url(url: &str) -> Option<(bool, String, u16)> {
+    let (https, rest) = if let Some(r) = url.strip_prefix("https://") {
+        (true, r)
+    } else {
+        (false, url.strip_prefix("http://")?)
+    };
+    let rest = rest.strip_suffix('/').unwrap_or(rest);
+    let (host, port) = match rest.rsplit_once(':') {
+        Some((h, p)) => (h, p.parse::<u16>().ok().filter(|p| *p != 0)?),
+        None => (rest, if https { 443 } else { 80 }),
+    };
+    valid_hostname(host)
+        .then(|| (https, host.to_owned(), port))
+        .filter(|_| !host.is_empty())
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -105,6 +281,12 @@ pub enum ChannelKind {
         /// `active`, `timeSensitive`, `passive` or empty.
         #[serde(default)]
         level: String,
+        /// Template for the text the push copies; empty: the public address.
+        #[serde(default)]
+        copy: String,
+        /// Icon URL; empty: none.
+        #[serde(default)]
+        icon: String,
     },
     Telegram {
         #[serde(default = "default_telegram_api")]
@@ -208,6 +390,12 @@ pub struct Rule {
     pub dnat: Dnat,
     #[serde(default)]
     pub actions: Vec<Action>,
+    /// A reminder sent with notifications (`{{note}}`).
+    #[serde(default)]
+    pub note: String,
+    /// Global notifications for this rule (false: off).
+    #[serde(default = "yes")]
+    pub notify: bool,
 }
 
 const fn default_keepalive() -> u32 {
@@ -310,6 +498,10 @@ pub enum ActionKind {
     Script {
         script: String,
     },
+    /// Sets an app's port through a connection in `apps`.
+    App {
+        app: String,
+    },
 }
 
 fn default_get() -> String {
@@ -331,6 +523,7 @@ impl ActionKind {
             Self::Gist { .. } => "gist",
             Self::Ssh { .. } => "ssh",
             Self::Script { .. } => "script",
+            Self::App { .. } => "app",
         }
     }
 }
@@ -392,6 +585,11 @@ impl Config {
     pub fn channel(&self, id: &str) -> Option<&Channel> {
         self.channels.iter().find(|c| c.id == id)
     }
+
+    #[must_use]
+    pub fn app(&self, id: &str) -> Option<&App> {
+        self.apps.iter().find(|a| a.id == id)
+    }
 }
 
 /// One problem found by [`validate`]: a path into the config and a code the
@@ -449,6 +647,7 @@ pub fn validate(cfg: &Config) -> Vec<Issue> {
         v.push("schema", "unsupported_schema");
     }
     general(&mut v, &cfg.general);
+    notify(&mut v, cfg);
     let mut ids = HashSet::new();
     for (i, ch) in cfg.channels.iter().enumerate() {
         let p = format!("channels.{i}");
@@ -462,6 +661,20 @@ pub fn validate(cfg: &Config) -> Vec<Issue> {
         }
         channel(&mut v, &p, &ch.kind);
     }
+    let mut app_ids = HashSet::new();
+    for (i, app) in cfg.apps.iter().enumerate() {
+        let p = format!("apps.{i}");
+        if !valid_id(&app.id) {
+            v.push(&format!("{p}.id"), "invalid_id");
+        } else if !app_ids.insert(app.id.as_str()) {
+            v.push(&format!("{p}.id"), "duplicate_id");
+        }
+        if !valid_name(&app.name) {
+            v.push(&format!("{p}.name"), "invalid_name");
+        }
+        self::app(&mut v, &p, &app.kind);
+    }
+    let mut app_users: BTreeMap<&str, usize> = BTreeMap::new();
     let mut rule_ids = HashSet::new();
     let mut ports = HashSet::new();
     for (i, rule) in cfg.rules.iter().enumerate() {
@@ -475,8 +688,102 @@ pub fn validate(cfg: &Config) -> Vec<Issue> {
             v.push(&format!("{p}.local_port"), "duplicate_port");
         }
         self::rule(&mut v, &p, rule, cfg);
+        for (j, a) in rule.actions.iter().enumerate() {
+            if let ActionKind::App { app } = &a.kind
+                && rule.enabled
+                && a.enabled
+                && *app_users.entry(app.as_str()).or_insert(i) != i
+            {
+                v.push(&format!("{p}.actions.{j}.app"), "app_in_use");
+            }
+        }
     }
     v.0
+}
+
+fn notify(v: &mut Validator, cfg: &Config) {
+    let n = &cfg.notify;
+    for (i, id) in n.channels.iter().enumerate() {
+        if cfg.channel(id).is_none() {
+            v.push(&format!("notify.channels.{i}"), "unknown_channel");
+        }
+    }
+    if !(60..=86_400).contains(&n.down_after) {
+        v.push("notify.down_after", "out_of_range");
+    }
+    let t = &n.templates;
+    for (name, tpl) in [
+        ("update", &t.update),
+        ("failure", &t.failure),
+        ("down", &t.down),
+        ("up", &t.up),
+    ] {
+        v.template(
+            &format!("notify.templates.{name}.title"),
+            &tpl.title,
+            template::Context::Notify,
+        );
+        v.template(
+            &format!("notify.templates.{name}.body"),
+            &tpl.body,
+            template::Context::Notify,
+        );
+    }
+}
+
+fn app(v: &mut Validator, p: &str, kind: &AppKind) {
+    let Some((https, _, _)) = parse_base_url(kind.url()) else {
+        v.push(&format!("{p}.url"), "invalid_url");
+        return;
+    };
+    let interval = kind.interval();
+    if interval != 0 && !(60..=86_400).contains(&interval) {
+        v.push(&format!("{p}.interval"), "out_of_range");
+    }
+    let plain = |s: &str| s.chars().all(|c| !c.is_control()) && s.len() <= 256;
+    match kind {
+        AppKind::Qbittorrent { username, password, .. } => {
+            if !plain(username) {
+                v.push(&format!("{p}.username"), "invalid_value");
+            }
+            if !username.is_empty() && password.is_empty() {
+                v.push(&format!("{p}.password"), "required");
+            }
+        }
+        AppKind::Plex { token, .. } => {
+            if !token.bytes().all(|b| b.is_ascii_graphic()) {
+                v.push(&format!("{p}.token"), "invalid_value");
+            }
+        }
+        AppKind::Downloadstation {
+            username,
+            password,
+            tls_name,
+            fingerprint,
+            ..
+        } => {
+            if username.is_empty() {
+                v.push(&format!("{p}.username"), "required");
+            } else if !plain(username) {
+                v.push(&format!("{p}.username"), "invalid_value");
+            }
+            if password.is_empty() {
+                v.push(&format!("{p}.password"), "required");
+            }
+            if !tls_name.is_empty() && (!https || !valid_hostname(tls_name) || tls_name.parse::<Ipv4Addr>().is_ok()) {
+                v.push(&format!("{p}.tls_name"), "invalid_value");
+            }
+            if !fingerprint.is_empty()
+                && (!https
+                    || fingerprint.len() != 64
+                    || !fingerprint
+                        .bytes()
+                        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)))
+            {
+                v.push(&format!("{p}.fingerprint"), "invalid_value");
+            }
+        }
+    }
 }
 
 #[derive(Default)]
@@ -528,9 +835,20 @@ fn valid_ifname(s: &str) -> bool {
 
 fn channel(v: &mut Validator, p: &str, kind: &ChannelKind) {
     match kind {
-        ChannelKind::Bark { server, key, level, .. } => {
+        ChannelKind::Bark {
+            server,
+            key,
+            level,
+            copy,
+            icon,
+            ..
+        } => {
             if !valid_url(server) {
                 v.push(&format!("{p}.server"), "invalid_url");
+            }
+            v.template(&format!("{p}.copy"), copy, template::Context::Notify);
+            if !icon.is_empty() && !valid_url(icon) {
+                v.push(&format!("{p}.icon"), "invalid_url");
             }
             if key.is_empty() {
                 v.push(&format!("{p}.key"), "required");
@@ -584,6 +902,11 @@ fn rule(v: &mut Validator, p: &str, rule: &Rule, cfg: &Config) {
     if !valid_name(&rule.name) {
         v.push(&format!("{p}.name"), "invalid_name");
     }
+    if rule.note.chars().count() > 200 {
+        v.push(&format!("{p}.note"), "too_long");
+    } else if rule.note.chars().any(char::is_control) {
+        v.push(&format!("{p}.note"), "invalid_value");
+    }
     if rule.local_port == 0 {
         v.push(&format!("{p}.local_port"), "invalid_port");
     }
@@ -615,6 +938,7 @@ fn rule(v: &mut Validator, p: &str, rule: &Rule, cfg: &Config) {
         }
     }
     let mut ids = HashSet::new();
+    let mut mode_flagged = false;
     for (i, a) in rule.actions.iter().enumerate() {
         let ap = format!("{p}.actions.{i}");
         if !valid_id(&a.id) {
@@ -633,6 +957,22 @@ fn rule(v: &mut Validator, p: &str, rule: &Rule, cfg: &Config) {
         }
         if a.port_sync && matches!(a.kind, ActionKind::Notify { .. }) {
             v.push(&format!("{ap}.port_sync"), "invalid_value");
+        }
+        if let ActionKind::App { app } = &a.kind
+            && let Some(conn) = cfg.app(app)
+        {
+            let want = if conn.kind.listens() {
+                DnatMode::Follow
+            } else {
+                DnatMode::Fixed
+            };
+            if rule.dnat.mode != want && !mode_flagged {
+                v.push(&format!("{p}.dnat.mode"), "app_mode");
+                mode_flagged = true;
+            }
+            if conn.kind.listens() && !a.port_sync {
+                v.push(&format!("{ap}.port_sync"), "port_sync_required");
+            }
         }
         action(v, &ap, &a.kind, cfg);
     }
@@ -712,6 +1052,11 @@ fn action(v: &mut Validator, p: &str, kind: &ActionKind, cfg: &Config) {
                 v.push(&format!("{p}.script"), "too_long");
             }
         }
+        ActionKind::App { app } => {
+            if cfg.app(app).is_none() {
+                v.push(&format!("{p}.app"), "unknown_app");
+            }
+        }
     }
 }
 
@@ -733,6 +1078,15 @@ fn secrets_mut(cfg: &mut Config) -> Vec<(String, &mut String)> {
             }
         }
     }
+    for app in &mut cfg.apps {
+        let base = format!("apps/{}", app.id);
+        match &mut app.kind {
+            AppKind::Qbittorrent { password, .. } | AppKind::Downloadstation { password, .. } => {
+                out.push((format!("{base}/password"), password));
+            }
+            AppKind::Plex { token, .. } => out.push((format!("{base}/token"), token)),
+        }
+    }
     for rule in &mut cfg.rules {
         for a in &mut rule.actions {
             let base = format!("rules/{}/actions/{}", rule.id, a.id);
@@ -743,7 +1097,10 @@ fn secrets_mut(cfg: &mut Config) -> Vec<(String, &mut String)> {
                         out.push((format!("{base}/headers/{}", h.name), &mut h.value));
                     }
                 }
-                ActionKind::Notify { .. } | ActionKind::Ssh { .. } | ActionKind::Script { .. } => {}
+                ActionKind::Notify { .. }
+                | ActionKind::Ssh { .. }
+                | ActionKind::Script { .. }
+                | ActionKind::App { .. } => {}
             }
         }
     }
@@ -862,6 +1219,59 @@ pub(crate) mod tests {
         assert!(codes.contains(&("rules.0.actions.0.channel".into(), "unknown_channel")));
         assert!(codes.contains(&("rules.0.actions.0.title".into(), "invalid_template")));
         assert!(codes.contains(&("rules.1.local_port".into(), "duplicate_port")));
+    }
+
+    #[test]
+    fn app_connections_are_checked_against_their_rules() {
+        let mut cfg: Config = serde_json::from_value(serde_json::json!({
+            "schema": 1,
+            "channels": [{"id": "bark", "type": "bark", "key": "k"}],
+            "notify": {"channels": ["bark", "gone"], "down_after": 30,
+                       "templates": {"down": {"title": "{{nope}}"}}},
+            "apps": [
+                {"id": "qb", "type": "qbittorrent", "url": "http://192.168.77.10:8080", "username": "admin"},
+                {"id": "plex", "type": "plex", "url": "http://192.168.77.10:32400"},
+                {"id": "ds", "type": "downloadstation", "url": "http://192.168.77.10:5000",
+                 "username": "sync", "password": "dspass1", "tls_name": "nas.example.com", "fingerprint": "AB"}
+            ],
+            "rules": [
+                {"id": "bt", "enabled": true, "proto": "tcp", "local_port": 41001,
+                 "dnat": {"mode": "fixed", "host": "192.168.77.10", "port": 6881},
+                 "actions": [{"id": "a", "type": "app", "app": "qb"}]},
+                {"id": "bt2", "enabled": true, "proto": "tcp", "local_port": 41003,
+                 "dnat": {"mode": "follow", "host": "192.168.77.10"},
+                 "actions": [{"id": "a", "type": "app", "app": "qb", "port_sync": true},
+                             {"id": "b", "type": "app", "app": "nope"}]}
+            ]
+        }))
+        .unwrap();
+        let codes =
+            |cfg: &Config| -> Vec<(String, &str)> { validate(cfg).into_iter().map(|i| (i.path, i.code)).collect() };
+        let got = codes(&cfg);
+        for want in [
+            ("notify.channels.1", "unknown_channel"),
+            ("notify.down_after", "out_of_range"),
+            ("notify.templates.down.title", "invalid_template"),
+            ("apps.0.password", "required"),
+            ("apps.2.tls_name", "invalid_value"),
+            ("apps.2.fingerprint", "invalid_value"),
+            ("rules.0.dnat.mode", "app_mode"),
+            ("rules.0.actions.0.port_sync", "port_sync_required"),
+            ("rules.1.actions.0.app", "app_in_use"),
+            ("rules.1.actions.1.app", "unknown_app"),
+        ] {
+            assert!(got.contains(&(want.0.into(), want.1)), "{want:?} not in {got:?}");
+        }
+        // Plex publishes: fixed DNAT and no port sync needed.
+        cfg.rules[0].actions[0].kind = ActionKind::App { app: "plex".into() };
+        let got = codes(&cfg);
+        assert!(!got.iter().any(|(p, _)| p.starts_with("rules.0.")), "{got:?}");
+        assert_eq!(cfg.apps[2].kind.interval(), 1800);
+        let (page, set) = for_ui(&cfg);
+        assert!(set.contains(&"apps/ds/password".to_owned()), "{set:?}");
+        assert!(!serde_json::to_string(&page).unwrap().contains("dspass1"));
+        assert!(secret_values(&cfg).contains(&"dspass1".to_owned()));
+        assert_eq!(cfg.apps[0].kind.interval(), 600);
     }
 
     #[test]

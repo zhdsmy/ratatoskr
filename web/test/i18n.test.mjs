@@ -40,6 +40,7 @@ test("every contract code has a translation", () => {
     "unsupported_schema", "required", "invalid_id", "duplicate_id", "duplicate_port", "invalid_name",
     "invalid_port", "invalid_interface", "invalid_server", "invalid_url", "invalid_lan_ip", "invalid_value",
     "invalid_template", "out_of_range", "too_long", "too_many", "unknown_channel",
+    "unknown_app", "app_mode", "app_in_use", "port_sync_required",
   ];
   for (const code of issues) assert.ok(`issue.${code}` in zhCN, `issue.${code}`);
   for (const code of ["bridge_bad_request", "bridge_backend_missing", "bridge_crashed", "bridge_dbus"]) {
@@ -49,7 +50,42 @@ test("every contract code has a translation", () => {
     assert.ok(`check.${name}` in zhCN, `check.${name}`);
   }
   for (const phase of ["starting", "mapped", "failing"]) assert.ok(`phase.${phase}` in zhCN, phase);
-  for (const kind of ["mapped", "changed", "resync"]) assert.ok(`event.${kind}` in zhCN, kind);
+  for (const kind of ["mapped", "changed", "resync", "retry", "drift"]) assert.ok(`event.${kind}` in zhCN, kind);
+  for (const cls of ["offline", "auth", "mismatch", "setup"]) assert.ok(`class.${cls}` in zhCN, cls);
+  // app_check codes (ui-rpc.md §8).
+  const appCodes = {
+    reach: ["ok", "refused", "timeout", "dns", "error", "http_status", "bad_response"],
+    tls: ["public", "pinned", "untrusted", "pin_mismatch", "plain_http"],
+    auth: ["login", "whitelist", "token", "allowed_network", "bad_credentials", "banned", "unauthorized", "dsm", "skipped"],
+    permission: ["ok", "not_admin", "forbidden"],
+    port: ["ok"],
+    random_port: ["ok", "on"],
+    upnp: ["ok", "on"],
+    manual_port: ["ok", "off"],
+  };
+  for (const [key, codes] of Object.entries(appCodes)) {
+    assert.ok(`appcheck.key.${key}` in zhCN, `appcheck.key.${key}`);
+    for (const code of codes) assert.ok(`check.${key}.${code}` in zhCN, `check.${key}.${code}`);
+  }
+});
+
+test("every key built from a value exists", () => {
+  const steps = {
+    qbittorrent: ["webui", "login", "whitelist", "random", "upnp", "port"],
+    plex: ["server", "network", "manual", "port"],
+    downloadstation: ["account", "password", "admin", "https", "port"],
+  };
+  const keys = [];
+  for (const [type, list] of Object.entries(steps)) {
+    keys.push(`apps.type.${type}`);
+    for (const part of ["can", "who", "revoke"]) keys.push(`apps.perm.${type}.${part}`);
+    for (const step of list) keys.push(`apps.guide.${type}.${step}`, `apps.guide.${type}.${step}Desc`);
+  }
+  for (const ev of ["update", "failure", "down", "up"]) keys.push(`notify.event.${ev}`, `notify.event.${ev}Desc`);
+  for (const st of ["ok", "warn", "fail", "skip"]) keys.push(`appcheck.status.${st}`);
+  for (const unit of ["s", "m", "h", "d"]) keys.push(`dur.${unit}`);
+  keys.push("action.type.app");
+  assert.deepEqual(keys.filter((k) => !(k in zhCN)), []);
 });
 
 async function sources(dir) {

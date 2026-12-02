@@ -56,8 +56,8 @@ browserTest("switching to English persists through the ui target and leaks no CJ
   await page.getByRole("tab", { name: "Overview", exact: true }).waitFor();
 
   // User data (rule, channel and action names) and backend text keep their language.
-  const userData = ["游戏主机", "Bark 手机", "更新 qB 监听端口", "发布到 Gist", "同步到 NAS", "已发送", "完成"];
-  for (const tab of ["Overview", "Rules", "Notifications", "Settings", "Diagnostics"]) {
+  const userData = ["游戏主机", "Bark 手机", "更新 qB 监听端口", "发布到 Gist", "同步到 NAS", "同步 Plex 公开端口", "已发送", "完成"];
+  for (const tab of ["Overview", "Rules", "Apps", "Notifications", "Settings", "Diagnostics"]) {
     await clickTab(page, tab);
     await page.waitForTimeout(100);
     const text = await page.evaluate(() => {
@@ -79,6 +79,9 @@ browserTest("rule editor shows issues next to fields and saves a new rule", asyn
   await clickTab(page, "规则");
   await page.getByRole("button", { name: "新建规则" }).click();
   await page.getByLabel("名称", { exact: true }).fill("Web Server");
+  // The ID sits in the folded Advanced section.
+  assert.equal(await page.getByLabel("ID", { exact: true }).count(), 0);
+  await page.getByRole("button", { name: "展开", exact: true }).click();
   assert.equal(await page.getByLabel("ID", { exact: true }).inputValue(), "web-server");
   await choose(page, "转发方式", "转发到固定端口");
   await page.getByLabel("局域网主机", { exact: true }).fill("192.168.1.300");
@@ -109,7 +112,8 @@ browserTest("saved secrets show a placeholder and clear adds them to the clear l
 
   await page.getByRole("button", { name: "清除 设备密钥", exact: true }).click();
   assert.equal(await key.getAttribute("placeholder"), "保存后清除");
-  await page.getByRole("button", { name: "保存", exact: true }).click();
+  const row = page.getByRole("listitem").filter({ hasText: "Bark 手机" });
+  await row.getByRole("button", { name: "保存", exact: true }).click();
   // Bark needs a key, so the backend rejects the cleared value next to the field.
   await page.getByText("必填", { exact: true }).first().waitFor();
   const body = requests.find((b) => b.includes('"clear"')) ?? "";
@@ -162,6 +166,7 @@ browserTest("testing an action with unsaved changes saves first", async (t) => {
   await ready(page);
   await clickTab(page, "规则");
   await page.getByRole("listitem").filter({ hasText: "qBittorrent" }).getByRole("button", { name: "编辑", exact: true }).click();
+  await page.getByRole("button", { name: "展开", exact: true }).click();
   await page.getByLabel("保活间隔（秒）", { exact: true }).fill("30");
   const action = page.getByRole("listitem").filter({ hasText: "更新 qB 监听端口" });
   await action.getByRole("button", { name: "测试", exact: true }).click();
@@ -169,4 +174,74 @@ browserTest("testing an action with unsaved changes saves first", async (t) => {
   await page.getByRole("button", { name: "保存并测试", exact: true }).click();
   await page.getByText("HTTP 200", { exact: true }).first().waitFor();
   await page.getByText("没有未保存的修改。", { exact: true }).waitFor();
+});
+
+browserTest("a channel sends a test notification", async (t) => {
+  const { page, url } = await openPreview(t);
+  await page.goto(url);
+  await ready(page);
+  await clickTab(page, "通知");
+  const row = page.getByRole("listitem").filter({ hasText: "Bark 手机" });
+  await row.getByRole("button", { name: "发送测试", exact: true }).click();
+  await row.getByText("Bark 已接受", { exact: true }).waitFor();
+});
+
+browserTest("global notifications save the delay and restore a template", async (t) => {
+  const requests = [];
+  const { page, url } = await openPreview(t, { onUpload: (_name, text) => requests.push(text) });
+  await page.goto(url);
+  await ready(page);
+  await clickTab(page, "通知");
+  await page.getByLabel("中断多久后通知（分钟）", { exact: true }).fill("10");
+  await page.getByRole("tab", { name: "联动失败", exact: true }).click();
+  const title = page.getByLabel("标题", { exact: true });
+  assert.equal(await title.getAttribute("placeholder"), "{{name}} 联动失败");
+  assert.match(await page.getByLabel("正文", { exact: true }).inputValue(), /请检查 NAS/);
+  await page.getByRole("button", { name: "恢复默认", exact: true }).click();
+  assert.equal(await page.getByLabel("正文", { exact: true }).inputValue(), "");
+  await page.getByRole("button", { name: "保存", exact: true }).click();
+  await page.getByText("已保存并应用", { exact: false }).first().waitFor();
+  const body = JSON.parse(requests.find((b) => b.includes('"config"')) ?? "{}");
+  assert.equal(body.config.notify.down_after, 600);
+  assert.deepEqual(body.config.notify.templates.failure, { title: "", body: "" });
+});
+
+browserTest("checking a connection marks the guide steps and trusts a key", async (t) => {
+  const requests = [];
+  const { page, url } = await openPreview(t, { onUpload: (_name, text) => requests.push(text) });
+  await page.goto(url);
+  await ready(page);
+  await clickTab(page, "应用");
+  const ds = page.getByRole("listitem").filter({ hasText: "Download Station" }).first();
+  await ds.getByText("已暂停", { exact: true }).waitFor();
+  await ds.getByRole("button", { name: "检查连接", exact: true }).click();
+  await ds.getByText("证书不受信任", { exact: false }).waitFor();
+  await ds.getByText("未通过", { exact: true }).first().waitFor();
+  await ds.getByText("NAS 完整管理员", { exact: false }).waitFor();
+  await ds.getByRole("button", { name: "信任此公钥", exact: true }).click();
+  await ds.getByText("公钥与保存的指纹一致", { exact: false }).waitFor();
+  const saved = JSON.parse(requests.find((b) => b.includes('"config"')) ?? "{}");
+  assert.match(saved.config.apps.find((a) => a.id === "ds").fingerprint, /^[0-9a-f]{64}$/);
+  assert.doesNotMatch(requests.join("\n"), /preview-ds-pass/);
+
+  const plex = page.getByRole("listitem").filter({ hasText: "http://192.168.77.20:32400" }).first();
+  await plex.getByRole("button", { name: "检查连接", exact: true }).click();
+  await plex.getByText("未授权（HTTP 401）", { exact: false }).waitFor();
+  await plex.getByText("192.168.77.1/255.255.255.255", { exact: false }).waitFor();
+});
+
+browserTest("a connection creates a prefilled rule", async (t) => {
+  const { page, url } = await openPreview(t);
+  await page.goto(url);
+  await ready(page);
+  await clickTab(page, "应用");
+  const qb = page.getByRole("listitem").filter({ hasText: "http://192.168.77.10:8080" }).first();
+  await qb.getByRole("button", { name: "创建规则", exact: true }).click();
+  await page.getByRole("heading", { name: "新建规则" }).waitFor();
+  assert.equal(await page.getByLabel("名称", { exact: true }).inputValue(), "qBittorrent");
+  assert.equal(await page.getByLabel("局域网主机", { exact: true }).inputValue(), "192.168.77.10");
+  const action = page.getByRole("listitem").filter({ hasText: "sync" });
+  await action.getByText("端口同步", { exact: true }).waitFor();
+  await page.getByRole("button", { name: "保存", exact: true }).click();
+  await page.getByText("已保存并应用", { exact: false }).first().waitFor();
 });

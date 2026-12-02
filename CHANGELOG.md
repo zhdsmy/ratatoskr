@@ -4,6 +4,57 @@ All notable changes are listed here. Versions follow [Semantic Versioning](https
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-03
+
+### Added
+
+- App connections on a new Apps tab. Built-in adapters for qBittorrent,
+  Plex and Download Station set the app's port to the public port: read,
+  write only when it differs, read back. qBittorrent and Download Station
+  listen on the public port (`follow` rules, port sync before the DNAT
+  switch); Plex keeps its listener and publishes the port (`fixed` rules).
+  Each connection has numbered setup steps, a read-only "Check connection"
+  whose results are codes the page translates, and states what access it
+  gives the router, who else gets it and how to revoke it. A rule can be
+  created from a connection.
+- An `app` action that uses a connection. One connection serves one enabled
+  rule. A failure that cannot be fixed by retrying (authentication, a
+  read-back that differs, a setting that is off in the app) is final at
+  once; authentication failures also pause the connection until a check
+  passes or the connection is edited.
+- Reconciliation: the daemon compares each connection's port with the
+  public port (qBittorrent and Plex every 10 minutes, Download Station
+  every 30 by default) and runs a `drift` event when they differ. Listening
+  apps are first checked with a TCP connection to the target.
+- Download Station over HTTPS verifies the certificate for a configured
+  name or against a pinned public-key fingerprint shown by the check. DSM
+  login uses POST and the session ID never reaches logs or results.
+- Global notifications on a new Notifications tab, which also holds the
+  channels: mapping updated, actions failed, STUN down (after 5 minutes by
+  default) and STUN recovered, with built-in templates that can be edited.
+  Rules inherit them, can opt out, and have a note that goes into the
+  message. A failure is sent once until it changes; an unreachable app is
+  reported only when the automatic retry fails too. Messages go out from a
+  separate queue with its own retries.
+- "Send test" for each channel.
+- Template variables `{{headline}}`, `{{note}}`, `{{down_for}}`,
+  `{{error}}`, `{{result}}` and `{{ok}}` for notifications. In
+  notification text a line whose variables are all empty is dropped.
+- Webhook bodies escape variables as JSON strings; an empty body sends the
+  event as JSON.
+- Bark `copy` (the public address by default) and `icon`.
+
+### Changed
+
+- A failed `notify` action no longer marks the event failed or causes a
+  retry.
+- Tabs are Overview, Rules, Apps, Notifications, Settings, Diagnostics.
+
+### Security
+
+- App passwords and tokens are secrets: they stay in the 0600 config file
+  and are never sent to the page, logs or job files.
+
 ## [0.1.5] - 2026-12-03
 
 ### Changed

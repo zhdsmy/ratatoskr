@@ -1,5 +1,5 @@
 //! Actions run when a mapping changes: notifications, HTTP calls, gist
-//! updates, SSH commands and local scripts. Each attempt returns a short
+//! updates, SSH commands, local scripts and app port syncs. Each attempt returns a short
 //! message; every message is scrubbed of stored secrets before it is kept.
 
 use std::net::SocketAddrV4;
@@ -9,6 +9,7 @@ use serde_json::json;
 
 use ratatoskr_sys::{Cmd, Runner};
 
+use crate::apps::{Class, Failure};
 use crate::config::{Action, ActionKind, ChannelKind, Config, Header, Proto, When};
 use crate::paths::Paths;
 use crate::state::ActionResult;
@@ -24,7 +25,7 @@ pub struct Event {
     pub name: String,
     pub proto: Proto,
     pub local_port: u16,
-    /// `mapped`, `changed`, `resync`, `test`.
+    /// `mapped`, `changed`, `resync`, `retry`, `drift`, `test`.
     pub kind: String,
     pub addr: SocketAddrV4,
     pub old: Option<SocketAddrV4>,
@@ -75,11 +76,13 @@ impl Default for Http {
     }
 }
 
-/// An HTTP answer: status and the first 64 KiB of the body.
+/// An HTTP answer: status, the first 64 KiB of the body and the
+/// `name=value` part of each `Set-Cookie`.
 #[derive(Debug, Clone)]
 pub struct Reply {
     pub status: u16,
     pub body: String,
+    pub cookies: Vec<String>,
 }
 
 /// One HTTP request.
@@ -156,13 +159,22 @@ impl Http {
             .build();
         let response = self.agent.run(request).map_err(|e| e.to_string())?;
         let status = response.status().as_u16();
+        let cookies = response
+            .headers()
+            .get_all("set-cookie")
+            .iter()
+            .filter_map(|v| v.to_str().ok())
+            .filter_map(|v| v.split(';').next())
+            .map(|v| v.trim().to_owned())
+            .filter(|v| v.contains('='))
+            .collect();
         let body = response
             .into_body()
             .with_config()
             .limit(BODY_LIMIT)
             .read_to_string()
             .unwrap_or_default();
-        Ok(Reply { status, body })
+        Ok(Reply { status, body, cookies })
     }
 }
 
@@ -173,6 +185,8 @@ pub struct Exec<'a> {
     pub paths: &'a Paths,
     pub cfg: &'a Config,
     pub secrets: Vec<String>,
+    /// App connections paused after an auth failure.
+    pub paused: Vec<String>,
 }
 
 impl Exec<'_> {
@@ -187,6 +201,7 @@ impl Exec<'_> {
                 ChannelKind::Telegram { api, .. } => api.starts_with("https://"),
                 ChannelKind::Webhook { url, .. } => url.starts_with("https://"),
             }),
+            ActionKind::App { app } => self.cfg.app(app).is_some_and(|a| a.kind.url().starts_with("https://")),
             ActionKind::Ssh { .. } | ActionKind::Script { .. } => false,
         }
     }
@@ -219,12 +234,17 @@ impl Exec<'_> {
             match self.once(action, ev, outcome) {
                 Ok(msg) => {
                     result.status = "ok".into();
+                    result.class.clear();
                     result.message = crate::config::scrub(&msg, &self.secrets);
                     return finish(result, started);
                 }
-                Err(msg) => {
+                Err(f) => {
                     result.status = "failed".into();
-                    result.message = crate::config::scrub(&msg, &self.secrets);
+                    result.class = f.class.as_str().to_owned();
+                    result.message = crate::config::scrub(&f.message, &self.secrets);
+                    if f.class.final_now() {
+                        break;
+                    }
                 }
             }
         }
@@ -235,7 +255,7 @@ impl Exec<'_> {
     ///
     /// # Errors
     /// A short reason, possibly containing secrets: callers scrub it.
-    pub fn once(&self, action: &Action, ev: &Event, outcome: Option<&Outcome>) -> Result<String, String> {
+    pub fn once(&self, action: &Action, ev: &Event, outcome: Option<&Outcome>) -> Result<String, Failure> {
         let mut vars = ev.vars();
         if let Some(o) = outcome {
             vars.set("ok", if o.ok { "true" } else { "false" })
@@ -245,7 +265,6 @@ impl Exec<'_> {
         let at = Attempt {
             exec: self,
             ev,
-            outcome,
             vars,
             timeout,
         };
@@ -265,7 +284,13 @@ impl Exec<'_> {
                 } else {
                     at.render(body, Context::Notify)
                 };
-                at.notify(&ch.kind, &title, &body)
+                let msg = Message {
+                    title,
+                    body,
+                    data: event_json(ev, ok),
+                    vars: at.vars.clone(),
+                };
+                Ok(send(self.http, &ch.kind, &msg, timeout)?)
             }
             ActionKind::Http {
                 method,
@@ -278,21 +303,140 @@ impl Exec<'_> {
                 let body = at.render(body, Context::Text);
                 let mut req = Req::new(method, &url, timeout).headers(render_headers(headers, &at.vars));
                 req.body = (!body.is_empty()).then_some(body);
-                check_reply(&self.http.send(&req)?, expect)
+                Ok(check_reply(&self.http.send(&req)?, expect)?)
             }
             ActionKind::Gist {
                 gist_id,
                 token,
                 file,
                 content,
-            } => at.gist(gist_id, token, file, &at.render(content, Context::Text)),
+            } => Ok(at.gist(gist_id, token, file, &at.render(content, Context::Text))?),
             ActionKind::Ssh {
                 host,
                 port,
                 user,
                 command,
-            } => at.ssh(host, *port, user, &at.render(command, Context::Shell)),
-            ActionKind::Script { script } => at.script(script),
+            } => Ok(at.ssh(host, *port, user, &at.render(command, Context::Shell))?),
+            ActionKind::Script { script } => Ok(at.script(script)?),
+            ActionKind::App { app } => {
+                let conn = self.cfg.app(app).ok_or("应用连接不存在")?;
+                if ev.addr.port() == 0 {
+                    return Err("还没有公网映射，不能同步端口".into());
+                }
+                if self.paused.contains(app) {
+                    return Err(Failure::new(
+                        Class::Auth,
+                        format!("连接「{}」已暂停（认证失败），请在「应用」页检查连接", conn.name),
+                    ));
+                }
+                crate::apps::sync(self.http, conn, ev.addr.port(), timeout)
+            }
+        }
+    }
+}
+
+/// One notification, ready for any channel.
+#[derive(Debug, Clone)]
+pub struct Message {
+    pub title: String,
+    pub body: String,
+    /// The event as JSON, for a webhook without a body template.
+    pub data: serde_json::Value,
+    /// Variables for Bark `copy`, webhook headers and body.
+    pub vars: Vars,
+}
+
+/// The event as JSON for webhooks.
+#[must_use]
+pub fn event_json(ev: &Event, ok: bool) -> serde_json::Value {
+    json!({
+        "rule": ev.rule, "name": ev.name, "event": ev.kind, "proto": ev.proto.as_str(),
+        "ip": ev.addr.ip().to_string(), "port": ev.addr.port(), "addr": ev.addr.to_string(),
+        "old_addr": ev.old.map(|o| o.to_string()), "target": ev.target.map(|t| t.to_string()),
+        "ok": ok, "time": crate::time::rfc3339(ev.time),
+    })
+}
+
+/// Sends `msg` through one channel.
+///
+/// # Errors
+/// Transport failure or the service did not accept it. May contain
+/// secrets (a webhook URL): callers scrub it.
+pub fn send(http: &Http, kind: &ChannelKind, msg: &Message, timeout: Duration) -> Result<String, String> {
+    let (title, body) = (&msg.title, &msg.body);
+    match kind {
+        ChannelKind::Bark {
+            server,
+            key,
+            group,
+            sound,
+            level,
+            copy,
+            icon,
+        } => {
+            let copy = if copy.is_empty() {
+                msg.vars.get("addr").unwrap_or_default().to_owned()
+            } else {
+                template::render(copy, &msg.vars, Context::Notify)
+            };
+            let mut payload = json!({"device_key": key, "title": title, "body": body});
+            for (k, v) in [
+                ("group", group),
+                ("sound", sound),
+                ("level", level),
+                ("icon", icon),
+                ("copy", &copy),
+            ] {
+                if !v.is_empty() {
+                    payload[k] = json!(v);
+                }
+            }
+            let url = format!("{}/push", server.trim_end_matches('/'));
+            let reply = http.send(&Req::new("POST", &url, timeout).json(&payload))?;
+            let code = serde_json::from_str::<serde_json::Value>(&reply.body)
+                .ok()
+                .and_then(|v| v["code"].as_i64());
+            if code == Some(200) {
+                Ok("Bark 已接受".into())
+            } else {
+                Err(format!("Bark HTTP {} code {:?}", reply.status, code))
+            }
+        }
+        ChannelKind::Telegram { api, token, chat_id } => {
+            let url = format!("{}/bot{}/sendMessage", api.trim_end_matches('/'), token);
+            let payload = json!({"chat_id": chat_id, "text": format!("{title}\n{body}")});
+            let reply = http.send(&Req::new("POST", &url, timeout).json(&payload))?;
+            let ok = serde_json::from_str::<serde_json::Value>(&reply.body)
+                .ok()
+                .and_then(|v| v["ok"].as_bool());
+            if ok == Some(true) {
+                Ok("Telegram 已接受".into())
+            } else {
+                Err(format!("Telegram HTTP {}", reply.status))
+            }
+        }
+        ChannelKind::Webhook {
+            url,
+            method,
+            headers,
+            body: template_body,
+        } => {
+            let req = Req::new(method, url, timeout).headers(render_headers(headers, &msg.vars));
+            let req = if template_body.is_empty() {
+                let mut data = msg.data.clone();
+                data["title"] = json!(title);
+                data["body"] = json!(body);
+                req.json(&data)
+            } else {
+                let mut req = req;
+                if !req.headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("content-type")) {
+                    req.headers
+                        .push(("Content-Type".into(), "application/json; charset=utf-8".into()));
+                }
+                req.body = Some(template::render(template_body, &msg.vars, Context::Json));
+                req
+            };
+            check_reply(&http.send(&req)?, "")
         }
     }
 }
@@ -301,7 +445,6 @@ impl Exec<'_> {
 struct Attempt<'e, 'a> {
     exec: &'e Exec<'a>,
     ev: &'e Event,
-    outcome: Option<&'e Outcome>,
     vars: Vars,
     timeout: Duration,
 }
@@ -309,76 +452,6 @@ struct Attempt<'e, 'a> {
 impl Attempt<'_, '_> {
     fn render(&self, text: &str, ctx: Context) -> String {
         template::render(text, &self.vars, ctx)
-    }
-
-    fn notify(&self, kind: &ChannelKind, title: &str, body: &str) -> Result<String, String> {
-        let http = self.exec.http;
-        match kind {
-            ChannelKind::Bark {
-                server,
-                key,
-                group,
-                sound,
-                level,
-            } => {
-                let mut msg = json!({"device_key": key, "title": title, "body": body});
-                for (k, v) in [("group", group), ("sound", sound), ("level", level)] {
-                    if !v.is_empty() {
-                        msg[k] = json!(v);
-                    }
-                }
-                let url = format!("{}/push", server.trim_end_matches('/'));
-                let reply = http.send(&Req::new("POST", &url, self.timeout).json(&msg))?;
-                let code = serde_json::from_str::<serde_json::Value>(&reply.body)
-                    .ok()
-                    .and_then(|v| v["code"].as_i64());
-                if code == Some(200) {
-                    Ok("Bark 已接受".into())
-                } else {
-                    Err(format!("Bark HTTP {} code {:?}", reply.status, code))
-                }
-            }
-            ChannelKind::Telegram { api, token, chat_id } => {
-                let url = format!("{}/bot{}/sendMessage", api.trim_end_matches('/'), token);
-                let msg = json!({"chat_id": chat_id, "text": format!("{title}\n{body}")});
-                let reply = http.send(&Req::new("POST", &url, self.timeout).json(&msg))?;
-                let ok = serde_json::from_str::<serde_json::Value>(&reply.body)
-                    .ok()
-                    .and_then(|v| v["ok"].as_bool());
-                if ok == Some(true) {
-                    Ok("Telegram 已接受".into())
-                } else {
-                    Err(format!("Telegram HTTP {}", reply.status))
-                }
-            }
-            ChannelKind::Webhook {
-                url,
-                method,
-                headers,
-                body: template_body,
-            } => {
-                let req = Req::new(method, url, self.timeout).headers(render_headers(headers, &self.vars));
-                let req = if template_body.is_empty() {
-                    let ev = self.ev;
-                    req.json(&json!({
-                        "rule": ev.rule, "name": ev.name, "event": ev.kind, "proto": ev.proto.as_str(),
-                        "ip": ev.addr.ip().to_string(), "port": ev.addr.port(), "addr": ev.addr.to_string(),
-                        "old_addr": ev.old.map(|o| o.to_string()), "target": ev.target.map(|t| t.to_string()),
-                        "ok": self.outcome.is_none_or(|o| o.ok), "title": title, "body": body,
-                        "time": crate::time::rfc3339(ev.time),
-                    }))
-                } else {
-                    let mut req = req;
-                    if !req.headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("content-type")) {
-                        req.headers
-                            .push(("Content-Type".into(), "application/json; charset=utf-8".into()));
-                    }
-                    req.body = Some(self.render(template_body, Context::Notify));
-                    req
-                };
-                check_reply(&http.send(&req)?, "")
-            }
-        }
     }
 
     fn gist(&self, id: &str, token: &str, file: &str, content: &str) -> Result<String, String> {
@@ -581,6 +654,7 @@ mod tests {
             paths: &paths,
             cfg: &cfg,
             secrets: vec!["s3cr3t".into()],
+            paused: vec![],
         };
         let ok = exec.run(
             &action(ActionKind::Script {
@@ -629,6 +703,7 @@ mod tests {
             paths: &paths,
             cfg: &cfg,
             secrets: vec![],
+            paused: vec![],
         };
         let kind = ActionKind::Ssh {
             host: "192.168.77.8".into(),
@@ -690,6 +765,7 @@ mod tests {
             paths: &paths,
             cfg: &cfg,
             secrets: vec![],
+            paused: vec![],
         };
         let kind = ActionKind::Http {
             method: "POST".into(),

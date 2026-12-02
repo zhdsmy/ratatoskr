@@ -3,6 +3,8 @@
 import type {
   Action,
   ActionType,
+  App,
+  AppType,
   Channel,
   ChannelType,
   Config,
@@ -17,12 +19,13 @@ export function newKey(): string {
   return `k${keySeq}`;
 }
 
-/** Adds `$key`/`$orig` to every rule, action, channel and header of a loaded config. */
+/** Adds `$key`/`$orig` to every rule, action, channel, app and header of a loaded config. */
 export function annotate(config: Config): Config {
   const headers = (list: Header[]) => list.map((h) => ({ ...h, $key: newKey(), $orig: h.name }));
   return {
     ...config,
     general: { ...config.general },
+    apps: config.apps.map((app) => ({ ...app, $key: newKey(), $orig: app.id })),
     channels: config.channels.map((ch) =>
       ch.type === "webhook"
         ? { ...ch, headers: headers(ch.headers), $key: newKey(), $orig: ch.id }
@@ -99,11 +102,14 @@ export function newRule(config: Config, proto: Rule["proto"] = "tcp"): Rule {
     timeout: 3,
     retry_interval: 10,
     dnat: { mode: "none", host: "", port: 0 },
+    note: "",
+    notify: true,
     actions: [],
   };
 }
 
-export function newAction(type: ActionType, taken: string[], channel = ""): Action {
+/** `ref` is the channel of a notify action or the connection of an app action. */
+export function newAction(type: ActionType, taken: string[], ref = ""): Action {
   const common = {
     $key: newKey(),
     id: uniqueId(type, taken, type),
@@ -117,7 +123,7 @@ export function newAction(type: ActionType, taken: string[], channel = ""): Acti
   };
   switch (type) {
     case "notify":
-      return { ...common, type, channel, when: "always", title: "", body: "" };
+      return { ...common, type, channel: ref, when: "always", title: "", body: "" };
     case "http":
       return { ...common, type, method: "GET", url: "", headers: [], body: "", expect: "" };
     case "gist":
@@ -126,6 +132,9 @@ export function newAction(type: ActionType, taken: string[], channel = ""): Acti
       return { ...common, type, host: "", port: 22, user: "root", command: "" };
     case "script":
       return { ...common, type, script: "" };
+    case "app":
+      // An app action syncs the port, so a failure stops the rest by default.
+      return { ...common, type, app: ref, port_sync: true, stop_on_failure: true };
   }
 }
 
@@ -133,12 +142,64 @@ export function newChannel(type: ChannelType, taken: string[]): Channel {
   const base = { $key: newKey(), id: uniqueId(type, taken, type), name: "" };
   switch (type) {
     case "bark":
-      return { ...base, type, server: "https://api.day.app", key: "", group: "", sound: "", level: "" };
+      return { ...base, type, server: "https://api.day.app", key: "", group: "", sound: "", level: "", copy: "", icon: "" };
     case "telegram":
       return { ...base, type, api: "https://api.telegram.org", token: "", chat_id: "" };
     case "webhook":
       return { ...base, type, url: "", method: "POST", headers: [], body: "" };
   }
+}
+
+export function newApp(type: AppType, taken: string[], interval: number): App {
+  const base = { $key: newKey(), id: uniqueId(type === "downloadstation" ? "ds" : type, taken, "app"), name: "", interval };
+  switch (type) {
+    case "qbittorrent":
+      return { ...base, type, url: "http://", username: "", password: "" };
+    case "plex":
+      return { ...base, type, url: "http://", token: "" };
+    case "downloadstation":
+      return { ...base, type, url: "https://", username: "", password: "", tls_name: "", fingerprint: "" };
+  }
+}
+
+/** Listening apps need DNAT `follow`; publishing apps (Plex) need `fixed`. */
+export function appDnatMode(type: AppType): "follow" | "fixed" {
+  return type === "plex" ? "fixed" : "follow";
+}
+
+/** Host and port of a connection URL; the port falls back to the scheme default. */
+export function urlHostPort(url: string): { host: string; port: number } | null {
+  const m = /^(https?):\/\/(\[[^\]]*\]|[^/:?#]+)(?::(\d{1,5}))?/i.exec(url.trim());
+  if (!m) return null;
+  const port = m[3] ? Number(m[3]) : m[1].toLowerCase() === "https" ? 443 : 80;
+  return { host: m[2], port };
+}
+
+/** Private IPv4 (10/8, 172.16/12, 192.168/16), the only DNAT hosts the backend accepts. */
+export function isLanIpv4(host: string): boolean {
+  const m = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(host);
+  if (!m || m.slice(1).some((x) => Number(x) > 255 || (x.length > 1 && x.startsWith("0")))) return false;
+  const [a, b] = [Number(m[1]), Number(m[2])];
+  return a === 10 || (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168);
+}
+
+/** A new rule prefilled from a connection (PLAN §4.6 "从连接创建规则"). */
+export function ruleFromApp(config: Config, app: App): Rule {
+  const rule = newRule(config, "tcp");
+  const target = urlHostPort(app.url);
+  const mode = appDnatMode(app.type);
+  const name = app.name || app.id;
+  return {
+    ...rule,
+    id: uniqueId(slugify(name), config.rules.map((r) => r.id), "rule"),
+    name,
+    dnat: {
+      mode,
+      host: target && isLanIpv4(target.host) ? target.host : "",
+      port: mode === "fixed" ? (target?.port ?? 0) : 0,
+    },
+    actions: [{ ...newAction("app", [], app.id), id: "sync" }],
+  };
 }
 
 export function newHeader(): Header {
@@ -192,6 +253,12 @@ export function actionSecrets(rule: Rule, action: Action): SecretRef[] {
     default:
       return [];
   }
+}
+
+export function appSecrets(app: App): SecretRef[] {
+  const field = app.type === "plex" ? "token" : "password";
+  const orig = app.$orig !== undefined ? `apps/${app.$orig}/${field}` : null;
+  return [{ field, path: `apps/${app.id}/${field}`, origPath: orig }];
 }
 
 /**

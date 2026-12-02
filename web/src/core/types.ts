@@ -22,7 +22,7 @@ export interface Header extends Meta {
 }
 
 export type ChannelKind =
-  | { type: "bark"; server: string; key: string; group: string; sound: string; level: string }
+  | { type: "bark"; server: string; key: string; group: string; sound: string; level: string; copy: string; icon: string }
   | { type: "telegram"; api: string; token: string; chat_id: string }
   | { type: "webhook"; url: string; method: string; headers: Header[]; body: string };
 
@@ -34,7 +34,8 @@ export type ActionKind =
   | { type: "http"; method: string; url: string; headers: Header[]; body: string; expect: string }
   | { type: "gist"; gist_id: string; token: string; file: string; content: string }
   | { type: "ssh"; host: string; port: number; user: string; command: string }
-  | { type: "script"; script: string };
+  | { type: "script"; script: string }
+  | { type: "app"; app: string };
 
 export type ActionType = ActionKind["type"];
 
@@ -69,6 +70,9 @@ export interface Rule extends Meta {
   timeout: number;
   retry_interval: number;
   dnat: Dnat;
+  note: string;
+  /** False: this rule sends no global notifications. */
+  notify: boolean;
   actions: Action[];
 }
 
@@ -79,10 +83,41 @@ export interface General {
   validate: boolean;
 }
 
+export type NotifyEvent = "update" | "failure" | "down" | "up";
+export const NOTIFY_EVENTS: NotifyEvent[] = ["update", "failure", "down", "up"];
+
+export interface Template {
+  title: string;
+  body: string;
+}
+
+export interface Notify {
+  channels: string[];
+  update: boolean;
+  failure: boolean;
+  down: boolean;
+  up: boolean;
+  /** Seconds, 60–86400. */
+  down_after: number;
+  templates: Record<NotifyEvent, Template>;
+}
+
+export type AppKind =
+  | { type: "qbittorrent"; username: string; password: string }
+  | { type: "plex"; token: string }
+  | { type: "downloadstation"; username: string; password: string; tls_name: string; fingerprint: string };
+
+/** A connection to a downstream app (ui-rpc.md §8). */
+export type App = Meta & { id: string; name: string; url: string; interval: number } & AppKind;
+export type AppType = AppKind["type"];
+export const APP_TYPES: AppType[] = ["qbittorrent", "plex", "downloadstation"];
+
 export interface Config {
   schema: number;
   general: General;
+  notify: Notify;
   channels: Channel[];
+  apps: App[];
   rules: Rule[];
 }
 
@@ -107,7 +142,14 @@ export interface LoadData {
   wan: string;
   ssh_pubkey: string | null;
   ui: { lang: "" | UiLang; mode: "" | UiMode };
-  defaults: { stun_servers: string[]; keepalive_hosts: string[] };
+  /** The router's LAN address for the setup guides; may be empty. */
+  lan_ip: string;
+  defaults: {
+    stun_servers: string[];
+    keepalive_hosts: string[];
+    templates: Record<NotifyEvent, Template>;
+    app_interval: Record<AppType, number>;
+  };
   template_vars: TemplateVars;
 }
 
@@ -125,11 +167,13 @@ export interface ActionResult {
   message: string;
   attempts: number;
   ms: number;
+  /** Failure class: `offline`, `auth`, `mismatch`, `setup` or empty. */
+  class?: string;
 }
 
 export interface EventRecord {
   time: number;
-  /** `mapped`, `changed`, `resync`. */
+  /** `mapped`, `changed`, `resync`, `retry`, `drift`. */
   kind: string;
   addr: string | null;
   old: string | null;
@@ -137,6 +181,8 @@ export interface EventRecord {
   dnat: string | null;
   actions: ActionResult[];
   finished: number;
+  /** What the global notification did (Chinese); empty without one. */
+  notice?: string;
 }
 
 export interface RuleStatus {
@@ -158,6 +204,8 @@ export interface RuleStatus {
   dnat: string | null;
   history: Mapping[];
   last_event: EventRecord | null;
+  /** Start of the current STUN outage; 0 when there is none. */
+  down_since?: number;
 }
 
 export interface FwStatus {
@@ -178,6 +226,33 @@ export interface Status {
   clock: boolean;
   fw: FwStatus;
   rules: RuleStatus[];
+  apps?: AppStatus[];
+  notify?: { time: number; ok: boolean; message: string } | null;
+}
+
+export interface AppStatus {
+  id: string;
+  paused: boolean;
+  reason: string;
+  since: number;
+  checked: number;
+  port: number | null;
+  error: string;
+}
+
+export type CheckStatus = "ok" | "warn" | "fail" | "skip";
+
+export interface AppCheckItem {
+  key: string;
+  status: CheckStatus;
+  code: string;
+  params: Record<string, string | number>;
+}
+
+export interface AppCheck {
+  items: AppCheckItem[];
+  port: number | null;
+  resumed: boolean;
 }
 
 export type StatusReply = { running: false } | { running: true; status: Status };

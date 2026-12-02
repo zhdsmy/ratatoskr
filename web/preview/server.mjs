@@ -16,7 +16,8 @@ const emptyAssets = new Map([
   ["/images/favicon.png", "image/png"],
 ]);
 
-const ASYNC_TARGETS = new Set(["test_action", "doctor", "nat_check", "ssh_trust", "import_lucky"]);
+const ASYNC_TARGETS = new Set(["test_action", "doctor", "nat_check", "ssh_trust", "import_lucky", "test_channel", "app_check"]);
+const LAN_IP = "192.168.77.1";
 const PUBLIC_IP = "203.0.113.45";
 const DEFAULT_STUN = [
   "stun.example.net:3478",
@@ -32,13 +33,23 @@ const DEFAULT_KEEPALIVE = ["www.example.com", "www.example.org"];
 
 const SAFE = ["rule", "proto", "local_port", "ip", "port", "addr", "old_ip", "old_port", "old_addr", "event", "time", "target_port"];
 const TEXT = ["name", "target"];
-const OUTCOME = ["result", "ok"];
+const OUTCOME = ["result", "ok", "headline", "note", "down_for", "error"];
 const TEMPLATE_VARS = {
   notify: [...SAFE, ...TEXT, ...OUTCOME],
   url: [...SAFE, ...TEXT],
   text: [...SAFE, ...TEXT],
   shell: [...SAFE],
 };
+
+// Built-in global notification templates (the backend ships the same).
+const TEMPLATES = {
+  update: { title: "{{name}} {{headline}}", body: "公网地址：{{addr}}\n原地址：{{old_addr}}\n转发到：{{target}}\n中断时长：{{down_for}}\n{{note}}\n{{result}}" },
+  failure: { title: "{{name}} 联动失败", body: "公网地址：{{addr}}\n{{result}}\n{{note}}" },
+  down: { title: "{{name}} STUN 中断", body: "已中断 {{down_for}}\n上次的地址：{{addr}}\n错误：{{error}}" },
+  up: { title: "{{name}} STUN 已恢复", body: "公网地址：{{addr}}\n中断时长：{{down_for}}" },
+};
+const APP_INTERVAL = { qbittorrent: 600, plex: 600, downloadstation: 1800 };
+const emptyTemplates = () => Object.fromEntries(Object.keys(TEMPLATES).map((k) => [k, { title: "", body: "" }]));
 
 const action = (fields) => ({
   enabled: true,
@@ -54,8 +65,19 @@ function sampleConfig() {
   return {
     schema: 1,
     general: { wan_interface: "", stun_servers: [...DEFAULT_STUN], keepalive_hosts: [...DEFAULT_KEEPALIVE], validate: true },
+    notify: {
+      channels: ["bark"],
+      update: true, failure: true, down: true, up: true,
+      down_after: 300,
+      templates: { ...emptyTemplates(), failure: { title: "", body: "公网地址：{{addr}}\n{{result}}\n{{note}}\n请检查 NAS" } },
+    },
+    apps: [
+      { id: "qb", name: "qBittorrent", type: "qbittorrent", url: "http://192.168.77.10:8080", username: "admin", password: "preview-qb-pass", interval: 600 },
+      { id: "plex", name: "Plex", type: "plex", url: "http://192.168.77.20:32400", token: "", interval: 600 },
+      { id: "ds", name: "Download Station", type: "downloadstation", url: "https://192.168.77.20:5001", username: "ratatoskr", password: "preview-ds-pass", tls_name: "", fingerprint: "", interval: 1800 },
+    ],
     channels: [
-      { id: "bark", name: "Bark 手机", type: "bark", server: "https://api.day.app", key: "preview-bark-key", group: "ratatoskr", sound: "", level: "timeSensitive" },
+      { id: "bark", name: "Bark 手机", type: "bark", server: "https://api.day.app", key: "preview-bark-key", group: "ratatoskr", sound: "", level: "timeSensitive", copy: "", icon: "" },
       { id: "tg", name: "Telegram", type: "telegram", api: "https://api.telegram.org", token: "preview-tg-token", chat_id: "100200300" },
     ],
     rules: [
@@ -63,6 +85,7 @@ function sampleConfig() {
         id: "qb", name: "qBittorrent", enabled: true, proto: "tcp", local_port: 41001, interface: "",
         stun_servers: [], keepalive_hosts: [], keepalive_interval: 25, probe_interval: 300, timeout: 3, retry_interval: 10,
         dnat: { mode: "follow", host: "192.168.77.10", port: 0 },
+        note: "", notify: true,
         actions: [
           action({
             id: "qb-port", name: "更新 qB 监听端口", type: "http", port_sync: true, method: "POST",
@@ -76,8 +99,10 @@ function sampleConfig() {
       {
         id: "plex", name: "Plex", enabled: true, proto: "tcp", local_port: 41002, interface: "",
         stun_servers: [], keepalive_hosts: [], keepalive_interval: 25, probe_interval: 300, timeout: 3, retry_interval: 10,
-        dnat: { mode: "fixed", host: "192.168.77.20", port: 41010 },
+        dnat: { mode: "fixed", host: "192.168.77.20", port: 32400 },
+        note: "请手动更新 Ponte 外部端口", notify: true,
         actions: [
+          action({ id: "sync", name: "同步 Plex 公开端口", type: "app", app: "plex", port_sync: true, stop_on_failure: true }),
           action({ id: "gist", name: "发布到 Gist", type: "gist", gist_id: "0123456789abcdef", token: "preview-gist-token", file: "plex.txt", content: "{{addr}}" }),
           action({ id: "nas", name: "同步到 NAS", type: "ssh", host: "192.168.77.20", port: 22, user: "admin", command: "/usr/local/bin/plex-port {{port}}" }),
         ],
@@ -86,6 +111,7 @@ function sampleConfig() {
         id: "game", name: "游戏主机", enabled: false, proto: "udp", local_port: 41005, interface: "",
         stun_servers: [], keepalive_hosts: [], keepalive_interval: 25, probe_interval: 300, timeout: 3, retry_interval: 10,
         dnat: { mode: "follow", host: "192.168.77.30", port: 0 },
+        note: "", notify: false,
         actions: [],
       },
     ],
@@ -104,6 +130,10 @@ function secretSlots(cfg) {
       out.push([`${base}/url`, ch, "url"]);
       for (const h of ch.headers) if (h.secret) out.push([`${base}/headers/${h.name}`, h, "value"]);
     }
+  }
+  for (const app of cfg.apps) {
+    const field = app.type === "plex" ? "token" : "password";
+    out.push([`apps/${app.id}/${field}`, app, field]);
   }
   for (const rule of cfg.rules) {
     for (const a of rule.actions) {
@@ -195,6 +225,32 @@ export function validate(cfg) {
   servers("general.stun_servers", g.stun_servers);
   servers("general.keepalive_hosts", g.keepalive_hosts);
 
+  const n = cfg.notify;
+  n.channels.forEach((c, i) => cfg.channels.some((ch) => ch.id === c) || push(`notify.channels.${i}`, "unknown_channel"));
+  if (!(n.down_after >= 60 && n.down_after <= 86400)) push("notify.down_after", "out_of_range");
+  for (const [ev, tp] of Object.entries(n.templates)) {
+    tpl(`notify.templates.${ev}.title`, tp.title, "notify");
+    tpl(`notify.templates.${ev}.body`, tp.body, "notify");
+  }
+
+  const appIds = new Set();
+  cfg.apps.forEach((app, i) => {
+    const p = `apps.${i}`;
+    if (!validId(app.id)) push(`${p}.id`, "invalid_id");
+    else if (appIds.has(app.id)) push(`${p}.id`, "duplicate_id");
+    appIds.add(app.id);
+    if (!validName(app.name)) push(`${p}.name`, "invalid_name");
+    if (!/^https?:\/\/[^/\s?#]+$/.test(app.url)) push(`${p}.url`, "invalid_url");
+    if (app.interval !== 0 && !(app.interval >= 60 && app.interval <= 86400)) push(`${p}.interval`, "out_of_range");
+    if (app.type === "downloadstation") {
+      if (!app.username) push(`${p}.username`, "required");
+      if (!app.password) push(`${p}.password`, "required");
+      if (app.fingerprint && !/^[0-9a-f]{64}$/.test(app.fingerprint)) push(`${p}.fingerprint`, "invalid_value");
+    }
+    if (app.type === "qbittorrent" && app.username && !app.password) push(`${p}.password`, "required");
+  });
+  const appUser = new Map();
+
   const chIds = new Set();
   cfg.channels.forEach((ch, i) => {
     const p = `channels.${i}`;
@@ -206,6 +262,8 @@ export function validate(cfg) {
       if (!validUrl(ch.server)) push(`${p}.server`, "invalid_url");
       if (!ch.key) push(`${p}.key`, "required");
       if (!["", "active", "timeSensitive", "passive", "critical"].includes(ch.level)) push(`${p}.level`, "invalid_value");
+      tpl(`${p}.copy`, ch.copy, "notify");
+      if (ch.icon && !validUrl(ch.icon)) push(`${p}.icon`, "invalid_url");
     } else if (ch.type === "telegram") {
       if (!validUrl(ch.api)) push(`${p}.api`, "invalid_url");
       if (!ch.token) push(`${p}.token`, "required");
@@ -229,6 +287,8 @@ export function validate(cfg) {
     if (rule.enabled && ports.has(portKey)) push(`${p}.local_port`, "duplicate_port");
     if (rule.enabled) ports.add(portKey);
     if (!validName(rule.name)) push(`${p}.name`, "invalid_name");
+    if ([...rule.note].length > 200) push(`${p}.note`, "too_long");
+    else if (/[\u0000-\u001f\u007f]/.test(rule.note)) push(`${p}.note`, "invalid_value");
     if (!(rule.local_port >= 1 && rule.local_port <= 65535)) push(`${p}.local_port`, "invalid_port");
     if (rule.interface && !validIfname(rule.interface)) push(`${p}.interface`, "invalid_interface");
     servers(`${p}.stun_servers`, rule.stun_servers);
@@ -271,6 +331,18 @@ export function validate(cfg) {
         if (!/^[A-Za-z0-9._-]+$/.test(a.user)) push(`${ap}.user`, "invalid_value");
         if (!a.command.trim()) push(`${ap}.command`, "required");
         tpl(`${ap}.command`, a.command, "shell");
+      } else if (a.type === "app") {
+        const app = cfg.apps.find((x) => x.id === a.app);
+        if (!app) push(`${ap}.app`, "unknown_app");
+        else {
+          const want = app.type === "plex" ? "fixed" : "follow";
+          if (rule.dnat.mode !== want) push(`${p}.dnat.mode`, "app_mode");
+          if (want === "follow" && !a.port_sync) push(`${ap}.port_sync`, "port_sync_required");
+          if (rule.enabled && a.enabled) {
+            if (appUser.has(app.id) && appUser.get(app.id) !== rule.id) push(`${ap}.app`, "app_in_use");
+            appUser.set(app.id, rule.id);
+          }
+        }
       } else if (a.type === "script") {
         if (!a.script.trim()) push(`${ap}.script`, "required");
         if (Buffer.byteLength(a.script) > 64 * 1024) push(`${ap}.script`, "too_long");
@@ -324,6 +396,9 @@ export function createPreviewServer({
   const mappings = new Map();
   const events = new Map();
   const busy = new Set();
+  // Connections paused by an auth failure; a passing check resumes them.
+  const paused = new Map([["ds", { reason: "DSM 登录失败（错误码 400）：账号或密码错误", since: nowSec() - 3600 }]]);
+  const FAKE_SPKI = "3f5a9c0e7b2d4f6a8c1e3b5d7f9a0c2e4b6d8f0a1c3e5b7d9f1a3c5e7b9d0f2a";
 
   function mapRule(rule, kind = "mapped", old = null) {
     const port = nextPort;
@@ -345,11 +420,13 @@ export function createPreviewServer({
         name: a.name,
         type: a.type,
         status: "ok",
-        message: a.type === "http" ? "HTTP 200" : a.type === "notify" ? "已发送" : "完成",
+        message: a.type === "http" ? "HTTP 200" : a.type === "notify" ? "已发送" : a.type === "app" ? `端口已改为 ${port}` : "完成",
         attempts: 1,
         ms: 180 + i * 140,
+        class: "",
       })),
       finished: time + 1,
+      notice: rule.notify && config.notify.channels.length > 0 ? "已通知" : "",
     };
     events.set(rule.id, [record, ...(events.get(rule.id) ?? [])].slice(0, 20));
   }
@@ -364,6 +441,16 @@ export function createPreviewServer({
     for (const rule of config.rules) if (rule.enabled && !mappings.has(rule.id)) mapRule(rule);
   }
   syncMappings();
+  // An older offline failure of the Plex rule, retried before the mapping above.
+  {
+    const time = nowSec() - 3 * 3600;
+    events.set("plex", [...(events.get("plex") ?? []), {
+      time, kind: "retry", addr: `${PUBLIC_IP}:41004`, old: null, ok: false, dnat: null,
+      actions: [{ id: "sync", name: "同步 Plex 公开端口", type: "app", status: "failed", message: "连接 192.168.77.20:32400 超时", attempts: 3, ms: 15020, class: "offline" }],
+      finished: time + 16,
+      notice: "离线类失败，重试仍失败才通知",
+    }]);
+  }
 
   function ruleStatus(rule, index) {
     const m = mappings.get(rule.id);
@@ -387,6 +474,62 @@ export function createPreviewServer({
       dnat: live && m ? dnatTarget(rule, m.addr) : null,
       history: m?.history ?? [],
       last_event: events.get(rule.id)?.[0] ?? null,
+      down_since: failing ? nowSec() - 12 * 60 - 30 : 0,
+    };
+  }
+
+  function appPort(app) {
+    const rule = config.rules.find((r) => r.actions.some((a) => a.type === "app" && a.app === app.id));
+    if (app.type === "plex" && rule?.dnat.mode === "fixed") {
+      const m = mappings.get(rule.id);
+      return m ? Number(m.addr.split(":")[1]) : null;
+    }
+    return app.type === "qbittorrent" ? 41006 : 40001;
+  }
+
+  function appStatus(app) {
+    const p = paused.get(app.id);
+    return {
+      id: app.id,
+      paused: !!p,
+      reason: p?.reason ?? "",
+      since: p?.since ?? 0,
+      checked: p || app.interval === 0 ? 0 : nowSec() - (app.type === "plex" ? 300 : 120),
+      port: p ? null : appPort(app),
+      error: app.type === "plex" ? "读取 Plex 设置返回 401" : "",
+    };
+  }
+
+  function appCheck(app) {
+    const ok = (key, code = "ok", params = {}) => ({ key, status: "ok", code, params });
+    const skip = (key) => ({ key, status: "skip", code: "skipped", params: {} });
+    const port = appPort(app);
+    if (app.type === "qbittorrent") {
+      return {
+        items: [ok("reach"), ok("auth", app.username ? "login" : "whitelist"), ok("random_port"), ok("upnp"), ok("port", "ok", { port: port ?? 0 })],
+        port,
+        resumed: false,
+      };
+    }
+    if (app.type === "plex") {
+      return {
+        items: [ok("reach"), { key: "auth", status: "fail", code: "unauthorized", params: { status: 401 } }, skip("manual_port"), skip("port")],
+        port: null,
+        resumed: false,
+      };
+    }
+    if (app.fingerprint === FAKE_SPKI || app.tls_name || app.url.startsWith("http://")) {
+      const tls = app.url.startsWith("http://")
+        ? { key: "tls", status: "warn", code: "plain_http", params: {} }
+        : app.tls_name ? ok("tls", "public", { name: app.tls_name }) : ok("tls", "pinned");
+      const resumed = paused.delete(app.id);
+      return { items: [ok("reach"), tls, ok("auth", "login"), ok("permission"), ok("port", "ok", { port: port ?? 0 })], port, resumed };
+    }
+    const code = app.fingerprint ? "pin_mismatch" : "untrusted";
+    return {
+      items: [ok("reach"), { key: "tls", status: "fail", code, params: { spki: FAKE_SPKI } }, skip("auth"), skip("permission"), skip("port")],
+      port: null,
+      resumed: false,
     };
   }
 
@@ -408,6 +551,8 @@ export function createPreviewServer({
         forward_dnat: true,
       },
       rules,
+      apps: config.apps.map(appStatus),
+      notify: config.notify.channels.length > 0 ? { time: nowSec() - 600, ok: true, message: "Bark 已接受" } : null,
     };
   }
 
@@ -431,7 +576,13 @@ export function createPreviewServer({
       wan: "ppp0",
       ssh_pubkey: pubkey,
       ui: { ...ui },
-      defaults: { stun_servers: [...DEFAULT_STUN], keepalive_hosts: [...DEFAULT_KEEPALIVE] },
+      lan_ip: LAN_IP,
+      defaults: {
+        stun_servers: [...DEFAULT_STUN],
+        keepalive_hosts: [...DEFAULT_KEEPALIVE],
+        templates: clone(TEMPLATES),
+        app_interval: { ...APP_INTERVAL },
+      },
       template_vars: TEMPLATE_VARS,
     }),
     status: () => (running ? { running: true, status: status() } : { running: false }),
@@ -442,6 +593,10 @@ export function createPreviewServer({
       const issues = validate(next);
       if (issues.length) return { saved: false, issues };
       const oldIds = new Set(config.rules.map((r) => r.id));
+      for (const app of next.apps) {
+        const before = config.apps.find((a) => a.id === app.id);
+        if (before && JSON.stringify(before) !== JSON.stringify(app)) paused.delete(app.id);
+      }
       config = next;
       for (const id of [...mappings.keys()]) if (!config.rules.some((r) => r.id === id && r.enabled)) mappings.delete(id);
       for (const id of [...events.keys()]) if (!config.rules.some((r) => r.id === id)) events.delete(id);
@@ -496,8 +651,19 @@ export function createPreviewServer({
       if (a.type === "ssh" && !pubkey) {
         return { id: a.id, name: a.name, type: a.type, status: "failed", message: "没有 SSH 密钥", attempts: 1, ms: 3 };
       }
-      const message = { notify: "已发送", http: "HTTP 200", gist: "已更新 Gist", ssh: "退出码 0", script: "退出码 0" }[a.type];
+      const port = mappings.get(rule.id).addr.split(":")[1];
+      const message = { notify: "已发送", http: "HTTP 200", gist: "已更新 Gist", ssh: "退出码 0", script: "退出码 0", app: `端口已是 ${port}` }[a.type];
       return { id: a.id, name: a.name, type: a.type, status: "ok", message, attempts: 1, ms: 412 };
+    },
+    test_channel: (input) => {
+      const ch = config.channels.find((c) => c.id === input?.channel);
+      if (!ch) throw new BackendError(`渠道 ${input?.channel} 不存在`);
+      return { message: { bark: "Bark 已接受", telegram: "Telegram 已接受", webhook: "HTTP 200" }[ch.type] };
+    },
+    app_check: (input) => {
+      const app = config.apps.find((a) => a.id === input?.app);
+      if (!app) throw new BackendError(`连接 ${input?.app} 不存在`);
+      return appCheck(app);
     },
     doctor: () => [
       { name: "daemon", level: running ? "ok" : "error", detail: running ? "PID 4242，运行 3 小时" : "守护进程未运行" },
@@ -571,6 +737,7 @@ export function createPreviewServer({
         id, name: "NAS 网页（Lucky）", enabled: false, proto: "tcp", local_port: 41003, interface: "",
         stun_servers: [], keepalive_hosts: [], keepalive_interval: 25, probe_interval: 300, timeout: 3, retry_interval: 10,
         dnat: { mode: "follow", host: "192.168.77.20", port: 0 },
+        note: "", notify: true,
         actions: [
           action({ id: "hook", name: "Lucky 回调脚本", type: "script", enabled: false, review: true, script: 'echo "$PUBLIC_ADDR" > /tmp/nas-addr\n' }),
         ],

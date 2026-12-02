@@ -3,7 +3,7 @@ resolver = "3"
 members = ["crates/*"]
 
 [workspace.package]
-version = "0.1.5"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.100"
 license = "MIT"
@@ -22,6 +22,12 @@ rustix = { version = "1", default-features = false, features = ["std", "fs", "pr
 # Blocking HTTPS for notify/http/gist: rustls with ring and the bundled
 # webpki roots (the router has no reliable CA store). No gzip, no tokio.
 ureq = { version = "3", default-features = false, features = ["rustls"] }
+# DSM over HTTPS checks the certificate itself (a pinned public key, or a
+# name other than the connected address), which ureq's TlsConfig cannot.
+# Same versions and features ureq already pulls in.
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+webpki-roots = { version = "1", default-features = false }
+ring = { version = "0.17", default-features = false }
 base64 = { version = "0.23", default-features = false, features = ["std"] }
 signal-hook = { version = "0.4", default-features = false }
 

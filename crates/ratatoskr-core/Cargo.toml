@@ -13,6 +13,9 @@ ratatoskr-sys.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 ureq.workspace = true
+rustls.workspace = true
+webpki-roots.workspace = true
+ring.workspace = true
 base64.workspace = true
 rustix.workspace = true
 

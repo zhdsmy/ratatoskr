@@ -23,6 +23,10 @@ pub enum Request {
         rule: String,
     },
     FwApply,
+    /// Clears an app connection's pause after a passing check.
+    Resume {
+        app: String,
+    },
     Stop,
 }
 

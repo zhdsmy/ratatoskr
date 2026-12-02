@@ -17,6 +17,18 @@ pub const HISTORY: usize = 20;
 pub struct State {
     #[serde(default)]
     pub rules: BTreeMap<String, RuleState>,
+    /// App connections by ID.
+    #[serde(default)]
+    pub apps: BTreeMap<String, AppState>,
+}
+
+/// Runtime state of an app connection.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AppState {
+    /// Paused after an auth failure: the reason; empty when active.
+    pub paused: String,
+    pub since: u64,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -30,6 +42,8 @@ pub struct RuleState {
     pub history: Vec<Mapping>,
     /// Newest first.
     pub events: Vec<EventRecord>,
+    /// The last failure notification sent, to send each failure once.
+    pub notified: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -43,7 +57,7 @@ pub struct Mapping {
 #[serde(default)]
 pub struct EventRecord {
     pub time: u64,
-    /// `mapped`, `changed`, `resync`.
+    /// `mapped`, `changed`, `resync`, `retry`, `drift`.
     pub kind: String,
     pub addr: Option<SocketAddrV4>,
     pub old: Option<SocketAddrV4>,
@@ -52,6 +66,8 @@ pub struct EventRecord {
     pub dnat: Option<String>,
     pub actions: Vec<ActionResult>,
     pub finished: u64,
+    /// What happened to the global notification; empty when none applies.
+    pub notice: String,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -66,6 +82,9 @@ pub struct ActionResult {
     pub message: String,
     pub attempts: u32,
     pub ms: u64,
+    /// Failure class: `offline`, `auth`, `mismatch`, `setup` or empty.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub class: String,
 }
 
 impl ActionResult {
@@ -99,6 +118,21 @@ impl State {
     /// Drops state of rules that no longer exist.
     pub fn retain(&mut self, ids: &[&str]) {
         self.rules.retain(|k, _| ids.contains(&k.as_str()));
+    }
+
+    /// Drops state of app connections that no longer exist.
+    pub fn retain_apps(&mut self, ids: &[&str]) {
+        self.apps.retain(|k, _| ids.contains(&k.as_str()));
+    }
+
+    /// IDs of paused app connections.
+    #[must_use]
+    pub fn paused(&self) -> Vec<String> {
+        self.apps
+            .iter()
+            .filter(|(_, a)| !a.paused.is_empty())
+            .map(|(id, _)| id.clone())
+            .collect()
     }
 }
 

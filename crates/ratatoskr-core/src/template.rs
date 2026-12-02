@@ -1,7 +1,10 @@
 //! `{{name}}` templates for action text. Each place a template is used has
 //! its own variable set: a shell command gets only values the daemon has
 //! validated (addresses, ports, IDs), never free text; a URL gets its
-//! values percent-encoded.
+//! values percent-encoded; a JSON body gets them escaped as string content.
+//!
+//! In notification text, a line whose variables all render empty is
+//! dropped, so optional values (old address, note) need no conditionals.
 
 use std::collections::BTreeMap;
 
@@ -9,6 +12,8 @@ use std::collections::BTreeMap;
 pub enum Context {
     /// Notification title and body.
     Notify,
+    /// A notification webhook body: notification variables, JSON-escaped.
+    Json,
     /// A URL: values are percent-encoded.
     Url,
     /// Request bodies, header values, gist content.
@@ -34,13 +39,13 @@ const SAFE: &[&str] = &[
 ];
 /// Free text, not for shell commands.
 const TEXT: &[&str] = &["name", "target"];
-/// Only notifications know the outcome.
-const OUTCOME: &[&str] = &["result", "ok"];
+/// Only notifications know the outcome, the note and STUN outages.
+const OUTCOME: &[&str] = &["result", "ok", "headline", "note", "down_for", "error"];
 
 fn allowed(name: &str, ctx: Context) -> bool {
     SAFE.contains(&name)
         || (ctx != Context::Shell && TEXT.contains(&name))
-        || (ctx == Context::Notify && OUTCOME.contains(&name))
+        || (matches!(ctx, Context::Notify | Context::Json) && OUTCOME.contains(&name))
 }
 
 /// The variable names a context accepts, for the page's help text.
@@ -108,6 +113,10 @@ pub fn check(text: &str, ctx: Context) -> Result<(), String> {
 /// become empty; a malformed template renders as written.
 #[must_use]
 pub fn render(text: &str, vars: &Vars, ctx: Context) -> String {
+    if ctx == Context::Notify {
+        let lines: Vec<String> = text.split('\n').filter_map(|l| render_line(l, vars)).collect();
+        return lines.join("\n");
+    }
     let Ok(segments) = parse(text) else {
         return text.to_owned();
     };
@@ -117,16 +126,48 @@ pub fn render(text: &str, vars: &Vars, ctx: Context) -> String {
             Segment::Lit(lit) => out.push_str(lit),
             Segment::Var(name) if allowed(name, ctx) => {
                 let value = vars.get(name).unwrap_or_default();
-                if ctx == Context::Url {
-                    out.push_str(&encode(value));
-                } else {
-                    out.push_str(value);
+                match ctx {
+                    Context::Url => out.push_str(&encode(value)),
+                    Context::Json => out.push_str(&json_escape(value)),
+                    _ => out.push_str(value),
                 }
             }
             Segment::Var(_) => {}
         }
     }
     out
+}
+
+/// One notification line; `None` when it has variables and all are empty.
+fn render_line(line: &str, vars: &Vars) -> Option<String> {
+    let Ok(segments) = parse(line) else {
+        return Some(line.to_owned());
+    };
+    let mut out = String::with_capacity(line.len());
+    let (mut seen, mut filled) = (false, false);
+    for seg in segments {
+        match seg {
+            Segment::Lit(lit) => out.push_str(lit),
+            Segment::Var(name) => {
+                seen = true;
+                let value = if allowed(name, Context::Notify) {
+                    vars.get(name).unwrap_or_default()
+                } else {
+                    ""
+                };
+                filled |= !value.is_empty();
+                out.push_str(value);
+            }
+        }
+    }
+    (!seen || filled).then_some(out)
+}
+
+/// The content of a JSON string literal for `value`, without the quotes.
+#[must_use]
+pub fn json_escape(value: &str) -> String {
+    let quoted = serde_json::Value::String(value.to_owned()).to_string();
+    quoted[1..quoted.len() - 1].to_owned()
 }
 
 /// Percent-encodes everything except RFC 3986 unreserved characters.
@@ -177,5 +218,24 @@ mod tests {
         assert_eq!(render("{\"a\": {{port}}}", &vars(), Context::Text), "{\"a\": 40001}");
         assert!(names(Context::Shell).contains(&"port"));
         assert!(!names(Context::Shell).contains(&"name"));
+        assert!(check("{{note}}", Context::Text).is_err());
+        assert!(check("{{note}} {{down_for}}", Context::Json).is_ok());
+    }
+
+    #[test]
+    fn notify_drops_lines_whose_variables_are_all_empty() {
+        let v = vars();
+        let text = "地址：{{ip}}:{{port}}\n原地址：{{old_addr}}\n固定一行\n{{note}}";
+        assert_eq!(render(text, &v, Context::Notify), "地址：203.0.113.5:40001\n固定一行");
+    }
+
+    #[test]
+    fn json_escapes_values() {
+        let mut v = vars();
+        v.set("result", "a \"b\"\nc\\");
+        assert_eq!(
+            render("{\"r\": \"{{result}}\"}", &v, Context::Json),
+            "{\"r\": \"a \\\"b\\\"\\nc\\\\\"}"
+        );
     }
 }

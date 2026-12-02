@@ -17,9 +17,9 @@ import { localizeKumoLabels } from "../i18n/kumo-labels";
 import { getKumoTranslations, t as translate, translateError, type MessageKey } from "../i18n";
 import { annotate, stripMeta } from "../core/config";
 import { createClient, RpcError, type CallOptions, type Client } from "../core/rpc";
-import type { Config, Issue, LoadData, SaveReply, Status, StatusReply, UiLang, UiMode } from "../core/types";
+import type { Config, Issue, LoadData, Rule, SaveReply, Status, StatusReply, UiLang, UiMode } from "../core/types";
 
-export type TabId = "overview" | "rules" | "channels" | "settings" | "diagnostics";
+export type TabId = "overview" | "rules" | "apps" | "channels" | "settings" | "diagnostics";
 
 export const STATUS_FILE_POLL_MS = 5_000;
 export const STATUS_CALL_MS = 30_000;
@@ -34,9 +34,10 @@ export interface AppContextValue {
   overlays: HTMLElement;
   tab: TabId;
   setTab: (tab: TabId) => void;
-  /** Rule the Rules tab should open, set by the overview's Edit. */
-  editRequest: { id: string; seq: number } | null;
+  /** Rule the Rules tab should open: a saved one by ID (overview Edit) or a new draft (an app's Create rule). */
+  editRequest: { id: string; draft?: Rule; seq: number } | null;
   openRuleEditor: (id: string) => void;
+  openNewRule: (draft: Rule) => void;
   data: LoadData | null;
   /** The loaded config with page metadata (`$key`, `$orig`). */
   config: Config | null;
@@ -80,7 +81,7 @@ function Inner({ themeRoot, overlays, client, children }: {
   const [mode, setMode] = useState<UiMode>("system");
   const [dark, setDark] = useState(systemDark);
   const [tab, setTab] = useState<TabId>("overview");
-  const [editRequest, setEditRequest] = useState<{ id: string; seq: number } | null>(null);
+  const [editRequest, setEditRequest] = useState<{ id: string; draft?: Rule; seq: number } | null>(null);
   const [data, setData] = useState<LoadData | null>(null);
   const [config, setConfig] = useState<Config | null>(null);
   const [enabled, setEnabledState] = useState<boolean | null>(null);
@@ -298,15 +299,20 @@ function Inner({ themeRoot, overlays, client, children }: {
     setTab("rules");
   }, []);
 
+  const openNewRule = useCallback((draft: Rule) => {
+    setEditRequest((prev) => ({ id: draft.id, draft, seq: (prev?.seq ?? 0) + 1 }));
+    setTab("rules");
+  }, []);
+
   const savedSecrets = useMemo(() => new Set(data?.secrets ?? []), [data]);
 
   const value = useMemo<AppContextValue>(() => ({
-    lang, mode, overlays, tab, setTab, editRequest, openRuleEditor,
+    lang, mode, overlays, tab, setTab, editRequest, openRuleEditor, openNewRule,
     data, config, savedSecrets, enabled, running, status, loadError, loginExpired,
     savingUi, uiError, changeLang, changeMode, call, reload, refreshStatus, setEnabled,
     saveConfig, t, tError, notify,
   }), [
-    lang, mode, overlays, tab, editRequest, openRuleEditor, data, config, savedSecrets, enabled,
+    lang, mode, overlays, tab, editRequest, openRuleEditor, openNewRule, data, config, savedSecrets, enabled,
     running, status, loadError, loginExpired, savingUi, uiError, changeLang, changeMode, call,
     reload, refreshStatus, setEnabled, saveConfig, t, tError, notify,
   ]);

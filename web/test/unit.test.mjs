@@ -11,6 +11,10 @@ import {
 import {
   actionSecrets,
   annotate,
+  appSecrets,
+  isLanIpv4,
+  ruleFromApp,
+  urlHostPort,
   channelSecrets,
   clearList,
   differs,
@@ -128,8 +132,17 @@ function sampleConfig() {
   return {
     schema: 1,
     general: { wan_interface: "", stun_servers: ["stun.example.net:3478"], keepalive_hosts: [], validate: true },
+    notify: {
+      channels: ["bark"], update: true, failure: true, down: true, up: true, down_after: 300,
+      templates: { update: { title: "", body: "" }, failure: { title: "", body: "" }, down: { title: "", body: "" }, up: { title: "", body: "" } },
+    },
+    apps: [
+      { id: "qb", name: "qBittorrent", type: "qbittorrent", url: "http://192.168.77.10:8080", username: "admin", password: "", interval: 600 },
+      { id: "plex", name: "Plex", type: "plex", url: "http://192.168.77.20:32400", token: "", interval: 600 },
+      { id: "ds", name: "", type: "downloadstation", url: "https://nas.example.com", username: "r", password: "", tls_name: "", fingerprint: "", interval: 1800 },
+    ],
     channels: [
-      { id: "bark", name: "", type: "bark", server: "https://api.day.app", key: "", group: "", sound: "", level: "" },
+      { id: "bark", name: "", type: "bark", server: "https://api.day.app", key: "", group: "", sound: "", level: "", copy: "", icon: "" },
       {
         id: "hook", name: "", type: "webhook", url: "", method: "POST", body: "",
         headers: [{ name: "Authorization", value: "", secret: true }, { name: "X-Plain", value: "1", secret: false }],
@@ -140,6 +153,8 @@ function sampleConfig() {
         id: "qb", name: "qB", enabled: true, proto: "tcp", local_port: 41000, interface: "",
         stun_servers: [], keepalive_hosts: [], keepalive_interval: 25, probe_interval: 300, timeout: 3, retry_interval: 10,
         dnat: { mode: "none", host: "", port: 0 },
+        note: "",
+        notify: true,
         actions: [
           { id: "gist", name: "", type: "gist", enabled: true, port_sync: false, stop_on_failure: false, retries: 2, timeout: 20, review: false, gist_id: "a", token: "", file: "f", content: "" },
         ],
@@ -207,6 +222,37 @@ test("secret paths follow ui-rpc §4 and detect renames", () => {
   assert.equal(secretState(channelSecrets(fresh)[0], saved, none), "empty");
 
   assert.deepEqual(clearList(new Set(["channels/bark/key", "channels/gone/key"]), saved), ["channels/bark/key"]);
+
+  const [qbPass] = appSecrets(cfg.apps[0]);
+  assert.deepEqual([qbPass.field, qbPass.path], ["password", "apps/qb/password"]);
+  assert.equal(secretState(qbPass, new Set(["apps/qb/password"]), none), "saved");
+  assert.equal(secretState(appSecrets({ ...cfg.apps[0], id: "qb2" })[0], new Set(["apps/qb/password"]), none), "moved");
+  assert.equal(appSecrets(cfg.apps[1])[0].path, "apps/plex/token");
+});
+
+test("a rule created from a connection is prefilled by app type", () => {
+  const cfg = annotate(sampleConfig());
+  assert.deepEqual(urlHostPort("http://192.168.77.10:8080"), { host: "192.168.77.10", port: 8080 });
+  assert.deepEqual(urlHostPort("https://nas.example.com"), { host: "nas.example.com", port: 443 });
+  assert.equal(urlHostPort("ftp://x"), null);
+  assert.equal(isLanIpv4("192.168.77.10"), true);
+  assert.equal(isLanIpv4("203.0.113.5"), false);
+
+  const qb = ruleFromApp(cfg, cfg.apps[0]);
+  assert.equal(qb.name, "qBittorrent");
+  assert.equal(qb.id, "qbittorrent");
+  assert.equal(qb.proto, "tcp");
+  assert.deepEqual(qb.dnat, { mode: "follow", host: "192.168.77.10", port: 0 });
+  assert.equal(qb.actions.length, 1);
+  assert.equal(qb.actions[0].type, "app");
+  assert.equal(qb.actions[0].app, "qb");
+  assert.equal(qb.actions[0].port_sync, true);
+  assert.equal(qb.actions[0].stop_on_failure, true);
+
+  const plex = ruleFromApp(cfg, cfg.apps[1]);
+  assert.deepEqual(plex.dnat, { mode: "fixed", host: "192.168.77.20", port: 32400 });
+  // A host name is not a DNAT target.
+  assert.deepEqual(ruleFromApp(cfg, cfg.apps[2]).dnat, { mode: "follow", host: "", port: 0 });
 });
 
 test("issue helpers split paths by editor and field", () => {

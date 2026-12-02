@@ -5,6 +5,9 @@
 //!    succeeded (otherwise DNAT keeps its old target);
 //! 3. the other actions, honouring "stop on failure";
 //! 4. notifications whose `when` matches the outcome.
+//!
+//! A failed notification does not make the event fail: the event result
+//! decides retries, and retrying would rerun the port sync.
 
 use std::cell::Cell;
 use std::time::Duration;
@@ -35,8 +38,9 @@ struct Run<'a, 'h> {
     results: Vec<ActionResult>,
 }
 
-/// Runs the pipeline for one event and returns its record.
-pub fn run(exec: &Exec<'_>, hooks: &Hooks<'_>, rule: &Rule, ev: &Event) -> EventRecord {
+/// Runs the pipeline for one event and returns its record and the outcome
+/// lines (for the global notification).
+pub fn run(exec: &Exec<'_>, hooks: &Hooks<'_>, rule: &Rule, ev: &Event) -> (EventRecord, Outcome) {
     let mut run = Run {
         exec,
         hooks,
@@ -96,16 +100,18 @@ pub fn run(exec: &Exec<'_>, hooks: &Hooks<'_>, rule: &Rule, ev: &Event) -> Event
         }
     }
 
-    EventRecord {
+    let record = EventRecord {
         time: ev.time,
         kind: ev.kind.clone(),
         addr: Some(ev.addr),
         old: ev.old,
-        ok: ok && run.results.iter().all(|r| r.status != "failed"),
+        ok,
         dnat,
         actions: run.results,
         finished: crate::time::now(),
-    }
+        notice: String::new(),
+    };
+    (record, outcome)
 }
 
 impl Run<'_, '_> {
@@ -255,6 +261,7 @@ mod tests {
             paths: &paths,
             cfg,
             secrets: vec![],
+            paused: vec![],
         };
         let switch = |p: u16| {
             switched.lock().unwrap().push(p);
@@ -265,7 +272,7 @@ mod tests {
             clock: &|| true,
             stop: &|| false,
         };
-        run(&exec, &hooks, &cfg.rules[0], ev)
+        run(&exec, &hooks, &cfg.rules[0], ev).0
     }
 
     fn fail_on(prefix: &str) -> FakeRunner {
@@ -295,9 +302,9 @@ mod tests {
         assert_eq!(order, ["/bin/sh -c sync", "/bin/sh -c gist"]);
         assert_eq!(*switched.lock().unwrap(), [40001]);
         assert_eq!(rec.dnat.as_deref(), Some("192.168.77.8:40001"));
-        // The webhook at port 9 refuses: the notification fails, so the event does too.
+        // The webhook at port 9 refuses: the notification fails, the event does not.
         assert_eq!(rec.actions[2].status, "failed");
-        assert!(!rec.ok);
+        assert!(rec.ok);
     }
 
     #[test]

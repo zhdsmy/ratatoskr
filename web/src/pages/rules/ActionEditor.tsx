@@ -13,7 +13,8 @@ import {
   useIssueTexts,
 } from "../../components/Fields";
 import { HeadersEditor } from "../../components/HeadersEditor";
-import { fieldIssues, secretState, type SecretRef } from "../../core/config";
+import { appDnatMode, fieldIssues, secretState, type SecretRef } from "../../core/config";
+import { translateOr } from "../../i18n";
 import type { Action, When } from "../../core/types";
 
 export const METHODS = ["GET", "POST", "PUT", "PATCH", "DELETE"] as const;
@@ -25,7 +26,7 @@ export const SCRIPT_ENV = [
 
 /** Action fields the editor shows issues for (relative to `actions.<i>`). */
 export const ACTION_FIELDS =
-  /^(id|name|retries|timeout|port_sync|channel|when|title|body|method|url|expect|gist_id|token|file|content|host|port|user|command|script|headers\.\d+\.(name|value))$/;
+  /^(id|name|retries|timeout|port_sync|channel|when|title|body|method|url|expect|gist_id|token|file|content|host|port|user|command|script|app|headers\.\d+\.(name|value))$/;
 
 export function ActionEditor({
   action,
@@ -45,7 +46,7 @@ export function ActionEditor({
   onClear: (path: string) => void;
   onUndoClear: (path: string) => void;
 }) {
-  const { config, data, savedSecrets, setTab, t } = useApp();
+  const { config, data, lang, savedSecrets, setTab, t } = useApp();
   const err = (field: string) => fieldIssues(issues, field);
   const set = (patch: Partial<Action>) => onChange({ ...action, ...patch } as Action);
   const secret = (field: string) => {
@@ -337,6 +338,46 @@ export function ActionEditor({
         </div>
       )}
 
+      {action.type === "app" && (
+        <div className="grid gap-4">
+          {(config?.apps.length ?? 0) === 0 && (
+            <Banner
+              variant="alert"
+              size="sm"
+              title={t("action.app.noApp")}
+              action={
+                <Button size="sm" variant="secondary" onClick={() => setTab("apps")}>
+                  {t("action.app.goApps")}
+                </Button>
+              }
+            />
+          )}
+          <SelectField
+            label={t("action.app.app")}
+            className="@md:w-1/2"
+            value={action.app}
+            items={Object.fromEntries([
+              ...(config?.apps ?? []).map((a) => [
+                a.id,
+                `${a.name || a.id} (${translateOr(lang, "apps.type", a.type)})`,
+              ]),
+              ...(action.app && !config?.apps.some((a) => a.id === action.app) ? [[action.app, action.app]] : []),
+            ])}
+            errors={e1}
+            onChange={(app) => set({ app })}
+          />
+          {(() => {
+            const app = config?.apps.find((a) => a.id === action.app);
+            if (!app) return null;
+            return (
+              <p className="text-xs text-kumo-subtle">
+                {t(appDnatMode(app.type) === "follow" ? "action.app.listen" : "action.app.publish")}
+              </p>
+            );
+          })()}
+        </div>
+      )}
+
       {action.type === "script" && (
         <TextAreaField
           label={t("action.script.script")}
@@ -363,16 +404,16 @@ export function ActionEditor({
 
 // Type-specific fields in display order, so issue lookups stay in step with the form.
 function firstField(type: Action["type"]): string {
-  return { notify: "channel", http: "method", gist: "gist_id", ssh: "host", script: "script" }[type];
+  return { notify: "channel", http: "method", gist: "gist_id", ssh: "host", script: "script", app: "app" }[type];
 }
 function secondField(type: Action["type"]): string {
-  return { notify: "title", http: "url", gist: "token", ssh: "port", script: "-" }[type];
+  return { notify: "title", http: "url", gist: "token", ssh: "port", script: "-", app: "-" }[type];
 }
 function thirdField(type: Action["type"]): string {
-  return { notify: "body", http: "body", gist: "file", ssh: "user", script: "-" }[type];
+  return { notify: "body", http: "body", gist: "file", ssh: "user", script: "-", app: "-" }[type];
 }
 function fourthField(type: Action["type"]): string {
-  return { notify: "-", http: "-", gist: "content", ssh: "command", script: "-" }[type];
+  return { notify: "-", http: "-", gist: "content", ssh: "command", script: "-", app: "-" }[type];
 }
 
 function SecretBox({

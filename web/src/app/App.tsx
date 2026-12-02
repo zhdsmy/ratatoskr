@@ -13,6 +13,7 @@ import { HEADER_VARIANT, headerState } from "../core/format";
 import type { UiLang, UiMode } from "../core/types";
 import { OverviewPage } from "../pages/OverviewPage";
 import { RulesPage } from "../pages/RulesPage";
+import { AppsPage } from "../pages/AppsPage";
 import { ChannelsPage } from "../pages/ChannelsPage";
 import { SettingsPage } from "../pages/SettingsPage";
 import { DiagnosticsPage } from "../pages/DiagnosticsPage";
@@ -26,6 +27,7 @@ declare global {
 const PAGES: Record<TabId, () => React.JSX.Element | null> = {
   overview: OverviewPage,
   rules: RulesPage,
+  apps: AppsPage,
   channels: ChannelsPage,
   settings: SettingsPage,
   diagnostics: DiagnosticsPage,
@@ -50,6 +52,7 @@ function AppShell() {
   const tabItems: Array<{ value: TabId; label: string }> = [
     { value: "overview", label: t("tab.overview") },
     { value: "rules", label: t("tab.rules") },
+    { value: "apps", label: t("tab.apps") },
     { value: "channels", label: t("tab.channels") },
     { value: "settings", label: t("tab.settings") },
     { value: "diagnostics", label: t("tab.diagnostics") },

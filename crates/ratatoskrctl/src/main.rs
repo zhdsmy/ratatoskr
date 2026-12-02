@@ -269,6 +269,7 @@ pub(crate) fn run_test_action(
         paths,
         cfg: &cfg,
         secrets: config::secret_values(&cfg),
+        paused: st.paused(),
     };
     let mut quick = action.clone();
     quick.retries = 0;

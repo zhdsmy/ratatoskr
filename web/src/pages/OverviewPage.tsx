@@ -7,7 +7,7 @@ import { useApp } from "../app/context";
 import { ConfirmDialog } from "../components/ConfirmDialog";
 import { CopyInline } from "../components/CopyInline";
 import { DetailItem, DetailList, SectionCard } from "../components/SectionCard";
-import { Ago, ResultBadge } from "../components/Bits";
+import { Ago, ResultBadge, useDuration } from "../components/Bits";
 import { formatTime, phaseVariant } from "../core/format";
 import { translateOr } from "../i18n";
 import type { RuleStatus } from "../core/types";
@@ -167,6 +167,7 @@ function RuleRow({ rule, now }: { rule: RuleStatus; now: number }) {
   const live = running && rule.enabled;
   const phase = !rule.enabled ? "disabled" : rule.phase || "idle";
   const ev = rule.last_event;
+  const duration = useDuration();
   return (
     <li className="grid gap-3 rounded-lg border border-kumo-line p-3 @md:p-4">
       <div className="flex flex-wrap items-center justify-between gap-2">
@@ -177,6 +178,11 @@ function RuleRow({ rule, now }: { rule: RuleStatus; now: number }) {
             </span>
             <Badge variant={phaseVariant(rule)}>{translateOr(lang, "phase", phase)}</Badge>
             {rule.busy && <Badge variant="info">{t("overview.busy")}</Badge>}
+            {rule.enabled && (rule.down_since ?? 0) > 0 && (
+              <Badge variant="warning">
+                {t("overview.downFor", { d: duration(now - (rule.down_since ?? 0)) })}
+              </Badge>
+            )}
           </div>
           <span className="text-xs text-kumo-subtle">
             {t("overview.ruleMeta", { proto: rule.proto.toUpperCase(), port: rule.local_port })}

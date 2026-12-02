@@ -11,6 +11,26 @@ export function Ago({ secs, now }: { secs: number; now: number }) {
   return <span title={formatTime(secs)}>{t(`ago.${unit}`, { n })}</span>;
 }
 
+/** A duration in its largest unit, e.g. "12 分钟". */
+export function useDuration() {
+  const { t } = useApp();
+  return (secs: number) => {
+    const [n, unit] = ago(0, Math.max(0, secs));
+    return t(`dur.${unit}`, { n });
+  };
+}
+
+/** Failure class of an action result: `offline`, `auth`, `mismatch`, `setup`. */
+export function ClassBadge({ cls }: { cls?: string }) {
+  const { lang } = useApp();
+  if (!cls) return null;
+  return (
+    <Badge variant="outline" className="border-kumo-line">
+      {translateOr(lang, "class", cls)}
+    </Badge>
+  );
+}
+
 export function ResultBadge({ ok }: { ok: boolean }) {
   const { t } = useApp();
   return <Badge variant={ok ? "success" : "error"}>{ok ? t("result.ok") : t("result.failed")}</Badge>;
@@ -50,6 +70,11 @@ export function EventItem({ ev }: { ev: EventRecord }) {
             {t("events.dnat")} <span data-raw-value="true" className="font-mono">{ev.dnat}</span>
           </span>
         )}
+        {ev.notice && (
+          <span>
+            {t("events.notice")} <span data-raw-value="true">{ev.notice}</span>
+          </span>
+        )}
       </div>
       {ev.actions.length > 0 && (
         <ul className="grid gap-1.5 border-l border-kumo-line ps-3">
@@ -57,6 +82,7 @@ export function EventItem({ ev }: { ev: EventRecord }) {
             <li key={a.id + i} className="grid gap-0.5">
               <span className="flex flex-wrap items-center gap-2 text-sm">
                 <StatusBadge status={a.status} />
+                <ClassBadge cls={a.class} />
                 <span data-raw-value="true" className="text-kumo-default">{a.name || a.id}</span>
                 <span className="text-xs text-kumo-subtle">
                   {translateOr(lang, "action.type", a.type)} · {t("events.attempts", { n: a.attempts, ms: a.ms })}

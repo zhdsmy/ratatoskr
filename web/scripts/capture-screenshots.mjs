@@ -11,8 +11,8 @@ const OUT = resolve(import.meta.dirname, "../test-results/shots");
 await mkdir(OUT, { recursive: true });
 
 const TABS = {
-  "zh-CN": { overview: "概览", rules: "规则", channels: "通知", settings: "设置", diagnostics: "诊断" },
-  en: { overview: "Overview", rules: "Rules", channels: "Notifications", settings: "Settings", diagnostics: "Diagnostics" },
+  "zh-CN": { overview: "概览", rules: "规则", apps: "应用", channels: "通知", settings: "设置", diagnostics: "诊断" },
+  en: { overview: "Overview", rules: "Rules", apps: "Apps", channels: "Notifications", settings: "Settings", diagnostics: "Diagnostics" },
 };
 
 const browser = await chromium.launch();

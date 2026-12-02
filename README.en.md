@@ -10,7 +10,14 @@ and handles what has to happen when the public port changes:
 - **Port forwarding on the router**: DNAT in the plugin's own iptables
   chains, never in the firmware's port-forward list (`vts_rulelist`). A
   firewall rebuild re-applies the chains without dropping the mapping.
-- **Notifications**: Bark, Telegram, generic webhooks.
+- **App connections**: built-in adapters for qBittorrent, Download Station
+  and Plex write the public port into the app's settings, read it back and
+  reconcile it periodically. Each connection has setup steps and a read-only
+  "Check connection".
+- **Notifications**: Bark, Telegram, generic webhooks. Set them up once on
+  the Notifications tab: mapping updates, failed actions, STUN outages and
+  recoveries are sent with built-in templates, and a repeated failure is
+  sent only once.
 - **Sync**: HTTP callbacks, GitHub Gist, SSH commands (pinned host keys),
   local scripts.
 - **Follow the public port**: the DNAT target port can follow the public
@@ -31,7 +38,9 @@ To upgrade, install the new package the same way. Upgrades keep
 `/koolshare/configs/ratatoskr/` (rules, channels, secrets) and the current
 port forwards; when the new version fails to start, the old one is restored.
 Uninstalling keeps the configuration directory for a later reinstall; delete
-it by hand when you no longer need it.
+it by hand when you no longer need it. Uninstalling or deleting an app
+connection does not take back the access an app gave the router; revoke it
+as described in "App connection access".
 
 ### Verify the download
 
@@ -54,6 +63,21 @@ The public key is in `packaging/keys/`.
    confirm them.
 3. Disable one rule in Lucky, enable its counterpart in Ratatoskr, then check
    the mapping, the forward and the action results.
+
+## App connection access
+
+An app connection gives the router write access to the app. The Apps tab
+states this next to each connection. To revoke it, change the app:
+
+| App | Access the router has | How to revoke |
+|---|---|---|
+| qBittorrent | Full WebUI control, including "Run external program on completion" (commands on the qBittorrent host) | Change the WebUI password. With the whitelist method, remove the router IP from "Bypass authentication for clients in whitelisted IP subnets" |
+| Plex | Server owner level | Remove the router IP from "Settings → Network → List of IP addresses and networks that are allowed without auth". If you entered a token, remove its device under "Authorized Devices" in your Plex account |
+| Download Station | Full NAS administrator (dedicated account) | Disable or delete the dedicated account in DSM "Control Panel → User & Group" |
+
+With the whitelist methods, LAN devices that reach qBittorrent or Plex
+through the public address are NATed to the router IP and get the same
+access.
 
 ## Command line
 
