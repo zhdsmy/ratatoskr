@@ -188,6 +188,26 @@ pub fn apply_plan(runner: &dyn Runner, paths: &Paths, plan: &fw::Plan) -> Result
     fw::apply(runner, plan)
 }
 
+/// Connects to each TCP target in `plan` that is new, changed, or failed
+/// last time, and records the result per rule. Logs only when a result
+/// changes.
+fn probe_targets(seen: &mut BTreeMap<String, (SocketAddrV4, bool)>, plan: &fw::Plan) {
+    seen.retain(|id, _| plan.forwards.iter().any(|f| &f.rule == id));
+    for f in plan.forwards.iter().filter(|f| f.proto == Proto::Tcp) {
+        let before = seen.get(&f.rule).filter(|(t, _)| *t == f.target).map(|(_, ok)| *ok);
+        if before == Some(true) {
+            continue;
+        }
+        let ok = std::net::TcpStream::connect_timeout(&f.target.into(), Duration::from_secs(3)).is_ok();
+        match (before, ok) {
+            (None, false) => warn!(&f.rule, "DNAT 目标 {} 没有响应 TCP 连接", f.target),
+            (Some(false), true) => info!(&f.rule, "DNAT 目标 {} 已响应", f.target),
+            _ => {}
+        }
+        seen.insert(f.rule.clone(), (f.target, ok));
+    }
+}
+
 /// Failed events for the current mapping are retried after 5 minutes,
 /// doubling up to 6 hours.
 fn retry_due(rs: &RuleState, addr: SocketAddrV4, now: u64) -> bool {
@@ -561,20 +581,10 @@ impl Shared {
         result
     }
 
-    /// Connects once to each TCP target that is new or changed.
+    /// Probes TCP targets that are new, changed, or failed last time.
     fn check_targets(&self, plan: &fw::Plan) {
         let mut seen = lock_of(&self.targets);
-        seen.retain(|id, _| plan.forwards.iter().any(|f| &f.rule == id));
-        for f in plan.forwards.iter().filter(|f| f.proto == Proto::Tcp) {
-            if seen.get(&f.rule).is_some_and(|(t, _)| *t == f.target) {
-                continue;
-            }
-            let ok = std::net::TcpStream::connect_timeout(&f.target.into(), Duration::from_secs(3)).is_ok();
-            if !ok {
-                warn!(&f.rule, "DNAT 目标 {} 没有响应 TCP 连接", f.target);
-            }
-            seen.insert(f.rule.clone(), (f.target, ok));
-        }
+        probe_targets(&mut seen, plan);
         let mut live = lock_of(&self.live);
         for (id, l) in live.iter_mut() {
             l.target_ok = seen.get(id).map(|(_, ok)| *ok);
@@ -621,9 +631,14 @@ impl Shared {
                 error!("daemon", "应用 DNAT 失败：{e}");
             }
         } else {
-            let mut fs = lock_of(&self.fw);
-            fs.checked = time::now();
-            fs.forwards = plan.forwards.len();
+            {
+                let mut fs = lock_of(&self.fw);
+                fs.checked = time::now();
+                fs.forwards = plan.forwards.len();
+            }
+            // An app that moved to a synced port may listen a few seconds
+            // after the DNAT switch.
+            self.check_targets(&plan);
         }
         lock_of(&self.fw).forward_dnat = fw::forward_accepts_dnat(self.runner.as_ref());
         self.write_status();
@@ -830,6 +845,41 @@ mod tests {
 
     fn addr(port: u16) -> SocketAddrV4 {
         SocketAddrV4::new([203, 0, 113, 5].into(), port)
+    }
+
+    #[test]
+    fn failed_targets_are_probed_again() {
+        let local = |l: &std::net::TcpListener| match l.local_addr().unwrap() {
+            std::net::SocketAddr::V4(a) => a,
+            std::net::SocketAddr::V6(_) => panic!("bound to IPv4"),
+        };
+        // A free port: bind, note it, release it.
+        let target = local(&std::net::TcpListener::bind("127.0.0.1:0").unwrap());
+        let plan = fw::Plan {
+            wans: vec!["ppp0".into()],
+            forwards: vec![fw::Forward {
+                rule: "r".into(),
+                proto: Proto::Tcp,
+                port: 41000,
+                target,
+            }],
+        };
+        let mut seen = BTreeMap::new();
+        probe_targets(&mut seen, &plan);
+        assert_eq!(seen["r"], (target, false));
+
+        // The app starts listening after the DNAT switch.
+        let app = std::net::TcpListener::bind(target).unwrap();
+        probe_targets(&mut seen, &plan);
+        assert_eq!(seen["r"], (target, true));
+
+        // A good result is kept; the target is not probed again.
+        drop(app);
+        probe_targets(&mut seen, &plan);
+        assert_eq!(seen["r"], (target, true));
+
+        probe_targets(&mut seen, &fw::Plan::default());
+        assert!(seen.is_empty(), "removed rules are forgotten");
     }
 
     #[test]

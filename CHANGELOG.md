@@ -6,6 +6,10 @@ All notable changes are listed here. Versions follow [Semantic Versioning](https
 
 ### Fixed
 
+- A DNAT target that did not answer right after the switch stayed marked
+  unreachable until the next mapping change, which is common for `follow`
+  rules: the app starts listening on the synced port a few seconds later.
+  The 30-second self-check now probes failed targets again.
 - `ssh-trust` left `known_hosts` with the mode dbclient gave it, which
   follows the caller's umask (0666 from a router shell). It is now 0600.
 
