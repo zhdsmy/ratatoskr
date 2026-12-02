@@ -4,6 +4,8 @@ All notable changes are listed here. Versions follow [Semantic Versioning](https
 
 ## [Unreleased]
 
+## [0.1.3] - 2026-12-02
+
 ### Fixed
 
 - A DNAT target that did not answer right after the switch stayed marked
@@ -56,7 +58,8 @@ All notable changes are listed here. Versions follow [Semantic Versioning](https
   install and upgrade that keep the configuration and roll back on failure,
   uninstall, watchdog.
 
-[Unreleased]: https://github.com/zhdsmy/ratatoskr/compare/v0.1.2...HEAD
+[Unreleased]: https://github.com/zhdsmy/ratatoskr/compare/v0.1.3...HEAD
+[0.1.3]: https://github.com/zhdsmy/ratatoskr/compare/v0.1.2...v0.1.3
 [0.1.2]: https://github.com/zhdsmy/ratatoskr/compare/v0.1.1...v0.1.2
 [0.1.1]: https://github.com/zhdsmy/ratatoskr/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/zhdsmy/ratatoskr/releases/tag/v0.1.0
