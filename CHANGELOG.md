@@ -4,6 +4,11 @@ All notable changes are listed here. Versions follow [Semantic Versioning](https
 
 ## [Unreleased]
 
+### Fixed
+
+- `ssh-trust` left `known_hosts` with the mode dbclient gave it, which
+  follows the caller's umask (0666 from a router shell). It is now 0600.
+
 ## [0.1.2] - 2026-12-02
 
 ### Fixed

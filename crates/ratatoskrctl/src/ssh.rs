@@ -1,6 +1,7 @@
 //! SSH key and host trust for `ssh` actions. The key lives in the config
 //! directory; dbclient reads `known_hosts` under a private `HOME`.
 
+use std::os::unix::fs::PermissionsExt;
 use std::time::Duration;
 
 use ratatoskr_core::paths::Paths;
@@ -88,6 +89,13 @@ pub fn trust(paths: &Paths, target: &str, port: Option<&str>) -> Result<Vec<Stri
         .timeout(Duration::from_secs(20))
         .env("HOME", &paths.ssh_home().to_string_lossy());
     let out = SystemRunner.run(&cmd).map_err(|e| format!("dbclient：{e}"))?;
+    // dbclient creates known_hosts with the caller's umask (0 in a router
+    // shell), even when the login then fails.
+    let known_hosts = paths.known_hosts();
+    if known_hosts.exists() {
+        std::fs::set_permissions(&known_hosts, std::fs::Permissions::from_mode(0o600))
+            .map_err(|e| format!("设置 known_hosts 权限：{e}"))?;
+    }
     let mut lines: Vec<String> = out
         .stderr
         .lines()
