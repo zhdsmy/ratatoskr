@@ -41,12 +41,21 @@ pub fn write_atomic(path: &Path, data: &[u8], mode: u32) -> io::Result<()> {
     result
 }
 
-/// Creates `path` and its parents; sets `mode` on `path` itself.
+/// Creates `path` and its missing parents, all with `mode`; sets `mode` on
+/// `path` even when it exists.
 ///
 /// # Errors
 /// Creation or chmod failed.
 pub fn ensure_dir(path: &Path, mode: u32) -> io::Result<()> {
-    fs::create_dir_all(path)?;
+    // Missing parents get `mode` too. `create_dir_all` would leave them to
+    // the umask, which is 0 in a router shell and under the software center.
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty() && !p.exists()) {
+        ensure_dir(parent, mode)?;
+    }
+    match fs::create_dir(path) {
+        Err(e) if !(e.kind() == io::ErrorKind::AlreadyExists && path.is_dir()) => return Err(e),
+        _ => {}
+    }
     fs::set_permissions(path, fs::Permissions::from_mode(mode))
 }
 
@@ -77,6 +86,17 @@ mod tests {
         assert_eq!(fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
         assert_eq!(read_optional(&dir.join("missing")).unwrap(), None);
         assert_eq!(fs::read_dir(&dir).unwrap().count(), 1, "no temporary file left");
+        let nested = dir.join("home/.ssh");
+        ensure_dir(&nested, 0o700).unwrap();
+        ensure_dir(&nested, 0o700).unwrap();
+        for d in [dir.join("home"), nested] {
+            assert_eq!(
+                fs::metadata(&d).unwrap().permissions().mode() & 0o777,
+                0o700,
+                "{}",
+                d.display()
+            );
+        }
         fs::remove_dir_all(&dir).unwrap();
     }
 }

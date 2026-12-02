@@ -4,6 +4,12 @@ All notable changes are listed here. Versions follow [Semantic Versioning](https
 
 ## [Unreleased]
 
+### Fixed
+
+- `ssh-trust` created the SSH home directory with the shell's umask (0777
+  in a router shell). Directories the plugin creates, parents included, now
+  get the intended mode (0700).
+
 ## [0.1.1] - 2026-12-02
 
 ### Fixed
