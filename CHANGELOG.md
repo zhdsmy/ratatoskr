@@ -4,6 +4,13 @@ All notable changes are listed here. Versions follow [Semantic Versioning](https
 
 ## [Unreleased]
 
+### Changed
+
+- New icon, in one series with Bifrost and HEIMDALL: a white squirrel with
+  signal arcs on a copper tile.
+- The page subtitle is shorter, so the language, theme and back controls
+  stay on the title row.
+
 ## [0.1.3] - 2026-12-02
 
 ### Fixed

@@ -2,7 +2,7 @@ import type { MessageKey } from "./zh-CN.ts";
 
 export const en: Record<MessageKey, string> = {
   "app.name": "Ratatoskr",
-  "app.subtitle": "STUN NAT traversal: keeps public mappings alive, updates port forwarding and notifies downstream",
+  "app.subtitle": "STUN NAT traversal and port sync",
 
   "header.language": "Language",
   "header.language.zhCN": "简体中文",

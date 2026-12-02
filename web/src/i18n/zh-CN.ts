@@ -1,7 +1,7 @@
 // Simplified Chinese, the default. Every key here must exist in en.ts.
 export const zhCN = {
   "app.name": "Ratatoskr",
-  "app.subtitle": "STUN 内网穿透：维持公网映射，自动更新端口转发并通知下游",
+  "app.subtitle": "STUN 内网穿透和端口同步",
 
   "header.language": "语言",
   "header.language.zhCN": "简体中文",
