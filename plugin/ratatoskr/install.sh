@@ -228,6 +228,8 @@ fi
 DIRTY=0
 if [ "${UPGRADE}" = 1 ]; then
 	echo_date "Ratatoskr ${VERSION} 升级完成"
+elif [ -f "${KSROOT}/configs/ratatoskr/config.json" ]; then
+	echo_date "Ratatoskr ${VERSION} 安装完成，已读取保留的配置，请到插件页面启用"
 else
 	echo_date "Ratatoskr ${VERSION} 安装完成，请到插件页面添加规则后启用"
 fi

@@ -216,4 +216,13 @@ left=$(find "${KS}" -name '*ratatoskr*' | grep -v "^${KS}/configs/ratatoskr")
 [ -f "${KS}/configs/ratatoskr/config.json" ] || fail "uninstall removed the config"
 ok "uninstall removes everything but the config"
 
+cfg_before=$(cat "${KS}/configs/ratatoskr/config.json")
+unpack "${PKG}"
+out=$(sh /tmp/ratatoskr/install.sh 2>&1) || fail "reinstall: ${out}"
+echo "${out}" | grep -q '已读取保留的配置' || fail "reinstall message: ${out}"
+[ "$(cat "${KS}/configs/ratatoskr/config.json")" = "${cfg_before}" ] || fail "reinstall changed the config"
+[ "$(dbus get ratatoskr_enable)" = 0 ] || fail "reinstall must not enable"
+running && fail "reinstall started the daemon"
+ok "reinstall reads the kept config and stays disabled"
+
 say "all ${N} checks passed"
