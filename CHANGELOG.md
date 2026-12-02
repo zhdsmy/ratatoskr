@@ -4,6 +4,8 @@ All notable changes are listed here. Versions follow [Semantic Versioning](https
 
 ## [Unreleased]
 
+## [0.1.1] - 2026-12-02
+
 ### Fixed
 
 - Lucky import: imported rules follow the detected WAN interface instead of
@@ -37,5 +39,6 @@ All notable changes are listed here. Versions follow [Semantic Versioning](https
   install and upgrade that keep the configuration and roll back on failure,
   uninstall, watchdog.
 
-[Unreleased]: https://github.com/zhdsmy/ratatoskr/compare/v0.1.0...HEAD
+[Unreleased]: https://github.com/zhdsmy/ratatoskr/compare/v0.1.1...HEAD
+[0.1.1]: https://github.com/zhdsmy/ratatoskr/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/zhdsmy/ratatoskr/releases/tag/v0.1.0
