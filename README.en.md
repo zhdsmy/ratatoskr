@@ -1,0 +1,75 @@
+# Ratatoskr
+
+[中文](README.md)
+
+Ratatoskr is a STUN NAT-traversal plugin for the KoolCenter / Koolshare
+software center on Asuswrt-Merlin 386/388 builds (HND platform, aarch64). It
+opens a public port from behind carrier-grade NAT, keeps the mapping alive,
+and handles what has to happen when the public port changes:
+
+- **Port forwarding on the router**: DNAT in the plugin's own iptables
+  chains, never in the firmware's port-forward list (`vts_rulelist`). A
+  firewall rebuild re-applies the chains without dropping the mapping.
+- **Notifications**: Bark, Telegram, generic webhooks.
+- **Sync**: HTTP callbacks, GitHub Gist, SSH commands (pinned host keys),
+  local scripts.
+- **Follow the public port**: the DNAT target port can follow the public
+  port. "Port sync" actions (for example, changing a downstream app's listen
+  port) run first; the forward switches only when all of them succeed.
+
+The page is available in Chinese and English, in dark and light appearance,
+with diagnostics (NAT type, port conflicts, firewall chain checks), logs and
+an importer for Lucky STUN rules.
+
+## Install
+
+1. Download `ratatoskr-<version>-hnd-arm64.tar.gz` from [Releases](../../releases).
+2. Software center → offline install, upload the package.
+3. Open the Ratatoskr page, add rules and enable the plugin.
+
+To upgrade, install the new package the same way. Upgrades keep
+`/koolshare/configs/ratatoskr/` (rules, channels, secrets) and the current
+port forwards; when the new version fails to start, the old one is restored.
+Uninstalling keeps the configuration directory for a later reinstall; delete
+it by hand when you no longer need it.
+
+### Verify the download
+
+```sh
+openssl dgst -sha256 -verify release-1.pub.pem -signature SHA256SUMS.sig SHA256SUMS
+sha256sum -c --ignore-missing SHA256SUMS
+```
+
+The public key is in `packaging/keys/`.
+
+## Moving from Lucky
+
+1. On the Ratatoskr page choose "Import from Lucky": enter Lucky's address
+   and OpenToken, or paste an exported JSON.
+2. Imported rules start disabled, because Lucky holds the same local ports.
+   Lucky callback scripts become "script" actions marked for review; they do
+   not run until you confirm them.
+3. Disable one rule in Lucky, enable its counterpart in Ratatoskr, then check
+   the mapping, the forward and the action results.
+
+## Command line
+
+The plugin installs `/koolshare/bin/ratatoskrctl`; `ratatoskrctl help` lists
+every command (`status`, `probe`, `resync`, `doctor`, `nat-check`, `logs`,
+`import-lucky`, …). Messages on the router are in Chinese.
+
+## Development
+
+Design: [docs/PLAN.md](docs/PLAN.md) (Chinese). Page interface:
+[docs/dev/ui-rpc.md](docs/dev/ui-rpc.md).
+
+```sh
+./scripts/install-build-tools.sh       # pinned zig, cargo-zigbuild, cargo-deny
+./scripts/verify-local.sh              # Rust, page, package, BusyBox 1.25 install test
+./packaging/build.sh                   # dist/ratatoskr-<version>-hnd-arm64.tar.gz
+```
+
+## License
+
+[MIT](LICENSE). Adapted code and third-party components: [NOTICE.md](NOTICE.md).
+Ratatoskr is not affiliated with Lucky or the Koolshare project.

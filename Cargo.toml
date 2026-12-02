@@ -1,0 +1,41 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
+license = "MIT"
+publish = false
+
+[workspace.dependencies]
+ratatoskr-stun = { path = "crates/ratatoskr-stun" }
+ratatoskr-core = { path = "crates/ratatoskr-core" }
+ratatoskr-sys = { path = "crates/ratatoskr-sys" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+# Fixed local port, SO_REUSEPORT and SO_BINDTODEVICE for STUN sockets.
+socket2 = { version = "0.6", features = ["all"] }
+# umask, flock and random bytes without `unsafe`.
+rustix = { version = "1", default-features = false, features = ["std", "fs", "process", "rand"] }
+# Blocking HTTPS for notify/http/gist: rustls with ring and the bundled
+# webpki roots (the router has no reliable CA store). No gzip, no tokio.
+ureq = { version = "3", default-features = false, features = ["rustls"] }
+base64 = { version = "0.23", default-features = false, features = ["std"] }
+signal-hook = { version = "0.4", default-features = false }
+
+[workspace.lints.rust]
+unsafe_code = "deny"
+
+[workspace.lints.clippy]
+too_many_lines = "warn"
+unwrap_used = "deny"
+expect_used = "deny"
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

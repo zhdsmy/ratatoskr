@@ -1,0 +1,46 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="240" height="240" viewBox="0 0 240 240" fill="none">
+  <defs>
+    <linearGradient id="bg" x1="20" y1="16" x2="220" y2="224" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#1E293B"/>
+      <stop offset="100%" stop-color="#0F172A"/>
+    </linearGradient>
+    <linearGradient id="fur" x1="60" y1="50" x2="180" y2="200" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FBBF24"/>
+      <stop offset="100%" stop-color="#EA580C"/>
+    </linearGradient>
+    <linearGradient id="signal" x1="160" y1="40" x2="210" y2="90" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#38BDF8"/>
+      <stop offset="100%" stop-color="#2DD4BF"/>
+    </linearGradient>
+  </defs>
+  <!-- The tile fills the 240 canvas with a 44 px corner: the software
+       center shows the whole PNG at 56 px, so a margin would shrink it. -->
+  <rect width="240" height="240" rx="44" fill="url(#bg)"/>
+  <rect x="2" y="2" width="236" height="236" rx="42" stroke="#334155" stroke-width="4"/>
+
+  <!-- Ratatoskr, the messenger squirrel: a sitting squirrel with a curled
+       tail, carrying a letter, with signal arcs going up and out. -->
+  <path d="M112 186 C 62 188, 40 150, 52 112 C 62 80, 96 66, 112 86 C 124 102, 104 120, 92 108"
+        stroke="url(#fur)" stroke-width="30" stroke-linecap="round" stroke-linejoin="round"/>
+  <ellipse cx="136" cy="152" rx="32" ry="40" fill="url(#fur)"/>
+  <ellipse cx="146" cy="160" rx="15" ry="24" fill="#FDE68A" opacity="0.85"/>
+  <path d="M138 76 L 146 52 L 156 78 Z" fill="#F59E0B"/>
+  <circle cx="152" cy="98" r="26" fill="url(#fur)"/>
+  <path d="M170 92 C 184 96, 186 108, 174 112 L 160 112 Z" fill="#F59E0B"/>
+  <circle cx="182" cy="104" r="3.5" fill="#0F172A"/>
+  <circle cx="158" cy="94" r="4.5" fill="#0F172A"/>
+  <circle cx="159.5" cy="92.5" r="1.5" fill="#FFFFFF"/>
+  <ellipse cx="120" cy="190" rx="18" ry="8" fill="#EA580C"/>
+  <ellipse cx="152" cy="190" rx="18" ry="8" fill="#EA580C"/>
+
+  <!-- Letter held in the front paws. -->
+  <g transform="rotate(-12 170 146)">
+    <rect x="150" y="132" width="40" height="28" rx="4" fill="#F8FAFC"/>
+    <path d="M152 135 L 170 149 L 188 135" stroke="#64748B" stroke-width="3.5" stroke-linecap="round" stroke-linejoin="round"/>
+  </g>
+  <ellipse cx="156" cy="152" rx="8" ry="6" fill="#F59E0B"/>
+
+  <!-- Signal arcs. -->
+  <path d="M182 62 A 16 16 0 0 1 198 78" stroke="url(#signal)" stroke-width="7" stroke-linecap="round"/>
+  <path d="M182 44 A 34 34 0 0 1 216 78" stroke="url(#signal)" stroke-width="7" stroke-linecap="round" opacity="0.7"/>
+</svg>

@@ -1,0 +1,74 @@
+# Ratatoskr
+
+[English](README.en.md)
+
+Ratatoskr 是 KoolCenter / Koolshare 软件中心的 STUN 内网穿透插件，适用于华硕梅林 386/388 改版固件（HND 平台，aarch64）。它在运营商 NAT 后面打出一个公网端口，保持映射不断开，并在公网端口变化时自动处理后续动作：
+
+- **路由器端口转发**：插件用自己的 iptables 链把公网映射转发到局域网设备，不写固件的端口转发表（`vts_rulelist`）。固件重建防火墙后自动恢复，不中断映射。
+- **通知**：Bark、Telegram、通用 Webhook。
+- **同步**：HTTP 回调、GitHub Gist、SSH 远程命令（固定主机密钥）、本地脚本。
+- **跟随公网端口**：DNAT 目标端口可以跟随公网端口。先执行「端口同步」动作（例如改下游应用的监听端口），全部成功后才切换转发。
+
+页面支持中文和英文、深色和浅色外观，还提供诊断（NAT 类型、端口冲突、防火墙链检查）和日志，并能从 Lucky 导入 STUN 规则。
+
+## 安装
+
+1. 从 [Releases](../../releases) 下载 `ratatoskr-<版本>-hnd-arm64.tar.gz`。
+2. 软件中心 → 离线安装，上传安装包。
+3. 打开 Ratatoskr 页面，添加规则后启用插件。
+
+升级时直接离线安装新版本。升级保留 `/koolshare/configs/ratatoskr/`（规则、通知配置和密钥）和当前的端口转发；新版本启动失败时自动恢复旧版本。卸载时保留配置目录，重新安装后自动读取；不再需要时手动删除该目录。
+
+### 验证下载
+
+```sh
+openssl dgst -sha256 -verify release-1.pub.pem -signature SHA256SUMS.sig SHA256SUMS
+sha256sum -c --ignore-missing SHA256SUMS
+```
+
+公钥在仓库的 `packaging/keys/` 目录。
+
+## 从 Lucky 迁移
+
+1. 在 Ratatoskr 页面选择「从 Lucky 导入」。可以填 Lucky 的地址和 OpenToken，也可以粘贴导出的 JSON。
+2. 导入的规则默认停用，因为它和 Lucky 会抢同一个本地端口。Lucky 的回调脚本转成「脚本」动作，并标记为待审阅，确认后才会执行。
+3. 逐条停用 Lucky 里的规则，再启用 Ratatoskr 里对应的规则，核对公网映射、转发和动作结果。
+
+## 命令行
+
+插件安装 `/koolshare/bin/ratatoskrctl`：
+
+| 命令 | 作用 |
+|---|---|
+| `ratatoskrctl status [--json]` | 守护进程和规则状态 |
+| `ratatoskrctl probe <规则>` | 立即重新探测 |
+| `ratatoskrctl resync <规则>` | 用当前映射重新执行动作 |
+| `ratatoskrctl doctor` | 检查路由器环境 |
+| `ratatoskrctl nat-check [tcp\|udp]` | 检测 NAT 类型 |
+| `ratatoskrctl logs [行数]` | 最近的日志 |
+| `ratatoskrctl import-lucky --file <JSON>` | 导入 Lucky 规则 |
+
+完整列表见 `ratatoskrctl help`。
+
+## 文件位置
+
+| 路径 | 内容 |
+|---|---|
+| `/koolshare/configs/ratatoskr/config.json` | 配置（0600，含密钥） |
+| `/koolshare/configs/ratatoskr/state.json` | 最近映射、已确认的转发目标、事件历史 |
+| `/koolshare/configs/ratatoskr/ssh/` | SSH 动作的密钥和 `known_hosts` |
+| `/tmp/ratatoskr-run/` | 控制套接字、日志 |
+
+## 开发
+
+设计见 [docs/PLAN.md](docs/PLAN.md)，任务进度见 [docs/TASKS.md](docs/TASKS.md)，页面接口见 [docs/dev/ui-rpc.md](docs/dev/ui-rpc.md)。
+
+```sh
+./scripts/install-build-tools.sh       # zig、cargo-zigbuild、cargo-deny（固定版本）
+./scripts/verify-local.sh              # Rust、页面、打包、BusyBox 1.25 安装测试
+./packaging/build.sh                   # 生成 dist/ratatoskr-<版本>-hnd-arm64.tar.gz
+```
+
+## 许可
+
+[MIT](LICENSE)。借用的代码和第三方组件见 [NOTICE.md](NOTICE.md)。Ratatoskr 与 Lucky、Koolshare 项目没有关联。

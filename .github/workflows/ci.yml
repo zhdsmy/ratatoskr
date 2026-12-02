@@ -1,0 +1,93 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  rust:
+    name: rust
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - name: Install the Rust toolchain from rust-toolchain.toml
+        run: rustup toolchain install
+      - name: Install pinned build tools
+        run: ./scripts/install-build-tools.sh "${RUNNER_TEMP}/build-tools" >> "${GITHUB_PATH}"
+      - name: fmt, clippy, test, deny, ARM64 build and size budget
+        run: ./scripts/verify-rust.sh
+
+  shell:
+    name: shell and privacy
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - name: Install BusyBox for the syntax check
+        run: sudo apt-get update && sudo apt-get install -y busybox shellcheck
+      - name: Router script checks
+        run: ./scripts/check-sh.sh
+      - name: Private data scan
+        run: ./scripts/check-private.sh
+
+  ui:
+    name: web page
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+        with:
+          node-version: 24
+          package-manager-cache: false
+      - name: Install dependencies (no lifecycle scripts)
+        working-directory: web
+        run: npm ci --include=dev --no-audit --no-fund --ignore-scripts
+      - name: Install Chromium for the page tests
+        working-directory: web
+        run: npx playwright-core install --with-deps chromium
+      - name: Typecheck
+        working-directory: web
+        run: npm run check
+      - name: Build and test
+        working-directory: web
+        run: npm test
+
+  package:
+    name: package and BusyBox install test
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - name: Install the Rust toolchain from rust-toolchain.toml
+        run: rustup toolchain install
+      - name: Install pinned build tools
+        run: ./scripts/install-build-tools.sh "${RUNNER_TEMP}/build-tools" >> "${GITHUB_PATH}"
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+        with:
+          node-version: 24
+          package-manager-cache: false
+      - name: Run the ARM64 program in the test container
+        run: sudo apt-get update && sudo apt-get install -y qemu-user-static
+      - name: Build the offline package
+        run: ./packaging/build.sh --out dist
+      - name: Install, upgrade, rollback and uninstall with BusyBox 1.25
+        run: ./tests/install/run.sh

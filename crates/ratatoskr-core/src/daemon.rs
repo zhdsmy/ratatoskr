@@ -1,0 +1,955 @@
+//! The daemon: one STUN session and one action worker per enabled rule,
+//! DNAT upkeep, the control socket and the status file.
+//!
+//! Lock order: `live` before `state`; no other lock is held while taking
+//! another.
+
+use std::collections::BTreeMap;
+use std::net::{Ipv4Addr, SocketAddrV4};
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+use serde::Serialize;
+
+use ratatoskr_sys::{Runner, fsx, lock};
+
+use crate::actions::{Event, Exec, Http};
+use crate::config::{self, Config, DnatMode, Proto, Rule};
+use crate::ctl::{self, Request, Response};
+use crate::fw;
+use crate::paths::Paths;
+use crate::pipeline::{self, Hooks};
+use crate::session::{self, Ctl, Report, Timing};
+use crate::state::{EventRecord, Mapping, RuleState, State};
+use crate::{error, info, router, time, warn};
+
+const TICK: Duration = Duration::from_secs(1);
+const CHECK_EVERY: Duration = Duration::from_secs(30);
+const SESSION_STOP_WAIT: Duration = Duration::from_secs(10);
+const RETRY_FIRST: u64 = 300;
+const RETRY_MAX: u64 = 6 * 3600;
+
+fn lock_of<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// What a rule's session is doing, for the status file.
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct LiveRule {
+    /// `starting`, `mapped`, `failing`.
+    pub phase: &'static str,
+    pub mapped: Option<SocketAddrV4>,
+    pub servers: Vec<String>,
+    pub last_probe: u64,
+    pub error: String,
+    /// Empty while the keepalive works.
+    pub keepalive: String,
+    pub busy: bool,
+    /// TCP DNAT targets: did a connection from the router succeed?
+    pub target_ok: Option<bool>,
+    #[serde(skip)]
+    epoch: u64,
+}
+
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct FwStatus {
+    pub ok: bool,
+    pub message: String,
+    pub checked: u64,
+    pub forwards: usize,
+    pub forward_dnat: Option<bool>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct RuleStatus {
+    pub id: String,
+    pub name: String,
+    pub enabled: bool,
+    pub proto: Proto,
+    pub local_port: u16,
+    #[serde(flatten)]
+    pub live: LiveRule,
+    pub since: u64,
+    pub dnat: Option<SocketAddrV4>,
+    pub history: Vec<Mapping>,
+    pub last_event: Option<EventRecord>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct Status {
+    pub version: &'static str,
+    pub commit: &'static str,
+    pub pid: u32,
+    pub started: u64,
+    pub now: u64,
+    pub wan: String,
+    pub clock: bool,
+    pub fw: FwStatus,
+    pub rules: Vec<RuleStatus>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Work {
+    kind: &'static str,
+    addr: SocketAddrV4,
+    old: Option<SocketAddrV4>,
+}
+
+/// Everything that restarts a session when it changes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SessionKey {
+    proto: Proto,
+    port: u16,
+    device: Option<String>,
+    servers: Vec<String>,
+    hosts: Vec<String>,
+    timing: Timing,
+    timeout: u32,
+    validate: bool,
+}
+
+struct Task {
+    key: SessionKey,
+    ctl: Sender<Ctl>,
+    handle: JoinHandle<()>,
+}
+
+pub struct Shared {
+    paths: Paths,
+    runner: Arc<dyn Runner>,
+    http: Http,
+    cfg: Mutex<Arc<Config>>,
+    state: Mutex<State>,
+    live: Mutex<BTreeMap<String, LiveRule>>,
+    tasks: Mutex<BTreeMap<String, Task>>,
+    workers: Mutex<BTreeMap<String, Sender<Work>>>,
+    reconcile: Mutex<()>,
+    wan: Mutex<String>,
+    fw: Mutex<FwStatus>,
+    targets: Mutex<BTreeMap<String, (SocketAddrV4, bool)>>,
+    clock: AtomicBool,
+    stop: Arc<AtomicBool>,
+    epoch: AtomicU64,
+    started: u64,
+}
+
+/// The DNAT target of a rule, from its mode and the confirmed port.
+#[must_use]
+pub fn target_of(rule: &Rule, rs: Option<&RuleState>) -> Option<SocketAddrV4> {
+    let host: Ipv4Addr = rule.dnat.host.parse().ok()?;
+    match rule.dnat.mode {
+        DnatMode::None => None,
+        DnatMode::Fixed => Some(SocketAddrV4::new(host, rule.dnat.port)),
+        DnatMode::Follow => rs.and_then(|s| s.confirmed_port).map(|p| SocketAddrV4::new(host, p)),
+    }
+}
+
+/// The DNAT plan for the enabled rules.
+#[must_use]
+pub fn plan(cfg: &Config, st: &State, wan: &str) -> fw::Plan {
+    let mut plan = fw::Plan::default();
+    for rule in cfg.rules.iter().filter(|r| r.enabled) {
+        if let Some(target) = target_of(rule, st.rules.get(&rule.id)) {
+            let iface = if rule.interface.is_empty() {
+                wan
+            } else {
+                &rule.interface
+            };
+            plan.wans.push(iface.to_owned());
+            plan.forwards.push(fw::Forward {
+                rule: rule.id.clone(),
+                proto: rule.proto,
+                port: rule.local_port,
+                target,
+            });
+        }
+    }
+    plan
+}
+
+/// Applies `plan` under the firewall lock; an empty plan removes the chain.
+///
+/// # Errors
+/// The lock, `iptables` or the read-back failed.
+pub fn apply_plan(runner: &dyn Runner, paths: &Paths, plan: &fw::Plan) -> Result<(), String> {
+    let _guard = lock::acquire(&paths.fw_lock(), Duration::from_secs(10)).map_err(|e| format!("防火墙锁：{e}"))?;
+    if plan.forwards.is_empty() {
+        let live = fw::read_live(runner)?;
+        return if live.chain_exists || !live.jumps.is_empty() {
+            fw::clear(runner)
+        } else {
+            Ok(())
+        };
+    }
+    fw::apply(runner, plan)
+}
+
+/// Failed events for the current mapping are retried after 5 minutes,
+/// doubling up to 6 hours.
+fn retry_due(rs: &RuleState, addr: SocketAddrV4, now: u64) -> bool {
+    let failed = rs.events.iter().take_while(|e| e.addr == Some(addr) && !e.ok).count();
+    let Some(last) = rs.events.first().filter(|_| failed > 0) else {
+        return false;
+    };
+    let shift = u32::try_from(failed - 1).unwrap_or(u32::MAX).min(16);
+    let delay = RETRY_FIRST.saturating_mul(1 << shift).min(RETRY_MAX);
+    now >= last.finished.saturating_add(delay)
+}
+
+/// Coalesces queued work: the newest address, the oldest previous address.
+fn merge(mut w: Work, next: Work) -> Work {
+    let real = |k: &str| matches!(k, "mapped" | "changed");
+    if !(real(w.kind) && !real(next.kind)) {
+        w.kind = next.kind;
+    }
+    w.addr = next.addr;
+    w
+}
+
+impl Shared {
+    fn config(&self) -> Arc<Config> {
+        Arc::clone(&lock_of(&self.cfg))
+    }
+
+    fn stopping(&self) -> bool {
+        self.stop.load(Ordering::Relaxed)
+    }
+
+    fn device(&self, rule: &Rule) -> Option<String> {
+        let d = if rule.interface.is_empty() {
+            lock_of(&self.wan).clone()
+        } else {
+            rule.interface.clone()
+        };
+        (!d.is_empty()).then_some(d)
+    }
+
+    fn key(&self, cfg: &Config, rule: &Rule) -> SessionKey {
+        SessionKey {
+            proto: rule.proto,
+            port: rule.local_port,
+            device: self.device(rule),
+            servers: rule.servers(&cfg.general).to_vec(),
+            hosts: rule.keepalive(&cfg.general).to_vec(),
+            timing: Timing::of(rule),
+            timeout: rule.timeout,
+            validate: cfg.general.validate,
+        }
+    }
+
+    /// Starts, stops and restarts sessions and workers to match the config.
+    fn reconcile(self: &Arc<Self>) {
+        let _serial = lock_of(&self.reconcile);
+        let cfg = self.config();
+        let wanted: BTreeMap<String, SessionKey> = cfg
+            .rules
+            .iter()
+            .filter(|r| r.enabled)
+            .map(|r| (r.id.clone(), self.key(&cfg, r)))
+            .collect();
+        let stopping: Vec<(String, Task)> = {
+            let mut tasks = lock_of(&self.tasks);
+            let gone: Vec<String> = tasks
+                .iter()
+                .filter(|(id, t)| wanted.get(*id) != Some(&t.key))
+                .map(|(id, _)| id.clone())
+                .collect();
+            gone.into_iter()
+                .filter_map(|id| tasks.remove(&id).map(|t| (id, t)))
+                .collect()
+        };
+        for (_, t) in &stopping {
+            let _ = t.ctl.send(Ctl::Stop);
+        }
+        let deadline = Instant::now() + SESSION_STOP_WAIT;
+        for (id, t) in stopping {
+            while !t.handle.is_finished() && Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(50));
+            }
+            if !t.handle.is_finished() {
+                warn!(&id, "旧会话未在 10 秒内结束");
+            }
+        }
+        lock_of(&self.workers).retain(|id, _| wanted.contains_key(id));
+        lock_of(&self.live).retain(|id, _| wanted.contains_key(id));
+        let ids: Vec<&str> = cfg.rules.iter().map(|r| r.id.as_str()).collect();
+        lock_of(&self.state).retain(&ids);
+        for (id, key) in wanted {
+            if lock_of(&self.tasks).contains_key(&id) {
+                continue;
+            }
+            if let Some(rule) = cfg.rule(&id) {
+                self.start(&cfg, rule, key);
+            }
+        }
+    }
+
+    fn start(self: &Arc<Self>, cfg: &Config, rule: &Rule, key: SessionKey) {
+        let id = rule.id.clone();
+        let epoch = self.epoch.fetch_add(1, Ordering::Relaxed) + 1;
+        {
+            let mut live = lock_of(&self.live);
+            let l = live.entry(id.clone()).or_default();
+            *l = LiveRule {
+                phase: "starting",
+                busy: l.busy,
+                target_ok: l.target_ok,
+                epoch,
+                ..LiveRule::default()
+            };
+        }
+        let mut transport = session::transport(
+            rule,
+            key.device.clone(),
+            key.servers.clone(),
+            key.hosts.clone(),
+            cfg.general.validate,
+        );
+        let (tx, rx) = mpsc::channel();
+        let me = Arc::clone(self);
+        let sid = id.clone();
+        let timing = key.timing;
+        let spawned = thread::Builder::new().name(format!("s-{id}")).spawn(move || {
+            session::run(transport.as_mut(), timing, &rx, &mut |r| me.on_report(&sid, epoch, r));
+        });
+        match spawned {
+            Ok(handle) => {
+                info!(
+                    &id,
+                    "会话已启动（{} {}，接口 {}）",
+                    rule.proto.as_str(),
+                    rule.local_port,
+                    key.device.as_deref().unwrap_or("默认")
+                );
+                lock_of(&self.tasks).insert(id.clone(), Task { key, ctl: tx, handle });
+            }
+            Err(e) => error!(&id, "无法启动会话线程：{e}"),
+        }
+        if !lock_of(&self.workers).contains_key(&id) {
+            let (wtx, wrx) = mpsc::channel();
+            let me = Arc::clone(self);
+            let wid = id.clone();
+            match thread::Builder::new()
+                .name(format!("w-{id}"))
+                .spawn(move || me.worker(&wid, &wrx))
+            {
+                Ok(_) => {
+                    lock_of(&self.workers).insert(id, wtx);
+                }
+                Err(e) => error!(&id, "无法启动动作线程：{e}"),
+            }
+        }
+    }
+
+    fn on_report(self: &Arc<Self>, id: &str, epoch: u64, report: Report) {
+        let now = time::now();
+        let work = {
+            let mut live = lock_of(&self.live);
+            let Some(l) = live.get_mut(id).filter(|l| l.epoch == epoch) else {
+                return;
+            };
+            match report {
+                Report::Mapped(m) => {
+                    l.last_probe = now;
+                    l.error.clear();
+                    l.phase = "mapped";
+                    l.servers = m.servers;
+                    l.mapped = Some(m.addr);
+                    self.note_mapping(id, m.addr, now, l.busy)
+                }
+                Report::ProbeFailed(e) => {
+                    l.last_probe = now;
+                    if l.error != e {
+                        warn!(id, "探测失败：{e}");
+                    }
+                    l.error = e;
+                    l.phase = "failing";
+                    None
+                }
+                Report::Keepalive(Ok(())) => {
+                    if !l.keepalive.is_empty() {
+                        info!(id, "保活已恢复");
+                    }
+                    l.keepalive.clear();
+                    None
+                }
+                Report::Keepalive(Err(e)) => {
+                    if l.keepalive != e {
+                        warn!(id, "保活失败：{e}");
+                    }
+                    l.keepalive = e;
+                    None
+                }
+                Report::Reprobe(why) => {
+                    info!(id, "{why}，重新探测");
+                    l.keepalive.clear();
+                    None
+                }
+            }
+        };
+        if let Some(w) = work {
+            self.enqueue(id, w);
+        }
+        self.write_status();
+    }
+
+    /// Records an accepted mapping; returns work when actions must run.
+    fn note_mapping(&self, id: &str, addr: SocketAddrV4, now: u64, busy: bool) -> Option<Work> {
+        let mut st = lock_of(&self.state);
+        let rs = st.rule_mut(id);
+        if rs.mapped == Some(addr) {
+            return (!busy && retry_due(rs, addr, now)).then_some(Work {
+                kind: "retry",
+                addr,
+                old: None,
+            });
+        }
+        let old = rs.record_mapping(addr, now);
+        match old {
+            Some(o) => info!(id, "公网映射变化：{o} → {addr}"),
+            None => info!(id, "公网映射：{addr}"),
+        }
+        if let Err(e) = st.save(&self.paths.state()) {
+            error!(id, "保存状态失败：{e}");
+        }
+        Some(Work {
+            kind: if old.is_some() { "changed" } else { "mapped" },
+            addr,
+            old,
+        })
+    }
+
+    fn enqueue(&self, id: &str, w: Work) {
+        if let Some(tx) = lock_of(&self.workers).get(id) {
+            let _ = tx.send(w);
+        }
+    }
+
+    fn worker(self: &Arc<Self>, id: &str, rx: &Receiver<Work>) {
+        while let Ok(first) = rx.recv() {
+            let mut w = first;
+            while let Ok(next) = rx.try_recv() {
+                w = merge(w, next);
+            }
+            if self.stopping() {
+                return;
+            }
+            self.run_event(id, &w);
+        }
+    }
+
+    fn set_busy(&self, id: &str, busy: bool) {
+        if let Some(l) = lock_of(&self.live).get_mut(id) {
+            l.busy = busy;
+        }
+        self.write_status();
+    }
+
+    fn run_event(self: &Arc<Self>, id: &str, w: &Work) {
+        let cfg = self.config();
+        let Some(rule) = cfg.rule(id).filter(|r| r.enabled) else {
+            return;
+        };
+        self.set_busy(id, true);
+        let host = rule.dnat.host.parse::<Ipv4Addr>().ok();
+        let target = match rule.dnat.mode {
+            DnatMode::None => None,
+            DnatMode::Fixed => host.map(|h| SocketAddrV4::new(h, rule.dnat.port)),
+            DnatMode::Follow => host.map(|h| SocketAddrV4::new(h, w.addr.port())),
+        };
+        let ev = Event {
+            rule: rule.id.clone(),
+            name: rule.display_name().to_owned(),
+            proto: rule.proto,
+            local_port: rule.local_port,
+            kind: w.kind.to_owned(),
+            addr: w.addr,
+            old: w.old,
+            target,
+            time: time::now(),
+        };
+        let exec = Exec {
+            http: &self.http,
+            runner: self.runner.as_ref(),
+            paths: &self.paths,
+            cfg: &cfg,
+            secrets: config::secret_values(&cfg),
+        };
+        let switch = |port: u16| self.switch(id, port);
+        let clock = || self.clock.load(Ordering::Relaxed) || router::ntp_ready(self.runner.as_ref());
+        let stop = || self.stopping();
+        let record = pipeline::run(
+            &exec,
+            &Hooks {
+                switch: &switch,
+                clock: &clock,
+                stop: &stop,
+            },
+            rule,
+            &ev,
+        );
+        let failed: Vec<&str> = record
+            .actions
+            .iter()
+            .filter(|a| a.status == "failed")
+            .map(|a| a.name.as_str())
+            .collect();
+        if record.ok {
+            info!(id, "{} 处理完成（{} 个动作）", w.kind, record.actions.len());
+        } else {
+            warn!(
+                id,
+                "{} 处理未全部成功：{}",
+                w.kind,
+                if failed.is_empty() {
+                    "DNAT".to_owned()
+                } else {
+                    failed.join("、")
+                }
+            );
+        }
+        {
+            let mut st = lock_of(&self.state);
+            st.rule_mut(id).record_event(record);
+            if let Err(e) = st.save(&self.paths.state()) {
+                error!(id, "保存状态失败：{e}");
+            }
+        }
+        self.set_busy(id, false);
+    }
+
+    /// Points a `follow` rule's DNAT at `port`.
+    fn switch(&self, id: &str, port: u16) -> Result<String, String> {
+        let cfg = self.config();
+        let rule = cfg.rule(id).ok_or("规则已删除")?;
+        let host: Ipv4Addr = rule.dnat.host.parse().map_err(|_| "DNAT 目标地址无效".to_owned())?;
+        let prev = lock_of(&self.state).rule_mut(id).confirmed_port.replace(port);
+        if let Err(e) = self.apply_fw(&cfg) {
+            lock_of(&self.state).rule_mut(id).confirmed_port = prev;
+            return Err(e);
+        }
+        if let Err(e) = lock_of(&self.state).save(&self.paths.state()) {
+            error!(id, "保存状态失败：{e}");
+        }
+        if prev != Some(port) {
+            let _ = fw::flush_conntrack(self.runner.as_ref(), rule.proto, rule.local_port);
+        }
+        let target = SocketAddrV4::new(host, port);
+        info!(id, "DNAT → {target}");
+        Ok(target.to_string())
+    }
+
+    /// Applies the DNAT plan and checks TCP targets that changed.
+    fn apply_fw(&self, cfg: &Config) -> Result<(), String> {
+        let wan = lock_of(&self.wan).clone();
+        let plan = plan(cfg, &lock_of(&self.state), &wan);
+        let result = apply_plan(self.runner.as_ref(), &self.paths, &plan);
+        {
+            let mut fs = lock_of(&self.fw);
+            fs.ok = result.is_ok();
+            fs.message = result.as_ref().err().cloned().unwrap_or_default();
+            fs.checked = time::now();
+            fs.forwards = plan.forwards.len();
+        }
+        if result.is_ok() {
+            self.check_targets(&plan);
+        }
+        result
+    }
+
+    /// Connects once to each TCP target that is new or changed.
+    fn check_targets(&self, plan: &fw::Plan) {
+        let mut seen = lock_of(&self.targets);
+        seen.retain(|id, _| plan.forwards.iter().any(|f| &f.rule == id));
+        for f in plan.forwards.iter().filter(|f| f.proto == Proto::Tcp) {
+            if seen.get(&f.rule).is_some_and(|(t, _)| *t == f.target) {
+                continue;
+            }
+            let ok = std::net::TcpStream::connect_timeout(&f.target.into(), Duration::from_secs(3)).is_ok();
+            if !ok {
+                warn!(&f.rule, "DNAT 目标 {} 没有响应 TCP 连接", f.target);
+            }
+            seen.insert(f.rule.clone(), (f.target, ok));
+        }
+        let mut live = lock_of(&self.live);
+        for (id, l) in live.iter_mut() {
+            l.target_ok = seen.get(id).map(|(_, ok)| *ok);
+        }
+    }
+
+    /// Periodic upkeep: WAN interface, clock, DNAT chain.
+    fn check(self: &Arc<Self>) {
+        let cfg = self.config();
+        let wan = router::wan_interface(self.runner.as_ref(), &cfg.general.wan_interface);
+        let changed = {
+            let mut cur = lock_of(&self.wan);
+            let changed = *cur != wan;
+            if changed {
+                info!(
+                    "daemon",
+                    "WAN 接口：{} → {}",
+                    if cur.is_empty() { "无" } else { cur.as_str() },
+                    if wan.is_empty() { "无" } else { &wan }
+                );
+                cur.clone_from(&wan);
+            }
+            changed
+        };
+        self.clock
+            .store(router::ntp_ready(self.runner.as_ref()), Ordering::Relaxed);
+        if changed {
+            self.reconcile();
+        }
+        let plan = plan(&cfg, &lock_of(&self.state), &wan);
+        let drifted = match fw::read_live(self.runner.as_ref()) {
+            Ok(live) if plan.forwards.is_empty() => live.chain_exists || !live.jumps.is_empty(),
+            Ok(live) => !fw::matches(&plan, &live),
+            Err(e) => {
+                lock_of(&self.fw).message = e;
+                false
+            }
+        };
+        if changed || drifted {
+            if drifted && !changed {
+                warn!("daemon", "DNAT 链与配置不一致，重新应用");
+            }
+            if let Err(e) = self.apply_fw(&cfg) {
+                error!("daemon", "应用 DNAT 失败：{e}");
+            }
+        } else {
+            let mut fs = lock_of(&self.fw);
+            fs.checked = time::now();
+            fs.forwards = plan.forwards.len();
+        }
+        lock_of(&self.fw).forward_dnat = fw::forward_accepts_dnat(self.runner.as_ref());
+        self.write_status();
+    }
+
+    #[must_use]
+    pub fn snapshot(&self) -> Status {
+        let cfg = self.config();
+        let live = lock_of(&self.live).clone();
+        let st = lock_of(&self.state).clone();
+        let rules = cfg
+            .rules
+            .iter()
+            .map(|r| {
+                let rs = st.rules.get(&r.id);
+                RuleStatus {
+                    id: r.id.clone(),
+                    name: r.display_name().to_owned(),
+                    enabled: r.enabled,
+                    proto: r.proto,
+                    local_port: r.local_port,
+                    live: live.get(&r.id).cloned().unwrap_or_default(),
+                    since: rs.map_or(0, |s| s.since),
+                    dnat: if r.enabled { target_of(r, rs) } else { None },
+                    history: rs
+                        .map(|s| s.history.iter().take(5).cloned().collect())
+                        .unwrap_or_default(),
+                    last_event: rs.and_then(|s| s.events.first().cloned()),
+                }
+            })
+            .collect();
+        Status {
+            version: crate::VERSION,
+            commit: crate::COMMIT,
+            pid: std::process::id(),
+            started: self.started,
+            now: time::now(),
+            wan: lock_of(&self.wan).clone(),
+            clock: self.clock.load(Ordering::Relaxed),
+            fw: lock_of(&self.fw).clone(),
+            rules,
+        }
+    }
+
+    fn write_status(&self) {
+        if let Ok(data) = serde_json::to_vec(&self.snapshot()) {
+            let _ = fsx::write_atomic(&self.paths.status(), &data, 0o644);
+        }
+    }
+
+    fn reload(self: &Arc<Self>) -> Result<(), String> {
+        let cfg = Config::load(&self.paths.config())?;
+        let issues = config::validate(&cfg);
+        if let Some(i) = issues.first() {
+            return Err(format!("配置无效：{} {}（共 {} 处）", i.path, i.code, issues.len()));
+        }
+        *lock_of(&self.cfg) = Arc::new(cfg);
+        info!("daemon", "配置已重新加载");
+        self.reconcile();
+        let result = self.apply_fw(&self.config());
+        self.write_status();
+        result.map_err(|e| format!("DNAT：{e}"))
+    }
+
+    fn handle(self: &Arc<Self>, stream: &UnixStream) {
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+        let resp =
+            match ctl::read_line(stream).and_then(|l| serde_json::from_str::<Request>(&l).map_err(|e| e.to_string())) {
+                Err(e) => Response::err(e),
+                Ok(req) => self.dispatch(req),
+            };
+        if let Ok(mut line) = serde_json::to_string(&resp) {
+            line.push('\n');
+            let _ = std::io::Write::write_all(&mut &*stream, line.as_bytes());
+        }
+    }
+
+    fn dispatch(self: &Arc<Self>, req: Request) -> Response {
+        match req {
+            Request::Status => Response::ok(serde_json::to_value(self.snapshot()).ok()),
+            Request::Reload => match self.reload() {
+                Ok(()) => Response::ok(None),
+                Err(e) => Response::err(e),
+            },
+            Request::Probe { rule } => match lock_of(&self.tasks).get(&rule) {
+                Some(t) => {
+                    let _ = t.ctl.send(Ctl::Probe);
+                    Response::ok(None)
+                }
+                None => Response::err("规则不存在或未启用"),
+            },
+            Request::Resync { rule } => {
+                let mapped = lock_of(&self.state).rules.get(&rule).and_then(|s| s.mapped);
+                match (lock_of(&self.workers).get(&rule), mapped) {
+                    (None, _) => Response::err("规则不存在或未启用"),
+                    (_, None) => Response::err("还没有公网映射"),
+                    (Some(tx), Some(addr)) => {
+                        let _ = tx.send(Work {
+                            kind: "resync",
+                            addr,
+                            old: None,
+                        });
+                        Response::ok(None)
+                    }
+                }
+            }
+            Request::FwApply => match self.apply_fw(&self.config()) {
+                Ok(()) => Response::ok(None),
+                Err(e) => Response::err(e),
+            },
+            Request::Stop => {
+                self.stop.store(true, Ordering::Relaxed);
+                Response::ok(None)
+            }
+        }
+    }
+}
+
+/// Runs the daemon until `stop` is set (by a signal or a `stop` request).
+///
+/// # Errors
+/// Another daemon runs, or the configuration or socket cannot be set up.
+pub fn run(paths: Paths, runner: Arc<dyn Runner>, stop: Arc<AtomicBool>) -> Result<(), String> {
+    fsx::ensure_dir(&paths.run_dir, 0o700).map_err(|e| format!("创建运行目录：{e}"))?;
+    let _ = fsx::ensure_dir(&paths.upload_dir, 0o755);
+    crate::log::init(&paths.log());
+    let _instance = lock::acquire(&paths.run_dir.join("ratatoskrd.lock"), Duration::ZERO)
+        .map_err(|_| "守护进程已在运行".to_owned())?;
+    let cfg = Config::load(&paths.config())?;
+    if let Some(i) = config::validate(&cfg).first() {
+        return Err(format!("配置无效：{} {}", i.path, i.code));
+    }
+    let _ = fsx::write_atomic(&paths.pid(), format!("{}\n", std::process::id()).as_bytes(), 0o644);
+    let sock = paths.socket();
+    let _ = std::fs::remove_file(&sock);
+    let listener = UnixListener::bind(&sock).map_err(|e| format!("控制套接字：{e}"))?;
+    let _ = std::fs::set_permissions(&sock, std::os::unix::fs::PermissionsExt::from_mode(0o600));
+    let shared = Arc::new(Shared {
+        state: Mutex::new(State::load(&paths.state())),
+        paths,
+        runner,
+        http: Http::new(),
+        cfg: Mutex::new(Arc::new(cfg)),
+        live: Mutex::default(),
+        tasks: Mutex::default(),
+        workers: Mutex::default(),
+        reconcile: Mutex::default(),
+        wan: Mutex::default(),
+        fw: Mutex::default(),
+        targets: Mutex::default(),
+        clock: AtomicBool::new(false),
+        stop,
+        epoch: AtomicU64::new(0),
+        started: time::now(),
+    });
+    info!("daemon", "启动 {} ({})", crate::VERSION, crate::COMMIT);
+    {
+        let cfg = shared.config();
+        let wan = router::wan_interface(shared.runner.as_ref(), &cfg.general.wan_interface);
+        *lock_of(&shared.wan) = wan;
+        shared
+            .clock
+            .store(router::ntp_ready(shared.runner.as_ref()), Ordering::Relaxed);
+        if let Err(e) = shared.apply_fw(&cfg) {
+            error!("daemon", "应用 DNAT 失败：{e}");
+        }
+    }
+    shared.reconcile();
+    shared.write_status();
+    let server = Arc::clone(&shared);
+    thread::Builder::new()
+        .name("ctl".into())
+        .spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let me = Arc::clone(&server);
+                let _ = thread::Builder::new()
+                    .name("ctl-conn".into())
+                    .spawn(move || me.handle(&stream));
+            }
+        })
+        .map_err(|e| format!("控制线程：{e}"))?;
+    let mut next_check = Instant::now() + CHECK_EVERY;
+    while !shared.stopping() {
+        thread::sleep(TICK);
+        if Instant::now() >= next_check {
+            shared.check();
+            next_check = Instant::now() + CHECK_EVERY;
+        }
+    }
+    info!("daemon", "停止");
+    for t in lock_of(&shared.tasks).values() {
+        let _ = t.ctl.send(Ctl::Stop);
+    }
+    let _ = std::fs::remove_file(shared.paths.socket());
+    let _ = std::fs::remove_file(shared.paths.pid());
+    let _ = std::fs::remove_file(shared.paths.status());
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::state::EventRecord;
+
+    fn addr(port: u16) -> SocketAddrV4 {
+        SocketAddrV4::new([203, 0, 113, 5].into(), port)
+    }
+
+    #[test]
+    fn retry_backs_off() {
+        let mut rs = RuleState::default();
+        assert!(!retry_due(&rs, addr(1), 10_000));
+        rs.record_event(EventRecord {
+            addr: Some(addr(1)),
+            ok: false,
+            finished: 1000,
+            ..EventRecord::default()
+        });
+        assert!(!retry_due(&rs, addr(1), 1000 + RETRY_FIRST - 1));
+        assert!(retry_due(&rs, addr(1), 1000 + RETRY_FIRST));
+        assert!(!retry_due(&rs, addr(2), 1_000_000), "only for the current mapping");
+        rs.record_event(EventRecord {
+            addr: Some(addr(1)),
+            ok: false,
+            finished: 2000,
+            ..EventRecord::default()
+        });
+        assert!(!retry_due(&rs, addr(1), 2000 + RETRY_FIRST));
+        assert!(retry_due(&rs, addr(1), 2000 + 2 * RETRY_FIRST));
+        rs.record_event(EventRecord {
+            addr: Some(addr(1)),
+            ok: true,
+            finished: 3000,
+            ..EventRecord::default()
+        });
+        assert!(!retry_due(&rs, addr(1), 1_000_000));
+    }
+
+    #[test]
+    fn merge_keeps_real_changes() {
+        let a = Work {
+            kind: "changed",
+            addr: addr(1),
+            old: Some(addr(0)),
+        };
+        let b = Work {
+            kind: "retry",
+            addr: addr(2),
+            old: None,
+        };
+        assert_eq!(
+            merge(a, b),
+            Work {
+                kind: "changed",
+                addr: addr(2),
+                old: Some(addr(0))
+            }
+        );
+        let c = Work {
+            kind: "resync",
+            addr: addr(1),
+            old: None,
+        };
+        let d = Work {
+            kind: "changed",
+            addr: addr(3),
+            old: Some(addr(1)),
+        };
+        assert_eq!(merge(c, d).kind, "changed");
+    }
+
+    #[test]
+    fn plan_uses_confirmed_ports() {
+        let mut cfg = crate::config::tests::sample();
+        cfg.rules[0].dnat = crate::config::Dnat {
+            mode: DnatMode::Follow,
+            host: "192.168.77.8".into(),
+            port: 0,
+        };
+        let mut st = State::default();
+        assert!(
+            plan(&cfg, &st, "ppp0").forwards.is_empty(),
+            "follow without a confirmed port"
+        );
+        st.rule_mut(&cfg.rules[0].id).confirmed_port = Some(40001);
+        let p = plan(&cfg, &st, "ppp0");
+        assert_eq!(p.wans, ["ppp0"]);
+        assert_eq!(p.forwards[0].target, "192.168.77.8:40001".parse().unwrap());
+        cfg.rules[0].enabled = false;
+        assert!(plan(&cfg, &st, "ppp0").forwards.is_empty());
+    }
+
+    #[test]
+    fn daemon_answers_on_its_socket() {
+        let root = std::env::temp_dir().join(format!("ratatoskr-daemon-{}", std::process::id()));
+        let paths = Paths::under(&root);
+        std::fs::create_dir_all(&paths.config_dir).unwrap();
+        Config::default().save(&paths.config()).unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let mut fake = crate::router::fake::FakeRunner::default();
+        let no_chain = ratatoskr_sys::Output {
+            code: Some(1),
+            ..ratatoskr_sys::Output::default()
+        };
+        fake.replies
+            .push(("iptables -t nat -S RATATOSKR_DNAT".into(), no_chain));
+        let runner: Arc<dyn Runner> = Arc::new(fake);
+        let (p, s) = (paths.clone(), Arc::clone(&stop));
+        let daemon = thread::spawn(move || run(p, runner, s));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !paths.socket().exists() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(20));
+        }
+        let status = ctl::call(&paths, &Request::Status, Duration::from_secs(5))
+            .unwrap()
+            .unwrap();
+        assert_eq!(status["rules"], serde_json::json!([]));
+        assert!(paths.status().exists());
+        assert_eq!(
+            ctl::call(&paths, &Request::Probe { rule: "x".into() }, Duration::from_secs(5)).unwrap_err(),
+            "规则不存在或未启用"
+        );
+        ctl::call(&paths, &Request::Reload, Duration::from_secs(5)).unwrap();
+        ctl::call(&paths, &Request::Stop, Duration::from_secs(5)).unwrap();
+        daemon.join().unwrap().unwrap();
+        assert!(!paths.socket().exists());
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+}

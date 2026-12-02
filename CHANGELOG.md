@@ -1,0 +1,28 @@
+# Changelog
+
+All notable changes are listed here. Versions follow [Semantic Versioning](https://semver.org/).
+
+## [Unreleased]
+
+### Added
+
+- STUN mappings over TCP and UDP from a fixed local port, with keepalive,
+  change detection, multi-server validation and retry backoff.
+- Router DNAT in the plugin's own `RATATOSKR_*` iptables chains: fixed or
+  follow-the-public-port targets, re-applied by `start_nat` without restarting
+  the daemon, self-check every 30 seconds, TCP target reachability check.
+- Action pipeline on mapping changes: port-sync actions, then the DNAT
+  switch, then the rest; stop on failure, retries with backoff, per-event
+  history, waiting for NTP before HTTPS.
+- Actions: Bark, Telegram and webhook notifications; HTTP; GitHub Gist with
+  read-back; SSH through dbclient with pinned host keys; local scripts.
+- `{{var}}` templates with per-context variable sets; secrets kept only in
+  the 0600 configuration file and scrubbed from messages.
+- `ratatoskrctl`: `status`, `probe`, `resync`, `fw-apply`, `doctor`,
+  `nat-check`, `test-action`, `ssh-keygen`, `ssh-trust`, `import-lucky`,
+  `logs`.
+- Lucky import from the OpenToken API or an exported JSON; imported rules
+  start disabled and scripts wait for review.
+- Software center plugin: Kumo page (zh-CN and English, dark and light),
+  install and upgrade that keep the configuration and roll back on failure,
+  uninstall, watchdog.

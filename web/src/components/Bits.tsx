@@ -1,0 +1,76 @@
+// Small display pieces shared by several pages.
+import { Badge } from "@cloudflare/kumo/components/badge";
+import { useApp } from "../app/context";
+import { ago, formatTime } from "../core/format";
+import { translateOr } from "../i18n";
+import type { EventRecord } from "../core/types";
+
+export function Ago({ secs, now }: { secs: number; now: number }) {
+  const { t } = useApp();
+  const [n, unit] = ago(secs, now);
+  return <span title={formatTime(secs)}>{t(`ago.${unit}`, { n })}</span>;
+}
+
+export function ResultBadge({ ok }: { ok: boolean }) {
+  const { t } = useApp();
+  return <Badge variant={ok ? "success" : "error"}>{ok ? t("result.ok") : t("result.failed")}</Badge>;
+}
+
+/** `ok`, `failed`, `skipped` of one action. */
+export function StatusBadge({ status }: { status: string }) {
+  const { lang } = useApp();
+  const variant = status === "ok" ? "success" : status === "failed" ? "error" : "secondary";
+  return <Badge variant={variant}>{translateOr(lang, "result", status)}</Badge>;
+}
+
+/** `ok`, `warn`, `error` of one doctor check. */
+export function LevelBadge({ level }: { level: string }) {
+  const { lang } = useApp();
+  const variant = level === "ok" ? "success" : level === "warn" ? "warning" : "error";
+  return <Badge variant={variant}>{translateOr(lang, "level", level)}</Badge>;
+}
+
+export function EventItem({ ev }: { ev: EventRecord }) {
+  const { lang, t } = useApp();
+  return (
+    <li className="grid gap-2 py-3 first:pt-0 last:pb-0">
+      <div className="flex flex-wrap items-center gap-2 text-sm">
+        <ResultBadge ok={ev.ok} />
+        <span className="font-medium text-kumo-strong">{translateOr(lang, "event", ev.kind)}</span>
+        <span className="text-xs text-kumo-subtle tabular-nums">{formatTime(ev.time)}</span>
+      </div>
+      <div className="grid gap-0.5 text-xs text-kumo-subtle">
+        {ev.addr && (
+          <span data-raw-value="true" className="font-mono">
+            {ev.old && ev.old !== ev.addr ? `${ev.old} → ${ev.addr}` : ev.addr}
+          </span>
+        )}
+        {ev.dnat && (
+          <span>
+            {t("events.dnat")} <span data-raw-value="true" className="font-mono">{ev.dnat}</span>
+          </span>
+        )}
+      </div>
+      {ev.actions.length > 0 && (
+        <ul className="grid gap-1.5 border-l border-kumo-line ps-3">
+          {ev.actions.map((a, i) => (
+            <li key={a.id + i} className="grid gap-0.5">
+              <span className="flex flex-wrap items-center gap-2 text-sm">
+                <StatusBadge status={a.status} />
+                <span data-raw-value="true" className="text-kumo-default">{a.name || a.id}</span>
+                <span className="text-xs text-kumo-subtle">
+                  {translateOr(lang, "action.type", a.type)} · {t("events.attempts", { n: a.attempts, ms: a.ms })}
+                </span>
+              </span>
+              {a.message && (
+                <span data-raw-value="true" className="text-xs break-all text-kumo-subtle">
+                  {a.message}
+                </span>
+              )}
+            </li>
+          ))}
+        </ul>
+      )}
+    </li>
+  );
+}
