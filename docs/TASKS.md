@@ -70,3 +70,43 @@ v1 = 一期「闭环」（PLAN §1）。状态：`[ ]` 未开始、`[~]` 进行�
 - [x] T6.2 发布流水线 `.github/workflows/release.yml`：tag → 测试 → 打包 → 容器安装测试 → SHA256SUMS、.sig、plugin.json、构建来源证明
 - [x] T6.2a 生成发布签名密钥：公钥提交到 `packaging/keys/`，私钥存为 Actions secret `RATATOSKR_SIGNING_KEY`（步骤见 `packaging/keys/README.md`）
 - [x] T6.3 创建 GitHub 仓库、推送、发布 v1（2026-12-02：仓库已公开，v0.1.0 已发布，签名和构建来源证明已验证，路由器已装上发布包）
+
+# 二期任务拆解
+
+二期 = 「开放」（PLAN §1、§4.6、§4.7）。M6、M7a、M7b、M8 一起在 v0.2.0 交付。
+
+## 二期的实现决策
+
+- 配置新字段都带默认值，`schema` 仍是 1：`notify`（全局通知）、`apps`（应用连接）、规则的 `note` 和 `notify`、Bark 的 `copy` 和 `icon`、`app` 动作。
+- 连接的暂停状态是运行状态，存在 `state.json`，不写配置。
+- DSM 的 HTTPS 不走 ureq：ureq 3.5 的 `TlsConfig` 不能换证书校验器，也不能让校验域名和连接地址不同。DSM 适配器用 rustls 直接建连接，自带一个只发短请求的 HTTP/1.1 客户端。
+- 2026-12-03 预研（只读或同值写入）：Plex `/myplex/account` 不含账号令牌；qBittorrent 免登录同值写入返回 200；DSM `SYNO.API.Auth` 最高 v7，BT 设置接口要求 JSON 格式的参数；DSM 5001 端口是公共 CA 签发的域名证书。
+
+## M6 通知
+
+- [ ] T7.1 配置：`notify` 全局设置（渠道、事件开关、中断阈值、每种事件的模板）、规则 `note` 和 `notify`、Bark `copy` 和 `icon`；校验
+- [ ] T7.2 事件判定：映射更新、联动失败（离线类第一次不发）、STUN 中断、STUN 恢复；去重键存 `state.json`
+- [ ] T7.3 发送队列线程：重试、日志；`notify` 动作失败不再让事件失败
+- [ ] T7.4 模板：`{{note}}` `{{down_for}}` `{{error}}`；Webhook 正文按 JSON 字符串转义
+- [ ] T7.5 RPC `test_channel`；`load` 返回默认模板
+- [ ] T7.6 页面：「通知」页（渠道 + 全局通知 + 发送测试）、规则备注和通知开关
+
+## M7a 应用连接
+
+- [ ] T8.1 配置：`apps`（qBittorrent、Plex）、`app` 动作；秘密路径；监听/发布校验；一个连接只服务一条启用的规则
+- [ ] T8.2 适配器：qBittorrent（账号密码或白名单）、Plex（可选令牌）；读取 → 写入 → 回读；错误分类
+- [ ] T8.3 连接暂停：认证失败后暂停，「检查连接」通过或修改连接后恢复
+- [ ] T8.4 RPC `app_check`：只读检查，结果是代码加参数
+- [ ] T8.5 页面：「应用」页（连接卡片、编号步骤引导、检查结果、权限说明、删除时的撤销步骤）、从连接创建规则、`app` 动作编辑、规则编辑的「高级」
+
+## M7b Download Station
+
+- [ ] T9.1 rustls 直连的 HTTPS 客户端：证书域名校验或固定公钥指纹
+- [ ] T9.2 DSM 适配器：POST 登录、BT 读写、登出；错误码分类；会话 ID 不进日志
+- [ ] T9.3 页面：DS 引导、证书确认
+
+## M8 对账与迁移
+
+- [ ] T10.1 对账：按连接的间隔，在动作队列里执行；监听类先连 TCP；不一致时跑 `drift` 事件
+- [ ] T10.2 文档：README、CHANGELOG、`docs/dev/ui-rpc.md`、softcenter-design 的引导模式
+- [ ] T10.3 发布 v0.2.0，装到个人路由器；下游设置和迁移由用户按引导操作后再做
