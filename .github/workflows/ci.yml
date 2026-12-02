@@ -86,7 +86,11 @@ jobs:
           node-version: 24
           package-manager-cache: false
       - name: Run the ARM64 program in the test container
-        run: sudo apt-get update && sudo apt-get install -y qemu-user-static
+        # The container runs the static ARM64 program through the host's
+        # interpreter, so the binfmt entry needs the F (fix-binary) flag.
+        run: |
+          sudo apt-get update && sudo apt-get install -y qemu-user-binfmt
+          grep -q '^flags: .*F' /proc/sys/fs/binfmt_misc/qemu-aarch64
       - name: Build the offline package
         run: ./packaging/build.sh --out dist
       - name: Install, upgrade, rollback and uninstall with BusyBox 1.25
