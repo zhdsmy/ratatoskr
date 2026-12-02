@@ -69,4 +69,4 @@ v1 = 一期「闭环」（PLAN §1）。状态：`[ ]` 未开始、`[~]` 进行�
 - [x] T6.1 README（中文 + 英文）、CHANGELOG、`release-notes/v0.1.0.md`
 - [x] T6.2 发布流水线 `.github/workflows/release.yml`：tag → 测试 → 打包 → 容器安装测试 → SHA256SUMS、.sig、plugin.json、构建来源证明
 - [x] T6.2a 生成发布签名密钥：公钥提交到 `packaging/keys/`，私钥存为 Actions secret `RATATOSKR_SIGNING_KEY`（步骤见 `packaging/keys/README.md`）
-- [~] T6.3 创建 GitHub 仓库、推送、发布 v1（2026-12-02：私有仓库已创建，main 已推送，CI 全部通过；签名密钥和 `release` environment 已配置）
+- [x] T6.3 创建 GitHub 仓库、推送、发布 v1（2026-12-02：仓库已公开，v0.1.0 已发布，签名和构建来源证明已验证，路由器已装上发布包）

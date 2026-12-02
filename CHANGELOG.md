@@ -4,6 +4,8 @@ All notable changes are listed here. Versions follow [Semantic Versioning](https
 
 ## [Unreleased]
 
+## [0.1.0] - 2026-12-02
+
 ### Added
 
 - STUN mappings over TCP and UDP from a fixed local port, with keepalive,
@@ -26,3 +28,6 @@ All notable changes are listed here. Versions follow [Semantic Versioning](https
 - Software center plugin: Kumo page (zh-CN and English, dark and light),
   install and upgrade that keep the configuration and roll back on failure,
   uninstall, watchdog.
+
+[Unreleased]: https://github.com/zhdsmy/ratatoskr/compare/v0.1.0...HEAD
+[0.1.0]: https://github.com/zhdsmy/ratatoskr/releases/tag/v0.1.0
