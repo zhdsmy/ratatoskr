@@ -4,6 +4,13 @@ All notable changes are listed here. Versions follow [Semantic Versioning](https
 
 ## [Unreleased]
 
+### Changed
+
+- The software center list shows the icon as a 214 px tile with a 57 px
+  corner, centred in the 240 px image, the same size and corner as most
+  other plugins (DNS查询 among them). The page header keeps the full tile,
+  drawn from the SVG in the page bundle instead of `/res/icon-ratatoskr.png`.
+
 ## [0.1.4] - 2026-12-02
 
 ### Changed

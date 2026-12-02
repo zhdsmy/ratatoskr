@@ -23,6 +23,8 @@ const script = await build({
   target: "es2022",
   define: { "process.env.NODE_ENV": '"production"' },
   legalComments: "inline",
+  // The header icon is web/icon-ratatoskr.svg inlined as a data URL.
+  loader: { ".svg": "dataurl" },
   metafile: true,
   write: false,
 });

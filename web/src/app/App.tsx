@@ -1,5 +1,8 @@
 // Adapted from bifrost (MIT): web/src/app/App.tsx.
 import { useState } from "react";
+// The full-bleed page icon. /res/icon-ratatoskr.png is the software center
+// list icon, which is smaller and rounder (see scripts/build-icon.mjs).
+import iconUrl from "../../icon-ratatoskr.svg";
 import { Badge } from "@cloudflare/kumo/components/badge";
 import { Banner } from "@cloudflare/kumo/components/banner";
 import { Button } from "@cloudflare/kumo/components/button";
@@ -57,7 +60,7 @@ function AppShell() {
     <main className="@container rounded-xl border border-kumo-line bg-kumo-base text-kumo-default">
       <header className="flex flex-wrap items-center justify-between gap-3 border-b border-kumo-line px-6 py-5">
         <div className="flex min-w-0 items-start gap-3">
-          <img src="/res/icon-ratatoskr.png" width={44} height={44} alt="" className="shrink-0" />
+          <img src={iconUrl} width={44} height={44} alt="" className="shrink-0" />
           <div className="grid min-w-0 gap-1">
             <div className="flex flex-wrap items-center gap-2">
               <h1 className="text-xl font-semibold text-kumo-strong">{t("app.name")}</h1>
