@@ -47,8 +47,11 @@ The public key is in `packaging/keys/`.
 1. On the Ratatoskr page choose "Import from Lucky": enter Lucky's address
    and OpenToken, or paste an exported JSON.
 2. Imported rules start disabled, because Lucky holds the same local ports.
-   Lucky callback scripts become "script" actions marked for review; they do
-   not run until you confirm them.
+   They use the WAN interface the plugin detects, not the interface set in
+   Lucky (on PPPoE, Lucky often names `eth0` while traffic uses `ppp0`).
+   Lucky callback scripts become "script" actions marked for review, with
+   `${ipAddr}` replaced by `${PUBLIC_ADDR}`; they do not run until you
+   confirm them.
 3. Disable one rule in Lucky, enable its counterpart in Ratatoskr, then check
    the mapping, the forward and the action results.
 

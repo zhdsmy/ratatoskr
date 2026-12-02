@@ -4,6 +4,14 @@ All notable changes are listed here. Versions follow [Semantic Versioning](https
 
 ## [Unreleased]
 
+### Fixed
+
+- Lucky import: imported rules follow the detected WAN interface instead of
+  Lucky's interface setting, which names the physical port on PPPoE and
+  made the DNAT jump miss inbound traffic.
+- Lucky import: `${ipAddr}` and `#{ipAddr}` in callback scripts become
+  `${PUBLIC_ADDR}`.
+
 ## [0.1.0] - 2026-12-02
 
 ### Added

@@ -115,9 +115,9 @@ fn convert(v: &Value, taken: &HashSet<String>) -> Result<Rule, String> {
         .map_err(|e| e.to_string())?;
     rule.name = name;
     rule.enabled = false;
-    if let Some(iface) = v["SpecifyNetworkInterface"].as_str().filter(|s| !s.is_empty()) {
-        rule.interface = iface.to_owned();
-    }
+    // Lucky's SpecifyNetworkInterface is not imported: on PPPoE it names the
+    // physical port (eth0) while traffic and the DNAT jump use ppp0. The
+    // rule follows the detected WAN; the editor can still set one.
     if v["UseGlobalStunServerList"].as_bool() != Some(true) {
         rule.stun_servers = strings(&v["StunServerList"]);
     }
@@ -153,7 +153,11 @@ fn convert(v: &Value, taken: &HashSet<String>) -> Result<Rule, String> {
             timeout: 60,
             review: true,
             kind: ActionKind::Script {
-                script: script.to_owned(),
+                // Lucky substitutes `${ipAddr}` / `#{ipAddr}` (ip:port) before
+                // running the script; Ratatoskr passes it as $PUBLIC_ADDR.
+                script: script
+                    .replace("${ipAddr}", "${PUBLIC_ADDR}")
+                    .replace("#{ipAddr}", "${PUBLIC_ADDR}"),
             },
         });
     }
@@ -306,7 +310,8 @@ mod tests {
             "DisablePortForward": false,
             "TargetAddressList": ["192.168.77.8"],
             "TargetPort": 0,
-            "CallScriptContent": "echo #{ipAddr}"
+            "SpecifyNetworkInterface": "eth0",
+            "CallScriptContent": "echo #{ipAddr}; hook qb \"${ipAddr}\""
         })
     }
 
@@ -324,7 +329,12 @@ mod tests {
         assert!(r.stun_servers.is_empty(), "global list");
         assert_eq!(r.keepalive_hosts, ["www.example.com"]);
         assert_eq!(r.dnat.mode, DnatMode::Follow);
+        assert!(r.interface.is_empty(), "follows the detected WAN");
         assert!(r.actions[0].review);
+        let ActionKind::Script { script } = &r.actions[0].kind else {
+            panic!("script action");
+        };
+        assert_eq!(script, "echo ${PUBLIC_ADDR}; hook qb \"${PUBLIC_ADDR}\"");
         assert!(config::validate(&cfg).is_empty());
         let (again, skipped) = merge(&mut cfg, &src);
         assert!(again.is_empty());

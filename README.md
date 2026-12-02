@@ -31,7 +31,7 @@ sha256sum -c --ignore-missing SHA256SUMS
 ## 从 Lucky 迁移
 
 1. 在 Ratatoskr 页面选择「从 Lucky 导入」。可以填 Lucky 的地址和 OpenToken，也可以粘贴导出的 JSON。
-2. 导入的规则默认停用，因为它和 Lucky 会抢同一个本地端口。Lucky 的回调脚本转成「脚本」动作，并标记为待审阅，确认后才会执行。
+2. 导入的规则默认停用，因为它和 Lucky 会抢同一个本地端口。导入的规则使用插件检测到的 WAN 接口，不沿用 Lucky 指定的网卡（PPPoE 下 Lucky 常写 `eth0`，实际流量走 `ppp0`）。Lucky 的回调脚本转成「脚本」动作，`${ipAddr}` 换成 `${PUBLIC_ADDR}`，并标记为待审阅，确认后才会执行。
 3. 逐条停用 Lucky 里的规则，再启用 Ratatoskr 里对应的规则，核对公网映射、转发和动作结果。
 
 ## 命令行
