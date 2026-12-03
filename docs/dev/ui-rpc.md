@@ -48,7 +48,7 @@
 |---|---|---|---|
 | `load` | s | 无 | 见下文 |
 | `status` | s | 无 | `{"running": false}` 或 `{"running": true, "status": Status}` |
-| `save` | s | `{"config": Config, "clear": [秘密路径]}` | `{"saved": false, "issues": [Issue]}` 或 `{"saved": true, "reloaded": true \| false \| "错误说明"}` |
+| `save` | s | `{"config": Config, "clear": [秘密路径]}` | `{"saved": false, "issues": [Issue]}` 或 `{"saved": true, "reloaded": true \| false \| "错误说明", "restarted": [Started]}`，见下文 |
 | `enable` | s | 无 | `{"enabled": true, "running": bool}`（桥接脚本处理：设置 `ratatoskr_enable=1` 并启动守护进程） |
 | `disable` | s | 无 | `{"enabled": false, "running": false}`（停止守护进程并删除 DNAT 链） |
 | `probe` | s | `{"rule": id}` | `null` |
@@ -69,6 +69,14 @@
 | `ui` | s | `{"lang": "zh-CN" \| "en", "mode": "dark" \| "light" \| "system"}` | 同输入 |
 
 `probe`、`resync`、`fw_apply` 需要守护进程在运行，否则返回错误「守护进程未运行」。`test_action`、`test_channel`、`app_check`、`plex_link` 只读取已保存的配置：页面在测试或关联前先保存。
+
+### `save`
+
+`restarted` 列出这次保存启动的 STUN 会话，包括设置变了的、刚启用的和新规则：`{"id": 规则 id, "session": n, "saved": "1.2.3.4:5678" | null}`。`saved` 是保存前已存的映射，没有时为 `null`。`reloaded` 不是 `true` 时它是空数组。
+
+状态里每条规则的 `session` 是当前会话的编号，每次启动会话都会变大，没有会话时为 0。页面等到某条规则的 `session` 不小于回复里的值、`phase` 是 `mapped` 时，比较 `mapped` 和 `saved`：相同表示公网地址没变，不执行动作，也不推送；不同表示守护进程会执行动作，并按通知设置推送。
+
+页面判断哪些已保存的规则会重启时，按 `daemon.rs` 的 `SessionKey` 比较；`web/src/core/config.ts` 的 `sessionKey` 是它的副本，两边要一起改。
 
 ### `load`
 

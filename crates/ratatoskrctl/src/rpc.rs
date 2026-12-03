@@ -247,12 +247,13 @@ fn save(paths: &Paths, input: &Value) -> Result<Value, String> {
         }
         new.save(&paths.config()).map_err(|e| format!("写入配置：{e}"))?;
     }
-    let reloaded = match ctl::call(paths, &Request::Reload, Duration::from_secs(30)) {
-        Ok(_) => json!(true),
-        Err(e) if e == "守护进程未运行" => json!(false),
-        Err(e) => json!(e),
+    // `restarted`: the sessions the reload started, for the page to follow.
+    let (reloaded, restarted) = match ctl::call(paths, &Request::Reload, Duration::from_secs(30)) {
+        Ok(data) => (json!(true), data.map_or_else(|| json!([]), |d| d["restarted"].clone())),
+        Err(e) if e == "守护进程未运行" => (json!(false), json!([])),
+        Err(e) => (json!(e), json!([])),
     };
-    Ok(json!({"saved": true, "reloaded": reloaded}))
+    Ok(json!({"saved": true, "reloaded": reloaded, "restarted": restarted}))
 }
 
 /// Sends a test message through one saved channel.

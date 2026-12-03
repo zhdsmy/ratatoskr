@@ -8,6 +8,7 @@ import type {
   Channel,
   ChannelType,
   Config,
+  General,
   Header,
   Issue,
   Rule,
@@ -52,6 +53,34 @@ export function stripMeta<T>(value: T): T {
 /** True when two items differ in anything that would be saved. */
 export function differs(a: unknown, b: unknown): boolean {
   return JSON.stringify(stripMeta(a)) !== JSON.stringify(stripMeta(b));
+}
+
+// Mirrors `SessionKey` in crates/ratatoskr-core/src/daemon.rs: a change in
+// any of these restarts the rule's STUN session.
+function sessionKey(rule: Rule, general: General, wan: string): string {
+  const own = (list: string[], shared: string[]) => (list.length ? list : shared);
+  return JSON.stringify([
+    rule.proto,
+    rule.local_port,
+    rule.interface || general.wan_interface || wan,
+    own(rule.stun_servers, general.stun_servers),
+    own(rule.keepalive_hosts, general.keepalive_hosts),
+    [rule.keepalive_interval, rule.probe_interval, rule.retry_interval].map((s) => Math.max(1, s)),
+    rule.timeout,
+    general.validate,
+  ]);
+}
+
+/** Saved rules whose STUN session a save starts again: enabled, and before disabled or keyed differently. */
+export function restartedRules(before: Config, after: Config, wan: string): Rule[] {
+  return after.rules.filter((rule) => {
+    const old = before.rules.find((r) => r.id === rule.id);
+    return (
+      rule.enabled &&
+      old !== undefined &&
+      (!old.enabled || sessionKey(old, before.general, wan) !== sessionKey(rule, after.general, wan))
+    );
+  });
 }
 
 export const ID_RE = /^[a-z0-9_-]{1,32}$/;

@@ -3,6 +3,7 @@
 // All data is fake: LAN 192.168.77.x, public 203.0.113.0/24, ports 41000–41010.
 import { createServer } from "node:http";
 import { readFile } from "node:fs/promises";
+import { restartedRules } from "../src/core/config.ts";
 
 const pluginDir = new URL("../../plugin/ratatoskr/", import.meta.url);
 const staticFiles = new Map([
@@ -399,6 +400,10 @@ export function createPreviewServer({
   const mappings = new Map();
   const events = new Map();
   const busy = new Set();
+  // STUN sessions: number and end of the "starting" phase, by rule.
+  const sessions = new Map();
+  const startingUntil = new Map();
+  let sessionSeq = 0;
   // Connections paused by an auth failure; a passing check resumes them.
   const paused = new Map([["ds", { reason: "DSM 登录失败（错误码 400）：账号或密码错误", since: nowSec() - 3600 }]]);
   const FAKE_SPKI = "3f5a9c0e7b2d4f6a8c1e3b5d7f9a0c2e4b6d8f0a1c3e5b7d9f1a3c5e7b9d0f2a";
@@ -459,14 +464,15 @@ export function createPreviewServer({
     const m = mappings.get(rule.id);
     const failing = warning && index === 1;
     const live = running && rule.enabled;
+    const starting = (startingUntil.get(rule.id) ?? 0) > Date.now();
     return {
       id: rule.id,
       name: rule.name,
       enabled: rule.enabled,
       proto: rule.proto,
       local_port: rule.local_port,
-      phase: !live ? "" : failing ? "failing" : m ? "mapped" : "starting",
-      mapped: live && m && !failing ? m.addr : null,
+      phase: !live ? "" : failing ? "failing" : m && !starting ? "mapped" : "starting",
+      mapped: live && m && !failing && !starting ? m.addr : null,
       servers: live ? (rule.stun_servers.length ? rule.stun_servers : config.general.stun_servers).slice(0, 2) : [],
       last_probe: live ? nowSec() - 40 : 0,
       error: failing ? "所有 STUN 服务器都没有响应（3 秒超时）" : "",
@@ -478,6 +484,7 @@ export function createPreviewServer({
       history: m?.history ?? [],
       last_event: events.get(rule.id)?.[0] ?? null,
       down_since: failing ? nowSec() - 12 * 60 - 30 : 0,
+      session: live ? (sessions.get(rule.id) ?? 0) : 0,
     };
   }
 
@@ -609,6 +616,11 @@ export function createPreviewServer({
       const issues = validate(next);
       if (issues.length) return { saved: false, issues };
       const oldIds = new Set(config.rules.map((r) => r.id));
+      const before = config;
+      const starts = running
+        ? [...restartedRules(before, next, "ppp0"), ...next.rules.filter((r) => r.enabled && !oldIds.has(r.id))]
+        : [];
+      const saved = new Map(starts.map((r) => [r.id, mappings.get(r.id)?.addr ?? null]));
       for (const app of next.apps) {
         const before = config.apps.find((a) => a.id === app.id);
         if (before && JSON.stringify(before) !== JSON.stringify(app)) paused.delete(app.id);
@@ -618,7 +630,17 @@ export function createPreviewServer({
       for (const id of [...events.keys()]) if (!config.rules.some((r) => r.id === id)) events.delete(id);
       if (running) for (const rule of config.rules) if (rule.enabled && !mappings.has(rule.id) && oldIds.has(rule.id)) mapRule(rule);
       if (running) syncMappings();
-      return { saved: true, reloaded: running };
+      // A new local port gets a new public port; other restarts keep the address.
+      const restarted = starts.map((rule) => {
+        const old = before.rules.find((r) => r.id === rule.id);
+        if (old?.enabled && old.local_port !== rule.local_port && saved.get(rule.id)) {
+          mapRule(rule, "changed", saved.get(rule.id));
+        }
+        sessions.set(rule.id, ++sessionSeq);
+        startingUntil.set(rule.id, Date.now() + asyncStepMs * 3);
+        return { id: rule.id, session: sessionSeq, saved: saved.get(rule.id) };
+      });
+      return { saved: true, reloaded: running, restarted };
     },
     enable: () => {
       enabled = true;

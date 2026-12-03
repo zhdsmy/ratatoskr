@@ -101,6 +101,13 @@ export const en: Record<MessageKey, string> = {
   "save.failed": "Not saved. Problems to fix: {n}",
   "save.dirtyHint": "You have unsaved changes.",
   "save.cleanHint": "No unsaved changes.",
+  "restart.hint": "Saving restarts the STUN session of {rules}, so the public address may change. If it does, the actions run and notifications go out as configured; anything no action keeps in sync needs a manual update.",
+  "restart.title": "STUN sessions restarted",
+  "restart.same": "{name}: public address unchanged ({addr}); no actions, no notification",
+  "restart.changed": "{name}: public address {old} → {addr}; actions run, notifications as configured",
+  "restart.first": "{name}: first mapping {addr}; actions run, notifications as configured",
+  "restart.failing": "{name}: STUN failing: {error}",
+  "restart.pending": "{name}: no mapping within a minute; check Overview later",
 
   "secret.savedPlaceholder": "Saved; leave blank to keep",
   "secret.clearedPlaceholder": "Cleared on save",

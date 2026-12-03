@@ -17,12 +17,27 @@ import { localizeKumoLabels } from "../i18n/kumo-labels";
 import { getKumoTranslations, t as translate, translateError, type MessageKey } from "../i18n";
 import { annotate, stripMeta } from "../core/config";
 import { createClient, RpcError, type CallOptions, type Client } from "../core/rpc";
-import type { Config, Issue, LoadData, Rule, SaveReply, Status, StatusReply, UiLang, UiMode } from "../core/types";
+import type {
+  Config,
+  Issue,
+  LoadData,
+  Restarted,
+  Rule,
+  RuleStatus,
+  SaveReply,
+  Status,
+  StatusReply,
+  UiLang,
+  UiMode,
+} from "../core/types";
 
 export type TabId = "overview" | "rules" | "apps" | "channels" | "settings" | "diagnostics";
 
 export const STATUS_FILE_POLL_MS = 5_000;
 export const STATUS_CALL_MS = 30_000;
+/** After a save, how long and how often the page reads the status file for the restarted sessions. */
+const FOLLOW_MS = 60_000;
+const FOLLOW_POLL_MS = 2_000;
 
 export type SaveOutcome = { saved: true } | { saved: false; issues: Issue[] } | null;
 
@@ -270,12 +285,52 @@ function Inner({ themeRoot, overlays, client, children }: {
     if (!nextRunning) setStatus(null);
   }, []);
 
+  // Waits for the first mapping of each restarted session, then reports
+  // whether its public address changed.
+  const follow = useCallback(async (started: Restarted[], rules: Rule[]) => {
+    const deadline = Date.now() + FOLLOW_MS;
+    let seen: RuleStatus[] = [];
+    const current = (s: Restarted) => seen.find((r) => r.id === s.id && (r.session ?? 0) >= s.session);
+    while (Date.now() < deadline && !started.every((s) => current(s)?.phase === "mapped")) {
+      await new Promise((resolve) => setTimeout(resolve, FOLLOW_POLL_MS));
+      const got = await client.readStatusFile();
+      if (got.kind === "json" && got.value && typeof got.value === "object") seen = (got.value as Status).rules ?? [];
+    }
+    const tr = (key: MessageKey, vars: Vars) => translate(langRef.current, key, vars);
+    let variant: "success" | "info" | "warning" = "success";
+    const lines = started.map((s) => {
+      const name = rules.find((r) => r.id === s.id)?.name || s.id;
+      const r = current(s);
+      if (r?.phase === "mapped" && r.mapped) {
+        if (r.mapped === s.saved) return tr("restart.same", { name, addr: r.mapped });
+        if (variant === "success") variant = "info";
+        return s.saved
+          ? tr("restart.changed", { name, old: s.saved, addr: r.mapped })
+          : tr("restart.first", { name, addr: r.mapped });
+      }
+      variant = "warning";
+      return r?.phase === "failing" ? tr("restart.failing", { name, error: r.error }) : tr("restart.pending", { name });
+    });
+    toastRef.current.add({
+      title: tr("restart.title", {}),
+      description: (
+        <ul className="grid gap-1">
+          {lines.map((line, i) => <li key={i}>{line}</li>)}
+        </ul>
+      ),
+      variant,
+      // A changed or missing mapping stays until closed: something may need a manual update.
+      timeout: variant === "success" ? undefined : 0,
+    });
+  }, [client]);
+
   const saveConfig = useCallback(async (next: Config, clear: string[]): Promise<SaveOutcome> => {
     try {
       const reply = await call<SaveReply>("save", { config: stripMeta(next), clear });
       if (!reply.saved) return { saved: false, issues: reply.issues ?? [] };
       if (reply.reloaded === true) {
         notify({ title: translate(langRef.current, "save.done"), variant: "success" });
+        if (reply.restarted?.length) void follow(reply.restarted, next.rules);
       } else if (reply.reloaded === false) {
         notify({ title: translate(langRef.current, "save.doneNotRunning"), variant: "success" });
       } else {
@@ -292,7 +347,7 @@ function Inner({ themeRoot, overlays, client, children }: {
       notify({ title: tError(err), variant: "error" });
       return null;
     }
-  }, [call, notify, reload, refreshStatus, tError]);
+  }, [call, notify, follow, reload, refreshStatus, tError]);
 
   const openRuleEditor = useCallback((id: string) => {
     setEditRequest((prev) => ({ id, seq: (prev?.seq ?? 0) + 1 }));

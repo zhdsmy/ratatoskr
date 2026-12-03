@@ -4,6 +4,22 @@ All notable changes are listed here. Versions follow [Semantic Versioning](https
 
 ## [Unreleased]
 
+## [0.3.3] - 2026-12-04
+
+### Added
+
+- The rule editor and the general settings say which saved rules a save
+  restarts the STUN session of, before saving. After the save, the page
+  reports for each restarted rule whether its public address changed, and so
+  whether its actions run and a notification goes out.
+- `save` returns the sessions it started (`restarted`), and the status shows
+  each rule's session number (`session`).
+
+### Changed
+
+- A new WAN interface setting applies when the config is saved, not at the
+  next 30-second check.
+
 ## [0.3.2] - 2026-12-03
 
 ### Fixed
@@ -186,7 +202,8 @@ All notable changes are listed here. Versions follow [Semantic Versioning](https
   install and upgrade that keep the configuration and roll back on failure,
   uninstall, watchdog.
 
-[Unreleased]: https://github.com/zhdsmy/ratatoskr/compare/v0.3.2...HEAD
+[Unreleased]: https://github.com/zhdsmy/ratatoskr/compare/v0.3.3...HEAD
+[0.3.3]: https://github.com/zhdsmy/ratatoskr/compare/v0.3.2...v0.3.3
 [0.3.2]: https://github.com/zhdsmy/ratatoskr/compare/v0.3.1...v0.3.2
 [0.3.1]: https://github.com/zhdsmy/ratatoskr/compare/v0.3.0...v0.3.1
 [0.3.0]: https://github.com/zhdsmy/ratatoskr/compare/v0.2.0...v0.3.0

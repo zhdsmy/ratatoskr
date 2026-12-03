@@ -1,9 +1,19 @@
 // Small display pieces shared by several pages.
 import { Badge } from "@cloudflare/kumo/components/badge";
 import { useApp } from "../app/context";
+import { restartedRules } from "../core/config";
 import { ago, formatTime } from "../core/format";
 import { translateOr } from "../i18n";
-import type { EventRecord } from "../core/types";
+import type { Config, EventRecord } from "../core/types";
+
+/** Which running STUN sessions saving `after` restarts; nothing when none. */
+export function RestartHint({ after }: { after: Config }) {
+  const { config, data, running, lang, t } = useApp();
+  const rules = running && config && data ? restartedRules(config, after, data.wan) : [];
+  if (rules.length === 0) return null;
+  const names = new Intl.ListFormat(lang, { type: "conjunction" }).format(rules.map((r) => r.name || r.id));
+  return <span className="text-xs text-kumo-warning">{t("restart.hint", { rules: names })}</span>;
+}
 
 export function Ago({ secs, now }: { secs: number; now: number }) {
   const { t } = useApp();

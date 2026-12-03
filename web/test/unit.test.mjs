@@ -24,6 +24,7 @@ import {
   lines,
   newAction,
   newRule,
+  restartedRules,
   secretState,
   slugify,
   stripMeta,
@@ -229,6 +230,28 @@ test("newRule picks a free port and stays disabled", () => {
   const action = newAction("notify", ["notify"], "bark");
   assert.equal(action.id, "notify-2");
   assert.equal(action.channel, "bark");
+});
+
+test("restartedRules predicts which saved sessions a save restarts", () => {
+  const before = sampleConfig();
+  before.rules[0].retry_interval = 1;
+  before.rules.push({ ...before.rules[0], id: "off", enabled: false, local_port: 41001 });
+  const ids = (after) => restartedRules(before, after, "ppp0").map((r) => r.id);
+  const withRule = (i, patch) => ({ ...before, rules: before.rules.map((r, j) => (j === i ? { ...r, ...patch } : r)) });
+
+  assert.deepEqual(ids(before), [], "nothing changed");
+  assert.deepEqual(ids(withRule(0, { note: "x", actions: [] })), [], "notes and actions keep the session");
+  assert.deepEqual(ids(withRule(0, { local_port: 41005 })), ["qb"]);
+  assert.deepEqual(ids(withRule(0, { interface: "ppp0" })), [], "the WAN it already uses");
+  assert.deepEqual(ids(withRule(0, { retry_interval: 0 })), [], "0 and 1 s are the same");
+  assert.deepEqual(ids(withRule(0, { retry_interval: 20 })), ["qb"]);
+  assert.deepEqual(ids(withRule(0, { enabled: false })), [], "a stopped session restarts nothing");
+  assert.deepEqual(ids(withRule(1, { enabled: true })), ["off"], "enabling starts a saved rule");
+  assert.deepEqual(ids({ ...before, general: { ...before.general, validate: false } }), ["qb"]);
+  assert.deepEqual(ids({ ...before, general: { ...before.general, stun_servers: ["stun.example.org:3478"] } }), ["qb"]);
+  const own = withRule(0, { stun_servers: ["stun.example.net:3478"] });
+  assert.deepEqual(ids(own), [], "its own list, equal to the shared one");
+  assert.deepEqual(ids({ ...before, rules: [...before.rules, { ...before.rules[0], id: "new" }] }), [], "new rules");
 });
 
 test("annotate and stripMeta round-trip the saved shape", () => {

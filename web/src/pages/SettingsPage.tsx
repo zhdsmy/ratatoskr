@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { Banner } from "@cloudflare/kumo/components/banner";
 import { Button } from "@cloudflare/kumo/components/button";
 import { useApp } from "../app/context";
+import { RestartHint } from "../components/Bits";
 import { ConfirmDialog } from "../components/ConfirmDialog";
 import { CopyField } from "../components/CopyInline";
 import {
@@ -114,6 +115,7 @@ function GeneralCard() {
               <IssueList issues={issues.filter((i) => !GENERAL_FIELDS.test(i.path))} />
             </>
           )}
+          <RestartHint after={{ ...config, general: draft }} />
         </div>
         <div className="flex flex-wrap items-center gap-2">
           {dirty && (

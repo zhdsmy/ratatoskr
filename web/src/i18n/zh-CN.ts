@@ -100,6 +100,13 @@ export const zhCN = {
   "save.failed": "未保存：有 {n} 处需要修改",
   "save.dirtyHint": "有未保存的修改。",
   "save.cleanHint": "没有未保存的修改。",
+  "restart.hint": "保存后，{rules} 会重新建立 STUN 会话，公网地址可能会变。地址变了会执行动作，并按通知设置推送；没有动作同步的地方需要手动更新。",
+  "restart.title": "STUN 会话已重新建立",
+  "restart.same": "{name}：公网地址没变（{addr}），不执行动作，也不推送",
+  "restart.changed": "{name}：公网地址 {old} → {addr}，执行动作并按通知设置推送",
+  "restart.first": "{name}：首次映射 {addr}，执行动作并按通知设置推送",
+  "restart.failing": "{name}：STUN 失败：{error}",
+  "restart.pending": "{name}：1 分钟内没有拿到映射，稍后在概览查看",
 
   "secret.savedPlaceholder": "已保存，留空则不变",
   "secret.clearedPlaceholder": "保存后清除",

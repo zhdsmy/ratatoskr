@@ -215,6 +215,8 @@ export interface RuleStatus {
   last_event: EventRecord | null;
   /** Start of the current STUN outage; 0 when there is none. */
   down_since?: number;
+  /** Grows with every session start. */
+  session?: number;
 }
 
 export interface FwStatus {
@@ -270,6 +272,15 @@ export interface SaveReply {
   saved: boolean;
   issues?: Issue[];
   reloaded?: boolean | string;
+  /** The sessions the save started. */
+  restarted?: Restarted[];
+}
+
+/** A session a save started, and the mapping saved before it. */
+export interface Restarted {
+  id: string;
+  session: number;
+  saved: string | null;
 }
 
 export interface Check {

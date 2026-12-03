@@ -176,6 +176,22 @@ browserTest("testing an action with unsaved changes saves first", async (t) => {
   await page.getByText("没有未保存的修改。", { exact: true }).waitFor();
 });
 
+browserTest("a new local port is announced before saving and its public port reported after", async (t) => {
+  const { page, url } = await openPreview(t);
+  await page.goto(url);
+  await ready(page);
+  await clickTab(page, "规则");
+  await page.getByRole("listitem").filter({ hasText: "qBittorrent" }).getByRole("button", { name: "编辑", exact: true }).click();
+  const hint = page.getByText("会重新建立 STUN 会话", { exact: false });
+  assert.equal(await hint.count(), 0, "no hint without a session change");
+  await page.getByLabel("本地端口", { exact: true }).fill("41011");
+  await hint.waitFor();
+  assert.match(await hint.textContent(), /^保存后，qBittorrent 会重新建立/);
+  await page.getByRole("button", { name: "保存", exact: true }).click();
+  await page.getByText(/^qBittorrent：公网地址 203\.0\.113\.\d+:\d+ → 203\.0\.113\.\d+:\d+/).waitFor({ timeout: 10000 });
+  assert.equal(await hint.count(), 0, "saved");
+});
+
 browserTest("a channel sends a test notification", async (t) => {
   const { page, url } = await openPreview(t);
   await page.goto(url);

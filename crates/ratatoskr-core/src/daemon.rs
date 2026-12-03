@@ -60,8 +60,17 @@ pub struct LiveRule {
     pub down_since: u64,
     #[serde(skip)]
     down_sent: bool,
-    #[serde(skip)]
+    /// Grows with every session start; a save reports the ones it started.
+    #[serde(rename = "session")]
     epoch: u64,
+}
+
+/// A session a reload started, and the mapping saved before it.
+#[derive(Debug, Clone, Serialize)]
+pub struct Started {
+    pub id: String,
+    pub session: u64,
+    pub saved: Option<SocketAddrV4>,
 }
 
 /// An app connection, for the status file.
@@ -162,7 +171,8 @@ impl Work {
     }
 }
 
-/// Everything that restarts a session when it changes.
+/// Everything that restarts a session when it changes. The page predicts
+/// restarts with a copy in `web/src/core/config.ts` (`sessionKey`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct SessionKey {
     proto: Proto,
@@ -1019,24 +1029,28 @@ impl Shared {
         }
     }
 
+    /// Reads the WAN interface again; true when it changed.
+    fn refresh_wan(&self, cfg: &Config) -> bool {
+        let wan = router::wan_interface(self.runner.as_ref(), &cfg.general.wan_interface);
+        let mut cur = lock_of(&self.wan);
+        let changed = *cur != wan;
+        if changed {
+            info!(
+                "daemon",
+                "WAN 接口：{} → {}",
+                if cur.is_empty() { "无" } else { cur.as_str() },
+                if wan.is_empty() { "无" } else { &wan }
+            );
+            *cur = wan;
+        }
+        changed
+    }
+
     /// Periodic upkeep: WAN interface, clock, DNAT chain.
     fn check(self: &Arc<Self>) {
         let cfg = self.config();
-        let wan = router::wan_interface(self.runner.as_ref(), &cfg.general.wan_interface);
-        let changed = {
-            let mut cur = lock_of(&self.wan);
-            let changed = *cur != wan;
-            if changed {
-                info!(
-                    "daemon",
-                    "WAN 接口：{} → {}",
-                    if cur.is_empty() { "无" } else { cur.as_str() },
-                    if wan.is_empty() { "无" } else { &wan }
-                );
-                cur.clone_from(&wan);
-            }
-            changed
-        };
+        let changed = self.refresh_wan(&cfg);
+        let wan = lock_of(&self.wan).clone();
         self.clock
             .store(router::ntp_ready(self.runner.as_ref()), Ordering::Relaxed);
         if changed {
@@ -1147,7 +1161,16 @@ impl Shared {
         *last = error;
     }
 
-    fn reload(self: &Arc<Self>) -> Result<(), String> {
+    /// The current session of each rule.
+    fn sessions(&self) -> BTreeMap<String, u64> {
+        lock_of(&self.live)
+            .iter()
+            .map(|(id, l)| (id.clone(), l.epoch))
+            .collect()
+    }
+
+    /// Applies the saved config; returns the sessions it started.
+    fn reload(self: &Arc<Self>) -> Result<Vec<Started>, String> {
         let cfg = Config::load(&self.paths.config())?;
         let issues = config::validate(&cfg);
         if let Some(i) = issues.first() {
@@ -1171,12 +1194,31 @@ impl Shared {
             let _ = st.save(&self.paths.state());
         }
         lock_of(&self.app_live).retain(|id, _| cfg.app(id).is_some());
+        let before = self.sessions();
+        // Read before a new session can store its first mapping.
+        let saved: BTreeMap<String, SocketAddrV4> = lock_of(&self.state)
+            .rules
+            .iter()
+            .filter_map(|(id, r)| r.mapped.map(|m| (id.clone(), m)))
+            .collect();
+        // A new WAN setting applies now, not at the next check.
+        self.refresh_wan(&cfg);
         *lock_of(&self.cfg) = Arc::new(cfg);
         info!("daemon", "配置已重新加载");
         self.reconcile();
+        let started: Vec<Started> = self
+            .sessions()
+            .into_iter()
+            .filter(|(id, session)| before.get(id) != Some(session))
+            .map(|(id, session)| Started {
+                saved: saved.get(&id).copied(),
+                id,
+                session,
+            })
+            .collect();
         let result = self.apply_fw(&self.config());
         self.write_status();
-        result.map_err(|e| format!("DNAT：{e}"))
+        result.map(|()| started).map_err(|e| format!("DNAT：{e}"))
     }
 
     fn handle(self: &Arc<Self>, stream: &UnixStream) {
@@ -1196,7 +1238,7 @@ impl Shared {
         match req {
             Request::Status => Response::ok(serde_json::to_value(self.snapshot()).ok()),
             Request::Reload => match self.reload() {
-                Ok(()) => Response::ok(None),
+                Ok(started) => Response::ok(Some(serde_json::json!({ "restarted": started }))),
                 Err(e) => Response::err(e),
             },
             Request::Probe { rule } => match lock_of(&self.tasks).get(&rule) {
@@ -1339,15 +1381,23 @@ mod tests {
         SocketAddrV4::new([203, 0, 113, 5].into(), port)
     }
 
-    /// A daemon without threads, keeping its files under `root`.
+    /// A daemon without threads, keeping its files under `root`. The router
+    /// has no DNAT chain yet.
     fn daemon(root: &std::path::Path, cfg: Config) -> Arc<Shared> {
         let paths = Paths::under(root);
         std::fs::create_dir_all(&paths.config_dir).unwrap();
         std::fs::create_dir_all(&paths.upload_dir).unwrap();
+        let mut fake = crate::router::fake::FakeRunner::default();
+        let no_chain = ratatoskr_sys::Output {
+            code: Some(1),
+            ..ratatoskr_sys::Output::default()
+        };
+        fake.replies
+            .push(("iptables -t nat -S RATATOSKR_DNAT".into(), no_chain));
         Arc::new(Shared {
             state: Mutex::new(State::load(&paths.state())),
             paths,
-            runner: Arc::new(crate::router::fake::FakeRunner::default()),
+            runner: Arc::new(fake),
             http: Http::new(),
             cfg: Mutex::new(Arc::new(cfg)),
             live: Mutex::default(),
@@ -1602,6 +1652,50 @@ mod tests {
         );
         cfg.rules[0].enabled = false;
         assert!(plan(&cfg, &st, "ppp0").forwards.is_empty());
+    }
+
+    #[test]
+    fn reload_reports_the_sessions_it_starts() {
+        let root = temp_root("reload");
+        // Unreachable servers: the sessions start and fail, nothing leaves the host.
+        let mut cfg: Config = serde_json::from_value(serde_json::json!({
+            "schema": 1,
+            "rules": [
+                {"id": "a", "enabled": true, "proto": "udp", "local_port": 47001, "stun_servers": ["127.0.0.1:9"], "timeout": 1},
+                {"id": "b", "enabled": true, "proto": "udp", "local_port": 47002, "stun_servers": ["127.0.0.1:9"], "timeout": 1}
+            ]
+        }))
+        .unwrap();
+        let d = daemon(&root, Config::default());
+        std::fs::create_dir_all(&d.paths.run_dir).unwrap();
+        lock_of(&d.state).rule_mut("a").record_mapping(addr(1), 100);
+        let reload = |cfg: &Config| {
+            cfg.save(&d.paths.config()).unwrap();
+            d.reload()
+                .unwrap()
+                .into_iter()
+                .map(|s| (s.id, s.session, s.saved))
+                .collect::<Vec<_>>()
+        };
+
+        let first = reload(&cfg);
+        assert_eq!(first.len(), 2);
+        assert_eq!((first[0].0.as_str(), first[0].2), ("a", Some(addr(1))));
+        assert_eq!((first[1].0.as_str(), first[1].2), ("b", None));
+        assert_eq!(reload(&cfg), vec![], "nothing changed");
+
+        cfg.rules[1].local_port = 47003;
+        let next = reload(&cfg);
+        assert_eq!(next.len(), 1);
+        assert_eq!(next[0].0, "b");
+        assert!(next[0].1 > first[1].1, "a new session");
+        let status = serde_json::to_value(d.snapshot()).unwrap();
+        assert_eq!(status["rules"][1]["session"], next[0].1);
+
+        for t in lock_of(&d.tasks).values() {
+            let _ = t.ctl.send(Ctl::Stop);
+        }
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]

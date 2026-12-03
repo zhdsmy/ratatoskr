@@ -11,7 +11,7 @@ import { Select } from "@cloudflare/kumo/components/select";
 import { Switch } from "@cloudflare/kumo/components/switch";
 import { useApp } from "../../app/context";
 import { ConfirmDialog } from "../../components/ConfirmDialog";
-import { EventItem, StatusBadge } from "../../components/Bits";
+import { EventItem, RestartHint, StatusBadge } from "../../components/Bits";
 import {
   IssueList,
   ListField,
@@ -557,6 +557,9 @@ export function RuleEditor({ initial, onClose }: { initial: Rule; onClose: () =>
             </>
           ) : (
             <span className="text-xs text-kumo-subtle">{dirty ? t("save.dirtyHint") : t("save.cleanHint")}</span>
+          )}
+          {config && (
+            <RestartHint after={{ ...config, rules: config.rules.map((r, i) => (i === savedIndex ? draft : r)) }} />
           )}
         </div>
         <div className="flex flex-wrap items-center gap-2">
