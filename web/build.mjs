@@ -7,7 +7,7 @@ import { build, transform } from "esbuild";
 import postcss from "postcss";
 import tailwind from "@tailwindcss/postcss";
 
-const JS_LIMIT = 800_000;
+const JS_LIMIT = 850_000;
 const CSS_LIMIT = 160_000;
 const PLACEHOLDER = "__RATATOSKR_ASSETS__";
 

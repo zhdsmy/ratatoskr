@@ -1,18 +1,22 @@
-// Editor for one rule: fields, actions, events. Saving submits the whole
+// Editor for one rule: fields, flow, events. Saving submits the whole
 // config with this rule replaced (ui-rpc.md `save`).
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { ArrowDownIcon } from "@phosphor-icons/react/dist/csr/ArrowDown";
 import { ArrowLeftIcon } from "@phosphor-icons/react/dist/csr/ArrowLeft";
 import { ArrowUpIcon } from "@phosphor-icons/react/dist/csr/ArrowUp";
 import { Badge } from "@cloudflare/kumo/components/badge";
 import { Banner } from "@cloudflare/kumo/components/banner";
 import { Button } from "@cloudflare/kumo/components/button";
-import { Select } from "@cloudflare/kumo/components/select";
+import { Checkbox } from "@cloudflare/kumo/components/checkbox";
+import { Popover } from "@cloudflare/kumo/components/popover";
 import { Switch } from "@cloudflare/kumo/components/switch";
 import { useApp } from "../../app/context";
 import { ConfirmDialog } from "../../components/ConfirmDialog";
 import { EventItem, RestartHint, StatusBadge } from "../../components/Bits";
+import { CHECKBOX_RING } from "../../components/checkbox";
+import { FlowDiagram, stepLabel } from "../../components/FlowDiagram";
 import {
+  Field,
   IssueList,
   ListField,
   NumberField,
@@ -23,35 +27,49 @@ import {
 } from "../../components/Fields";
 import { SectionCard } from "../../components/SectionCard";
 import {
-  actionSecrets,
+  appStage,
+  channelNames,
   clearList,
   differs,
   fieldIssues,
   issuesUnder,
-  newAction,
+  moveStep,
+  newStep,
   slugify,
+  stepSecrets,
   uniqueId,
 } from "../../core/config";
 import { translateOr } from "../../i18n";
-import type { Action, ActionResult, ActionType, DnatMode, EventRecord, Issue, Proto, Rule } from "../../core/types";
-import { ACTION_FIELDS, ActionEditor } from "./ActionEditor";
+import {
+  STAGES,
+  type AlertMode,
+  type Alerts,
+  type DnatMode,
+  type EventRecord,
+  type Issue,
+  type Proto,
+  type Rule,
+  type Step,
+  type StepResult,
+} from "../../core/types";
+import { STEP_FIELDS, StepEditor } from "./StepEditor";
 
 const RULE_FIELDS =
-  /^(id|name|note|notify|local_port|interface|stun_servers(\.\d+)?|keepalive_hosts(\.\d+)?|keepalive_interval|probe_interval|timeout|retry_interval|dnat\.(mode|host|port))$/;
+  /^(id|name|note|local_port|interface|stun_servers(\.\d+)?|keepalive_hosts(\.\d+)?|keepalive_interval|probe_interval|timeout|retry_interval|dnat\.(mode|host|port)|alerts\.(mode|channels(\.\d+)?))$/;
 const ADVANCED_FIELDS = /^(id|keepalive_interval|probe_interval|timeout|retry_interval)$/;
-const ACTION_TYPES: ActionType[] = ["app", "notify", "http", "gist", "ssh", "script"];
 
 /** Does the rule editor show this issue (path relative to `rules.<i>`)? */
 export function ruleClaims(rest: string): boolean {
   if (RULE_FIELDS.test(rest)) return true;
-  const m = /^actions\.\d+\.(.+)$/.exec(rest);
-  return m !== null && ACTION_FIELDS.test(m[1]);
+  const m = /^steps\.\d+\.(.+)$/.exec(rest);
+  return m !== null && STEP_FIELDS.test(m[1]);
 }
 
-type Confirm = { kind: "saveTest"; actionId: string; anchor: HTMLElement } | null;
+type Confirm = { kind: "saveTest"; stepId: string; anchor: HTMLElement } | null;
+type Test = { running: boolean; result?: StepResult; error?: string };
 
 export function RuleEditor({ initial, onClose }: { initial: Rule; onClose: () => void }) {
-  const { config, savedSecrets, saveConfig, call, notify, lang, t, tError } = useApp();
+  const { config, status, savedSecrets, saveConfig, call, notify, t, tError } = useApp();
   const [draft, setDraft] = useState<Rule>(initial);
   const [idTouched, setIdTouched] = useState(initial.$orig !== undefined);
   const [clear, setClear] = useState<Set<string>>(() => new Set());
@@ -60,17 +78,18 @@ export function RuleEditor({ initial, onClose }: { initial: Rule; onClose: () =>
   const [open, setOpen] = useState<Set<string>>(() => new Set());
   const [customServers, setCustomServers] = useState(initial.stun_servers.length > 0);
   const [customHosts, setCustomHosts] = useState(initial.keepalive_hosts.length > 0);
-  const [addType, setAddType] = useState<ActionType>("notify");
   const [advanced, setAdvanced] = useState(false);
-  const [tests, setTests] = useState<Record<string, { running: boolean; result?: ActionResult; error?: string }>>({});
+  const [tests, setTests] = useState<Record<string, Test>>({});
   const [confirm, setConfirm] = useState<Confirm>(null);
   const [resyncId, setResyncId] = useState<string | null>(null);
+  const flowRef = useRef<HTMLDivElement>(null);
 
   // The saved copy of this rule, matched by its loaded ID.
   const savedIndex = config?.rules.findIndex((r) => draft.$orig !== undefined && r.id === draft.$orig) ?? -1;
   const saved = savedIndex >= 0 ? config!.rules[savedIndex] : null;
   const index = savedIndex >= 0 ? savedIndex : (config?.rules.length ?? 0);
   const dirty = saved === null || differs(draft, saved) || clear.size > 0;
+  const live = saved ? (status?.rules.find((r) => r.id === saved.id) ?? null) : null;
 
   // After a save, continue with the reloaded copy (fresh `$orig` and secret list).
   useEffect(() => {
@@ -93,8 +112,21 @@ export function RuleEditor({ initial, onClose }: { initial: Rule; onClose: () =>
   const err = (field: string) => fieldIssues(map, field);
 
   const set = (patch: Partial<Rule>) => setDraft((d) => ({ ...d, ...patch }));
-  const setAction = (i: number, a: Action) =>
-    setDraft((d) => ({ ...d, actions: d.actions.map((x, j) => (j === i ? a : x)) }));
+  const setStep = (i: number, a: Step) => setDraft((d) => ({ ...d, steps: d.steps.map((x, j) => (j === i ? a : x)) }));
+  const toggle = (key: string, on: boolean) =>
+    setOpen((o) => {
+      const next = new Set(o);
+      if (on) next.add(key);
+      else next.delete(key);
+      return next;
+    });
+  // A node of the diagram opens its step and brings it into view.
+  const openStep = (key: string) => {
+    toggle(key, true);
+    requestAnimationFrame(() =>
+      flowRef.current?.querySelector(`[data-step="${CSS.escape(key)}"]`)?.scrollIntoView({ block: "nearest" }),
+    );
+  };
   const addClear = (path: string) => setClear((c) => new Set([...c, path]));
   const undoClear = (path: string) =>
     setClear((c) => {
@@ -114,11 +146,11 @@ export function RuleEditor({ initial, onClose }: { initial: Rule; onClose: () =>
       if (!out) return false;
       if (!out.saved) {
         setIssues(out.issues);
-        // Open every action that has an issue.
+        // Open every step that has an issue.
         const bad = new Set(open);
         for (const i of out.issues) {
-          const m = new RegExp(`^rules\\.${index}\\.actions\\.(\\d+)\\.`).exec(i.path);
-          const a = m ? draft.actions[Number(m[1])] : undefined;
+          const m = new RegExp(`^rules\\.${index}\\.steps\\.(\\d+)\\.`).exec(i.path);
+          const a = m ? draft.steps[Number(m[1])] : undefined;
           if (a?.$key) bad.add(a.$key);
         }
         setOpen(bad);
@@ -132,16 +164,16 @@ export function RuleEditor({ initial, onClose }: { initial: Rule; onClose: () =>
     }
   }
 
-  async function runTest(actionId: string, timeout: number) {
-    setTests((s) => ({ ...s, [actionId]: { running: true } }));
+  async function runTest(stepId: string, timeout: number) {
+    setTests((s) => ({ ...s, [stepId]: { running: true } }));
     try {
-      const result = await call<ActionResult>("test_action", { rule: draft.id, action: actionId }, {
+      const result = await call<StepResult>("test_step", { rule: draft.id, step: stepId }, {
         async: true,
         timeoutMs: (timeout + 60) * 1000,
       });
-      setTests((s) => ({ ...s, [actionId]: { running: false, result } }));
+      setTests((s) => ({ ...s, [stepId]: { running: false, result } }));
     } catch (e) {
-      setTests((s) => ({ ...s, [actionId]: { running: false, error: tError(e) } }));
+      setTests((s) => ({ ...s, [stepId]: { running: false, error: tError(e) } }));
     }
   }
 
@@ -156,7 +188,6 @@ export function RuleEditor({ initial, onClose }: { initial: Rule; onClose: () =>
   const toErr = useIssueTexts(err("timeout"));
   const retryErr = useIssueTexts(err("retry_interval"));
   const noteErr = useIssueTexts(err("note"));
-  const notifyErr = useIssueTexts(err("notify"));
   const dModeErr = useIssueTexts(err("dnat.mode"));
   const dHostErr = useIssueTexts(err("dnat.host"));
   const dPortErr = useIssueTexts(err("dnat.port"));
@@ -214,14 +245,6 @@ export function RuleEditor({ initial, onClose }: { initial: Rule; onClose: () =>
             placeholder={t("rule.interfacePlaceholder")}
             description={t("rule.interfaceDesc")}
             onChange={(v) => set({ interface: v.trim() })}
-          />
-          <SelectField<"inherit" | "off">
-            label={t("rule.notify")}
-            value={draft.notify ? "inherit" : "off"}
-            items={{ inherit: t("rule.notify.inherit"), off: t("rule.notify.off") }}
-            errors={notifyErr}
-            description={t("rule.notifyDesc")}
-            onChange={(v) => set({ notify: v === "inherit" })}
           />
           <TextField
             label={t("rule.note")}
@@ -337,159 +360,72 @@ export function RuleEditor({ initial, onClose }: { initial: Rule; onClose: () =>
       </SectionCard>
 
       <SectionCard
-        title={t("rule.actions")}
-        description={t("rule.actionsDesc")}
+        title={t("rule.flow")}
+        description={t("rule.flowDesc")}
         action={
-          <div className="flex flex-wrap items-center gap-2">
-            <ActionTypeSelect value={addType} onChange={setAddType} />
-            <Button
-              size="sm"
-              variant="secondary"
-              onClick={() => {
-                const ref = addType === "app" ? config?.apps[0]?.id : config?.channels[0]?.id;
-                const a = newAction(addType, draft.actions.map((x) => x.id), ref ?? "");
-                set({ actions: [...draft.actions, a] });
-                setOpen((o) => new Set([...o, a.$key!]));
-              }}
-            >
-              {t("rule.addAction")}
-            </Button>
-          </div>
+          <AddStepMenu
+            taken={draft.steps.map((x) => x.id)}
+            onAdd={(step) => {
+              set({ steps: [...draft.steps, step] });
+              toggle(step.$key!, true);
+            }}
+          />
         }
       >
-        {draft.actions.length === 0 ? (
-          <p className="text-sm text-kumo-subtle">{t("rule.noActions")}</p>
-        ) : (
-          <ol className="grid gap-3">
-            {draft.actions.map((a, i) => {
-              const key = a.$key ?? String(i);
-              const expanded = open.has(key);
-              const actionIssues = issuesUnder(issues, `rules.${index}.actions.${i}`);
-              const hasIssues = actionIssues.size > 0;
-              const test = tests[a.id];
-              const savedAction = saved?.actions.find((x) => x.id === a.id);
-              const canTest = !!savedAction;
-              return (
-                <li key={key} className="grid gap-3 rounded-lg border border-kumo-line p-3 @md:p-4">
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <div className="flex min-w-0 items-center gap-3">
-                      <Switch
-                        aria-label={t("rule.actionEnabled", { name: a.name || a.id })}
-                        checked={a.enabled}
-                        disabled={a.review}
-                        onCheckedChange={(enabled) => setAction(i, { ...a, enabled })}
-                      />
-                      <div className="grid min-w-0 gap-0.5">
-                        <span className="flex flex-wrap items-center gap-2">
-                          <span data-raw-value="true" className="truncate font-medium text-kumo-strong">
-                            {a.name || a.id}
-                          </span>
-                          {a.port_sync && <Badge variant="info">{t("action.portSyncBadge")}</Badge>}
-                          {a.review && <Badge variant="warning">{t("action.review.badge")}</Badge>}
-                          {hasIssues && <Badge variant="error">{t("rule.actionHasIssues")}</Badge>}
-                        </span>
-                        <span className="text-xs text-kumo-subtle">
-                          {translateOr(lang, "action.type", a.type)} · <span data-raw-value="true" className="font-mono">{a.id}</span>
-                        </span>
-                      </div>
-                    </div>
-                    <div className="flex flex-wrap items-center gap-1.5">
-                      <Button
-                        size="sm"
-                        shape="square"
-                        variant="ghost"
-                        aria-label={t("rule.moveUp", { name: a.name || a.id })}
-                        disabled={i === 0}
-                        onClick={() => set({ actions: move(draft.actions, i, i - 1) })}
-                      >
-                        <ArrowUpIcon size={14} aria-hidden />
-                      </Button>
-                      <Button
-                        size="sm"
-                        shape="square"
-                        variant="ghost"
-                        aria-label={t("rule.moveDown", { name: a.name || a.id })}
-                        disabled={i === draft.actions.length - 1}
-                        onClick={() => set({ actions: move(draft.actions, i, i + 1) })}
-                      >
-                        <ArrowDownIcon size={14} aria-hidden />
-                      </Button>
-                      <Button
-                        size="sm"
-                        variant="secondary"
-                        loading={test?.running}
-                        disabled={test?.running || a.review}
-                        onClick={(e) => {
-                          if (dirty || !canTest) setConfirm({ kind: "saveTest", actionId: a.id, anchor: e.currentTarget });
-                          else void runTest(a.id, a.timeout);
+        <div ref={flowRef} className="grid gap-4">
+          <FlowDiagram rule={draft} live={live} event={live?.last_event ?? null} onSelect={openStep} />
+          {draft.steps.length === 0 && <p className="text-sm text-kumo-subtle">{t("rule.noSteps")}</p>}
+          {STAGES.map((stage) => {
+            const items = draft.steps.flatMap((x, i) => (x.stage === stage ? [i] : []));
+            if (items.length === 0) return null;
+            return (
+              <section key={stage} className="grid gap-2">
+                <div className="grid gap-0.5">
+                  <h3 className="text-sm font-medium text-kumo-strong">{t(`stage.${stage}`)}</h3>
+                  <p className="text-xs text-kumo-subtle">{t(`stage.${stage}Desc`)}</p>
+                </div>
+                <ol className="grid gap-3">
+                  {items.map((i, k) => {
+                    const a = draft.steps[i];
+                    const key = a.$key ?? String(i);
+                    return (
+                      <StepRow
+                        key={key}
+                        rowKey={key}
+                        step={a}
+                        first={k === 0}
+                        last={k === items.length - 1}
+                        expanded={open.has(key)}
+                        issues={issuesUnder(issues, `rules.${index}.steps.${i}`)}
+                        test={tests[a.id]}
+                        onEnabled={(enabled) => setStep(i, { ...a, enabled })}
+                        onToggle={() => toggle(key, !open.has(key))}
+                        onMove={(dir) => set({ steps: moveStep(draft.steps, i, dir) })}
+                        onDelete={() => set({ steps: draft.steps.filter((_, j) => j !== i) })}
+                        onTest={(anchor) => {
+                          if (dirty || !saved?.steps.some((x) => x.id === a.id)) {
+                            setConfirm({ kind: "saveTest", stepId: a.id, anchor });
+                          } else void runTest(a.id, a.timeout);
                         }}
                       >
-                        {t("rule.test")}
-                      </Button>
-                      <Button
-                        size="sm"
-                        variant="secondary"
-                        aria-expanded={expanded}
-                        onClick={() =>
-                          setOpen((o) => {
-                            const next = new Set(o);
-                            if (expanded) next.delete(key);
-                            else next.add(key);
-                            return next;
-                          })
-                        }
-                      >
-                        {expanded ? t("common.collapse") : t("common.edit")}
-                      </Button>
-                      <Button
-                        size="sm"
-                        variant="secondary"
-                        onClick={() => set({ actions: draft.actions.filter((_, j) => j !== i) })}
-                      >
-                        {t("common.delete")}
-                      </Button>
-                    </div>
-                  </div>
-                  {test && !test.running && (test.result || test.error) && (
-                    <div className="grid gap-1 rounded-lg border border-kumo-line bg-kumo-recessed px-3 py-2 text-sm">
-                      {test.result ? (
-                        <>
-                          <span className="flex flex-wrap items-center gap-2">
-                            <span className="font-medium text-kumo-strong">{t("rule.testResult")}</span>
-                            <StatusBadge status={test.result.status} />
-                            <span className="text-xs text-kumo-subtle">
-                              {t("events.attempts", { n: test.result.attempts, ms: test.result.ms })}
-                            </span>
-                          </span>
-                          {test.result.message && (
-                            <span data-raw-value="true" className="text-xs break-all text-kumo-default">
-                              {test.result.message}
-                            </span>
-                          )}
-                        </>
-                      ) : (
-                        <span role="alert" className="text-kumo-danger">{test.error}</span>
-                      )}
-                    </div>
-                  )}
-                  {expanded && (
-                    <div className="border-t border-kumo-line pt-4">
-                      <ActionEditor
-                        action={a}
-                        refs={actionSecrets(draft, a)}
-                        clear={clear}
-                        issues={actionIssues}
-                        onChange={(next) => setAction(i, next)}
-                        onClear={addClear}
-                        onUndoClear={undoClear}
-                      />
-                    </div>
-                  )}
-                </li>
-              );
-            })}
-          </ol>
-        )}
+                        <StepEditor
+                          step={a}
+                          refs={stepSecrets(draft, a)}
+                          clear={clear}
+                          issues={issuesUnder(issues, `rules.${index}.steps.${i}`)}
+                          onChange={(next) => setStep(i, next)}
+                          onClear={addClear}
+                          onUndoClear={undoClear}
+                        />
+                      </StepRow>
+                    );
+                  })}
+                </ol>
+              </section>
+            );
+          })}
+          <AlertsField alerts={draft.alerts} issues={map} onChange={(alerts) => set({ alerts })} />
+        </div>
       </SectionCard>
 
       <SectionCard
@@ -585,35 +521,266 @@ export function RuleEditor({ initial, onClose }: { initial: Rule; onClose: () =>
           const c = confirm;
           setConfirm(null);
           if (!c) return;
-          const action = draft.actions.find((x) => x.id === c.actionId);
-          if (await save()) void runTest(c.actionId, action?.timeout ?? 20);
+          const step = draft.steps.find((x) => x.id === c.stepId);
+          if (await save()) void runTest(c.stepId, step?.timeout ?? 20);
         }}
       />
     </div>
   );
 }
 
-function move<T>(list: T[], from: number, to: number): T[] {
-  const copy = [...list];
-  const [item] = copy.splice(from, 1);
-  copy.splice(to, 0, item);
-  return copy;
+function StepRow({
+  rowKey,
+  step: a,
+  first,
+  last,
+  expanded,
+  issues,
+  test,
+  onEnabled,
+  onToggle,
+  onMove,
+  onDelete,
+  onTest,
+  children,
+}: {
+  rowKey: string;
+  step: Step;
+  first: boolean;
+  last: boolean;
+  expanded: boolean;
+  issues: Map<string, string[]>;
+  test: Test | undefined;
+  onEnabled: (on: boolean) => void;
+  onToggle: () => void;
+  onMove: (dir: -1 | 1) => void;
+  onDelete: () => void;
+  onTest: (anchor: HTMLElement) => void;
+  children: ReactNode;
+}) {
+  const { config, lang, t } = useApp();
+  const name = stepLabel(a, config, lang);
+  return (
+    <li data-step={rowKey} className="grid gap-3 rounded-lg border border-kumo-line p-3 @md:p-4">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="flex min-w-0 items-center gap-3">
+          <Switch
+            aria-label={t("rule.stepEnabled", { name })}
+            checked={a.enabled}
+            disabled={a.review}
+            onCheckedChange={onEnabled}
+          />
+          <div className="grid min-w-0 gap-0.5">
+            <span className="flex flex-wrap items-center gap-2">
+              <span data-raw-value="true" className="truncate font-medium text-kumo-strong">{name}</span>
+              {a.review && <Badge variant="warning">{t("step.review.badge")}</Badge>}
+              {issues.size > 0 && <Badge variant="error">{t("rule.stepHasIssues")}</Badge>}
+            </span>
+            <span className="text-xs text-kumo-subtle">
+              {translateOr(lang, "step.type", a.type)} · <span data-raw-value="true" className="font-mono">{a.id}</span>
+            </span>
+          </div>
+        </div>
+        <div className="flex flex-wrap items-center gap-1.5">
+          <Button
+            size="sm"
+            shape="square"
+            variant="ghost"
+            aria-label={t("rule.moveUp", { name })}
+            disabled={first}
+            onClick={() => onMove(-1)}
+          >
+            <ArrowUpIcon size={14} aria-hidden />
+          </Button>
+          <Button
+            size="sm"
+            shape="square"
+            variant="ghost"
+            aria-label={t("rule.moveDown", { name })}
+            disabled={last}
+            onClick={() => onMove(1)}
+          >
+            <ArrowDownIcon size={14} aria-hidden />
+          </Button>
+          <Button
+            size="sm"
+            variant="secondary"
+            loading={test?.running}
+            disabled={test?.running || a.review}
+            onClick={(e) => onTest(e.currentTarget)}
+          >
+            {t("rule.test")}
+          </Button>
+          <Button size="sm" variant="secondary" aria-expanded={expanded} onClick={onToggle}>
+            {expanded ? t("common.collapse") : t("common.edit")}
+          </Button>
+          <Button size="sm" variant="secondary" onClick={onDelete}>
+            {t("common.delete")}
+          </Button>
+        </div>
+      </div>
+      {test && !test.running && (test.result || test.error) && (
+        <div className="grid gap-1 rounded-lg border border-kumo-line bg-kumo-recessed px-3 py-2 text-sm">
+          {test.result ? (
+            <>
+              <span className="flex flex-wrap items-center gap-2">
+                <span className="font-medium text-kumo-strong">{t("rule.testResult")}</span>
+                <StatusBadge status={test.result.status} />
+                <span className="text-xs text-kumo-subtle">
+                  {t("events.attempts", { n: test.result.attempts, ms: test.result.ms })}
+                </span>
+              </span>
+              {test.result.message && (
+                <span data-raw-value="true" className="text-xs break-all text-kumo-default">
+                  {test.result.message}
+                </span>
+              )}
+            </>
+          ) : (
+            <span role="alert" className="text-kumo-danger">{test.error}</span>
+          )}
+        </div>
+      )}
+      {expanded && <div className="border-t border-kumo-line pt-4">{children}</div>}
+    </li>
+  );
 }
 
-function ActionTypeSelect({ value, onChange }: { value: ActionType; onChange: (v: ActionType) => void }) {
-  const { lang, overlays, t } = useApp();
+/** "添加步骤": steps grouped by the stage they run in. A popover of buttons, not
+ * a Kumo DropdownMenu, which would add about 40 KB of menu code. */
+function AddStepMenu({ taken, onAdd }: { taken: string[]; onAdd: (step: Step) => void }) {
+  const { config, lang, overlays, setTab, t } = useApp();
+  const [open, setOpen] = useState(false);
+  const apps = config?.apps ?? [];
+  const add = (step: Step) => {
+    setOpen(false);
+    onAdd(step);
+  };
+  const item = (key: string, label: ReactNode, onClick: () => void) => (
+    <li key={key}>
+      <button
+        type="button"
+        className="flex w-full cursor-pointer items-baseline gap-2 rounded-md px-2 py-1.5 text-start text-sm text-kumo-default hover:bg-kumo-tint focus-visible:bg-kumo-tint focus-visible:outline-none"
+        onClick={onClick}
+      >
+        {label}
+      </button>
+    </li>
+  );
+  const appItems = (stage: "sync" | "publish") =>
+    apps
+      .filter((a) => appStage(a.type) === stage)
+      .map((app) =>
+        item(
+          app.$key ?? app.id,
+          <>
+            <span data-raw-value="true">{app.name || app.id}</span>
+            {(app.name || app.id) !== translateOr(lang, "apps.type", app.type) && (
+              <span className="text-xs text-kumo-subtle">{translateOr(lang, "apps.type", app.type)}</span>
+            )}
+          </>,
+          () => add({ ...newStep("app", stage, taken, app.id), id: uniqueId(app.id, taken, "app") }),
+        ),
+      );
+  const group = (stage: Step["stage"], items: ReactNode[]) => (
+    <div className="grid gap-0.5">
+      <span className="px-2 text-xs text-kumo-subtle">{t(`stage.${stage}`)}</span>
+      <ul className="grid">{items}</ul>
+    </div>
+  );
   return (
-    <Select<ActionType>
-      size="sm"
-      aria-label={t("rule.actionType")}
-      items={Object.fromEntries(ACTION_TYPES.map((a) => [a, translateOr(lang, "action.type", a)])) as Record<ActionType, string>}
-      value={value}
-      modal={false}
-      container={overlays}
-      onValueChange={(v) => {
-        if (v) onChange(v);
-      }}
-    />
+    <Popover.Root modal={false} open={open} onOpenChange={setOpen}>
+      <Popover.Trigger
+        render={(props) => (
+          <Button {...props} size="sm" variant="secondary">
+            {t("rule.addStep")}
+          </Button>
+        )}
+      />
+      <Popover.Content
+        container={overlays}
+        positionMethod="fixed"
+        side="bottom"
+        align="start"
+        className="z-50 w-64 max-w-[calc(100vw-2rem)] p-2"
+      >
+        <div className="grid gap-2">
+          {group("sync", [
+            ...appItems("sync"),
+            item("custom-sync", t("rule.addStep.customSync"), () => add(newStep("http", "sync", taken))),
+          ])}
+          {group("publish", [
+            ...appItems("publish"),
+            item("gist", t("step.type.gist"), () => add(newStep("gist", "publish", taken))),
+            item("custom-publish", t("rule.addStep.customPublish"), () => add(newStep("http", "publish", taken))),
+          ])}
+          {group("notify", [item("notify", t("step.type.notify"), () => add(newStep("notify", "notify", taken)))])}
+          <ul className="grid border-t border-kumo-line pt-2">
+            {item("new-app", t("rule.addStep.newApp"), () => {
+              setOpen(false);
+              setTab("apps");
+            })}
+          </ul>
+        </div>
+      </Popover.Content>
+    </Popover.Root>
+  );
+}
+
+/** The failure branch: where system notifications for this rule go. */
+function AlertsField({
+  alerts,
+  issues,
+  onChange,
+}: {
+  alerts: Alerts;
+  issues: Map<string, string[]>;
+  onChange: (a: Alerts) => void;
+}) {
+  const { config, t } = useApp();
+  const modeErr = useIssueTexts(fieldIssues(issues, "alerts.mode"));
+  const chErr = useIssueTexts(fieldIssues(issues, "alerts.channels"));
+  const defaults = config?.notify.channels ?? [];
+  const toggle = (id: string, on: boolean) =>
+    onChange({ ...alerts, channels: on ? [...alerts.channels.filter((c) => c !== id), id] : alerts.channels.filter((c) => c !== id) });
+  return (
+    <div className="grid gap-3 border-t border-kumo-line pt-4">
+      <SelectField<AlertMode>
+        label={t("rule.alerts")}
+        className="@md:w-72"
+        value={alerts.mode}
+        items={{ global: t("rule.alerts.global"), custom: t("rule.alerts.custom"), off: t("rule.alerts.off") }}
+        errors={modeErr}
+        onChange={(mode) =>
+          onChange({ mode, channels: mode === "custom" && alerts.channels.length === 0 ? [...defaults] : alerts.channels })
+        }
+      />
+      <p className="text-xs text-kumo-subtle">{t("rule.alertsDesc")}</p>
+      {alerts.mode === "global" && (
+        <p className="text-sm text-kumo-default">
+          {defaults.length > 0 ? t("rule.alerts.globalDesc", { names: channelNames(config, defaults) }) : t("notify.off")}
+        </p>
+      )}
+      {alerts.mode === "custom" && (
+        <Field label={t("rule.alerts.channels")} errors={chErr}>
+          {(config?.channels.length ?? 0) === 0 ? (
+            <span className="text-sm text-kumo-subtle">{t("notify.noChannels")}</span>
+          ) : (
+            <div className="flex flex-wrap gap-x-5 gap-y-2">
+              {config!.channels.map((ch) => (
+                <Checkbox
+                  key={ch.$key ?? ch.id}
+                  className={CHECKBOX_RING}
+                  label={<span data-raw-value="true">{ch.name || ch.id}</span>}
+                  checked={alerts.channels.includes(ch.id)}
+                  onCheckedChange={(on) => toggle(ch.id, on === true)}
+                />
+              ))}
+            </div>
+          )}
+        </Field>
+      )}
+    </div>
   );
 }
 

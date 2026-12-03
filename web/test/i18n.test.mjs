@@ -40,7 +40,7 @@ test("every contract code has a translation", () => {
     "unsupported_schema", "required", "invalid_id", "duplicate_id", "duplicate_port", "invalid_name",
     "invalid_port", "invalid_interface", "invalid_server", "invalid_url", "invalid_lan_ip", "invalid_value",
     "invalid_template", "out_of_range", "too_long", "too_many", "unknown_channel",
-    "unknown_app", "app_mode", "app_in_use", "port_sync_required",
+    "unknown_app", "app_mode", "app_in_use", "invalid_stage", "no_default_channel",
   ];
   for (const code of issues) assert.ok(`issue.${code}` in zhCN, `issue.${code}`);
   for (const code of ["bridge_bad_request", "bridge_backend_missing", "bridge_crashed", "bridge_dbus"]) {
@@ -84,7 +84,7 @@ test("every key built from a value exists", () => {
     for (const part of ["can", "who", "revoke"]) keys.push(`apps.perm.${type}.${part}`);
     for (const step of list) keys.push(`apps.guide.${type}.${step}`, `apps.guide.${type}.${step}Desc`);
   }
-  for (const ev of ["update", "failure", "down", "up"]) keys.push(`notify.event.${ev}`, `notify.event.${ev}Desc`);
+  for (const ev of ["success", "failure", "down", "up"]) keys.push(`notify.event.${ev}`, `notify.event.${ev}Desc`);
   for (const st of ["ok", "warn", "fail", "skip"]) keys.push(`appcheck.status.${st}`);
   for (const unit of ["s", "m", "h", "d"]) keys.push(`dur.${unit}`);
   for (const [type, auths] of Object.entries({
@@ -94,7 +94,10 @@ test("every key built from a value exists", () => {
   })) {
     for (const auth of auths) if (type !== "downloadstation") keys.push(`conn.auth.${auth}`);
   }
-  keys.push("action.type.app");
+  for (const type of ["notify", "http", "gist", "ssh", "script", "app", "dnat"]) keys.push(`step.type.${type}`);
+  for (const stage of ["sync", "publish", "notify"]) keys.push(`stage.${stage}`, `stage.${stage}Desc`);
+  for (const mode of ["none", "fixed", "follow"]) keys.push(`flow.dnat.${mode}`);
+  for (const mode of ["global", "custom", "off"]) keys.push(`rule.alerts.${mode}`);
   assert.deepEqual(keys.filter((k) => !(k in zhCN)), []);
 });
 

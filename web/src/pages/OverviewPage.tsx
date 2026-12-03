@@ -8,6 +8,7 @@ import { ConfirmDialog } from "../components/ConfirmDialog";
 import { CopyInline } from "../components/CopyInline";
 import { DetailItem, DetailList, SectionCard } from "../components/SectionCard";
 import { Ago, ResultBadge, useDuration } from "../components/Bits";
+import { StepDots } from "../components/FlowDiagram";
 import { formatTime, phaseVariant } from "../core/format";
 import { translateOr } from "../i18n";
 import type { RuleStatus } from "../core/types";
@@ -248,6 +249,7 @@ function RuleRow({ rule, now }: { rule: RuleStatus; now: number }) {
                 <span className="text-xs text-kumo-subtle">
                   <Ago secs={ev.time} now={now} />
                 </span>
+                <StepDots steps={ev.steps} />
               </span>
             ) : (
               <span className="text-kumo-subtle">{t("overview.noEvent")}</span>

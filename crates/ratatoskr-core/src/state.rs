@@ -62,9 +62,10 @@ pub struct EventRecord {
     pub addr: Option<SocketAddrV4>,
     pub old: Option<SocketAddrV4>,
     pub ok: bool,
-    /// DNAT change made by this event, e.g. `192.168.77.10:40001`.
-    pub dnat: Option<String>,
-    pub actions: Vec<ActionResult>,
+    /// In stage order; the DNAT switch is a step with the ID `dnat`.
+    /// Events saved before 0.4.0 call them `actions` and have no stage.
+    #[serde(alias = "actions")]
+    pub steps: Vec<StepResult>,
     pub finished: u64,
     /// What happened to the global notification; empty when none applies.
     pub notice: String,
@@ -72,11 +73,13 @@ pub struct EventRecord {
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
-pub struct ActionResult {
+pub struct StepResult {
     pub id: String,
     pub name: String,
     #[serde(rename = "type")]
     pub kind: String,
+    /// `sync`, `dnat`, `publish`, `notify`.
+    pub stage: String,
     /// `ok`, `failed`, `skipped`.
     pub status: String,
     pub message: String,
@@ -85,9 +88,12 @@ pub struct ActionResult {
     /// Failure class: `offline`, `auth`, `mismatch`, `setup` or empty.
     #[serde(skip_serializing_if = "String::is_empty")]
     pub class: String,
+    /// The channels a notify step reached (not saved).
+    #[serde(skip)]
+    pub reached: Vec<String>,
 }
 
-impl ActionResult {
+impl StepResult {
     #[must_use]
     pub fn ok(&self) -> bool {
         self.status == "ok"
@@ -171,6 +177,15 @@ mod tests {
         assert_eq!(rs.record_mapping(same, 99), Some(same));
         assert_eq!(rs.history.len(), HISTORY);
         assert_eq!(rs.since, 29);
+    }
+
+    #[test]
+    fn events_from_before_steps_keep_their_results() {
+        let old = r#"{"time": 1, "kind": "changed", "ok": true, "dnat": "192.168.1.10:41000",
+            "actions": [{"id": "qb", "name": "", "type": "app", "status": "ok", "message": "", "attempts": 1, "ms": 5}]}"#;
+        let ev: EventRecord = serde_json::from_str(old).unwrap();
+        assert_eq!(ev.steps.len(), 1);
+        assert_eq!((ev.steps[0].id.as_str(), ev.steps[0].stage.as_str()), ("qb", ""));
     }
 
     #[test]

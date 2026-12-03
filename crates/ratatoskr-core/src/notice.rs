@@ -1,6 +1,8 @@
-//! Global notifications (PLAN §4.7): which event sends what, the built-in
-//! templates, and deduplication. Sending happens on the daemon's outbox
-//! thread, so a send failure never fails an event or reruns its pipeline.
+//! Notification text and the system notifications (PLAN §4.8): failure and
+//! recovery, STUN down and up, the built-in templates, and deduplication.
+//! Notify steps render with the same variables and the `success` template.
+//! System notifications go out on the daemon's outbox thread, so a send
+//! failure never fails an event or reruns its pipeline.
 
 use std::net::SocketAddrV4;
 
@@ -11,7 +13,8 @@ use crate::template::{self, Context, Vars};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
-    Update,
+    /// Notify steps, and the recovery after a failure notification.
+    Success,
     Failure,
     Down,
     Up,
@@ -21,19 +24,20 @@ impl Kind {
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
-            Self::Update => "update",
+            Self::Success => "success",
             Self::Failure => "failure",
             Self::Down => "down",
             Self::Up => "up",
         }
     }
 
+    /// Is this system notification on? `Success` is the recovery, which
+    /// goes with failure notifications.
     #[must_use]
     pub const fn enabled(self, cfg: &Config) -> bool {
         let n = &cfg.notify;
         match self {
-            Self::Update => n.update,
-            Self::Failure => n.failure,
+            Self::Success | Self::Failure => n.failure,
             Self::Down => n.down,
             Self::Up => n.up,
         }
@@ -42,7 +46,7 @@ impl Kind {
     fn configured(self, cfg: &Config) -> &Template {
         let t = &cfg.notify.templates;
         match self {
-            Self::Update => &t.update,
+            Self::Success => &t.success,
             Self::Failure => &t.failure,
             Self::Down => &t.down,
             Self::Up => &t.up,
@@ -50,13 +54,13 @@ impl Kind {
     }
 }
 
-pub const KINDS: [Kind; 4] = [Kind::Update, Kind::Failure, Kind::Down, Kind::Up];
+pub const KINDS: [Kind; 4] = [Kind::Success, Kind::Failure, Kind::Down, Kind::Up];
 
 /// Built-in title and body for `kind`.
 #[must_use]
 pub const fn default_template(kind: Kind) -> (&'static str, &'static str) {
     match kind {
-        Kind::Update => (
+        Kind::Success => (
             "{{name}} {{headline}}",
             "公网地址：{{addr}}\n原地址：{{old_addr}}\n转发到：{{target}}\n中断时长：{{down_for}}\n{{note}}\n{{result}}",
         ),
@@ -69,20 +73,23 @@ pub const fn default_template(kind: Kind) -> (&'static str, &'static str) {
     }
 }
 
-/// Does this rule send global notifications at all?
+/// Does this rule send system notifications at all?
 #[must_use]
 pub fn active(cfg: &Config, rule: &Rule) -> bool {
-    rule.notify && !cfg.notify.channels.is_empty()
+    !rule.alert_channels(cfg).is_empty()
 }
 
-/// The one-line description of a successful event.
+/// The headline of a success after a failure notification.
+pub const RECOVERED: &str = "联动已恢复";
+
+/// The one-line description of a successful event of this kind.
 #[must_use]
 pub fn headline(event: &str) -> &'static str {
     match event {
         "mapped" => "已获得公网地址",
         "resync" => "已重新同步",
-        "retry" => "联动已恢复",
         "drift" => "端口已修正",
+        "test" => "测试通知",
         _ => "公网地址已更新",
     }
 }
@@ -97,36 +104,36 @@ pub enum Decision {
     Skip(&'static str),
 }
 
-/// Decides the notification for `rec`. `rs` is the rule state before `rec`
-/// is recorded. Returns the decision and the new dedupe key.
+/// Has a failure of this rule been notified and not yet recovered?
+#[must_use]
+pub fn failure_notified(rs: Option<&RuleState>) -> bool {
+    rs.is_some_and(|s| !s.notified.is_empty())
+}
+
+/// Decides the system notification for `rec`: the failure, or the recovery
+/// (`Success`) after a failure notification. `rs` is the rule state before
+/// `rec` is recorded. Returns the decision and the new dedupe key.
 #[must_use]
 pub fn for_event(cfg: &Config, rule: &Rule, rs: Option<&RuleState>, rec: &EventRecord) -> (Decision, Option<String>) {
-    if !active(cfg, rule) || rec.kind == "test" {
+    if rec.kind == "test" {
         return (Decision::None, None);
     }
     if rec.ok {
-        let d = if Kind::Update.enabled(cfg) {
-            Decision::Send(Kind::Update)
+        let d = if active(cfg, rule) && failure_notified(rs) && Kind::Success.enabled(cfg) {
+            Decision::Send(Kind::Success)
         } else {
             Decision::None
         };
         return (d, Some(String::new()));
     }
-    if !Kind::Failure.enabled(cfg) {
+    if !active(cfg, rule) || !Kind::Failure.enabled(cfg) {
         return (Decision::None, None);
     }
-    let failed: Vec<&crate::state::ActionResult> = rec.actions.iter().filter(|a| a.status == "failed").collect();
+    let failed: Vec<&crate::state::StepResult> = rec.steps.iter().filter(|a| a.status == "failed").collect();
     let mut ids: Vec<&str> = failed.iter().map(|a| a.id.as_str()).collect();
     ids.sort_unstable();
     let addr = rec.addr.map(|a| a.to_string()).unwrap_or_default();
-    let key = format!(
-        "failure|{addr}|{}",
-        if ids.is_empty() {
-            "dnat".to_owned()
-        } else {
-            ids.join(",")
-        }
-    );
+    let key = format!("failure|{addr}|{}", ids.join(","));
     let previous_failed = rs
         .and_then(|s| s.events.first())
         .is_some_and(|e| !e.ok && e.addr == rec.addr);
@@ -139,22 +146,35 @@ pub fn for_event(cfg: &Config, rule: &Rule, rs: Option<&RuleState>, rec: &EventR
     (Decision::Send(Kind::Failure), Some(key))
 }
 
-/// Template variables for a global notification.
+/// What a notification says beyond the event itself.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Extra<'a> {
+    /// `{{headline}}`: see [`headline`] and [`RECOVERED`].
+    pub headline: &'a str,
+    /// Seconds STUN was down, when a `down` was sent.
+    pub down_for: u64,
+    /// The last STUN error.
+    pub error: &'a str,
+    /// The pipeline's result.
+    pub outcome: Option<&'a Outcome>,
+}
+
+/// Template variables for a notification.
 #[must_use]
-pub fn vars(ev: &Event, rule: &Rule, outcome: Option<&Outcome>, down_for: u64, error: &str) -> Vars {
+pub fn vars(ev: &Event, rule: &Rule, x: &Extra<'_>) -> Vars {
     let mut v = ev.vars();
     if ev.addr.ip().is_unspecified() {
         for k in ["ip", "port", "addr"] {
             v.set(k, "");
         }
     }
-    v.set("headline", headline(&ev.kind))
+    v.set("headline", x.headline.to_owned())
         .set("note", rule.note.clone())
-        .set("error", error.to_owned());
-    if down_for > 0 {
-        v.set("down_for", duration_text(down_for));
+        .set("error", x.error.to_owned());
+    if x.down_for > 0 {
+        v.set("down_for", duration_text(x.down_for));
     }
-    if let Some(o) = outcome {
+    if let Some(o) = x.outcome {
         v.set("ok", if o.ok { "true" } else { "false" })
             .set("result", o.lines.join("\n"));
     }
@@ -164,11 +184,24 @@ pub fn vars(ev: &Event, rule: &Rule, outcome: Option<&Outcome>, down_for: u64, e
 /// Renders the message for `kind` with the configured or built-in template.
 #[must_use]
 pub fn message(cfg: &Config, kind: Kind, ev: &Event, vars: Vars) -> Message {
+    message_with(cfg, kind, ev, vars, ("", ""))
+}
+
+/// Like [`message`], with a step's own title and body where they are set.
+#[must_use]
+pub fn message_with(cfg: &Config, kind: Kind, ev: &Event, vars: Vars, own: (&str, &str)) -> Message {
+    let (title, body) = own;
     let t = kind.configured(cfg);
     let (dt, db) = default_template(kind);
-    let pick = |s: &'static str, own: &str| if own.is_empty() { s.to_owned() } else { own.to_owned() };
-    let title = template::render(&pick(dt, &t.title), &vars, Context::Notify);
-    let body = template::render(&pick(db, &t.body), &vars, Context::Notify);
+    let pick = |own: &str, global: &str, builtin: &str| {
+        [own, global]
+            .into_iter()
+            .find(|s| !s.is_empty())
+            .unwrap_or(builtin)
+            .to_owned()
+    };
+    let title = template::render(&pick(title, &t.title, dt), &vars, Context::Notify);
+    let body = template::render(&pick(body, &t.body, db), &vars, Context::Notify);
     let mut data = event_json(ev, kind != Kind::Failure && kind != Kind::Down);
     data["notice"] = kind.as_str().into();
     if ev.addr.ip().is_unspecified() {
@@ -217,7 +250,8 @@ pub fn duration_text(secs: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::state::ActionResult;
+    use crate::config::AlertMode;
+    use crate::state::StepResult;
 
     fn cfg() -> Config {
         let mut c = crate::config::tests::sample();
@@ -230,21 +264,28 @@ mod tests {
             kind: kind.into(),
             addr: Some("203.0.113.5:40001".parse().unwrap()),
             ok,
-            actions: vec![ActionResult {
+            steps: vec![StepResult {
                 id: "sync".into(),
                 status: if ok { "ok" } else { "failed" }.into(),
                 class: class.into(),
-                ..ActionResult::default()
+                ..StepResult::default()
             }],
             ..EventRecord::default()
         }
     }
 
     #[test]
-    fn success_sends_update_and_resets_the_key() {
+    fn success_reports_a_recovery_only_after_a_failure_notification() {
         let c = cfg();
         let (d, key) = for_event(&c, &c.rules[0], None, &rec(true, "", "changed"));
-        assert_eq!((d, key.as_deref()), (Decision::Send(Kind::Update), Some("")));
+        assert_eq!((d, key.as_deref()), (Decision::None, Some("")));
+        let rs = RuleState {
+            notified: "failure|x|sync".into(),
+            ..RuleState::default()
+        };
+        assert!(failure_notified(Some(&rs)));
+        let (d, key) = for_event(&c, &c.rules[0], Some(&rs), &rec(true, "", "retry"));
+        assert_eq!((d, key.as_deref()), (Decision::Send(Kind::Success), Some("")));
     }
 
     #[test]
@@ -271,7 +312,7 @@ mod tests {
         let mut c = cfg();
         let (d, _) = for_event(&c, &c.rules[0], None, &rec(false, "auth", "changed"));
         assert_eq!(d, Decision::Send(Kind::Failure));
-        c.rules[0].notify = false;
+        c.rules[0].alerts.mode = AlertMode::Off;
         let (d, _) = for_event(&c, &c.rules[0], None, &rec(false, "auth", "changed"));
         assert_eq!(d, Decision::None);
     }
@@ -281,12 +322,30 @@ mod tests {
         let c = cfg();
         let rule = &c.rules[0];
         let ev = bare_event(rule, "changed", Some("203.0.113.5:40001".parse().unwrap()));
-        let m = message(&c, Kind::Update, &ev, vars(&ev, rule, None, 0, ""));
+        let x = Extra {
+            headline: headline("changed"),
+            ..Extra::default()
+        };
+        let m = message(&c, Kind::Success, &ev, vars(&ev, rule, &x));
         assert_eq!(m.title, "Plex 公网地址已更新");
         assert_eq!(m.body, "公网地址：203.0.113.5:40001");
         let down = bare_event(rule, "down", None);
-        let m = message(&c, Kind::Down, &down, vars(&down, rule, None, 420, "超时"));
+        let x = Extra {
+            down_for: 420,
+            error: "超时",
+            ..Extra::default()
+        };
+        let m = message(&c, Kind::Down, &down, vars(&down, rule, &x));
         assert_eq!(m.body, "已中断 7 分钟\n错误：超时");
         assert_eq!(duration_text(90_000), "1 天 1 小时");
+        // A step's own title wins over the global and the built-in one.
+        let m = message_with(
+            &c,
+            Kind::Success,
+            &ev,
+            vars(&ev, rule, &Extra::default()),
+            ("{{port}}", ""),
+        );
+        assert_eq!(m.title, "40001");
     }
 }

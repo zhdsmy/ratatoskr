@@ -30,7 +30,7 @@ export function useDuration() {
   };
 }
 
-/** Failure class of an action result: `offline`, `auth`, `mismatch`, `setup`. */
+/** Failure class of a step result: `offline`, `auth`, `mismatch`, `setup`. */
 export function ClassBadge({ cls }: { cls?: string }) {
   const { lang } = useApp();
   if (!cls) return null;
@@ -46,7 +46,7 @@ export function ResultBadge({ ok }: { ok: boolean }) {
   return <Badge variant={ok ? "success" : "error"}>{ok ? t("result.ok") : t("result.failed")}</Badge>;
 }
 
-/** `ok`, `failed`, `skipped` of one action. */
+/** `ok`, `failed`, `skipped` of one step. */
 export function StatusBadge({ status }: { status: string }) {
   const { lang } = useApp();
   const variant = status === "ok" ? "success" : status === "failed" ? "error" : "secondary";
@@ -75,27 +75,25 @@ export function EventItem({ ev }: { ev: EventRecord }) {
             {ev.old && ev.old !== ev.addr ? `${ev.old} → ${ev.addr}` : ev.addr}
           </span>
         )}
-        {ev.dnat && (
-          <span>
-            {t("events.dnat")} <span data-raw-value="true" className="font-mono">{ev.dnat}</span>
-          </span>
-        )}
         {ev.notice && (
           <span>
             {t("events.notice")} <span data-raw-value="true">{ev.notice}</span>
           </span>
         )}
       </div>
-      {ev.actions.length > 0 && (
+      {ev.steps.length > 0 && (
         <ul className="grid gap-1.5 border-l border-kumo-line ps-3">
-          {ev.actions.map((a, i) => (
+          {ev.steps.map((a, i) => (
             <li key={a.id + i} className="grid gap-0.5">
               <span className="flex flex-wrap items-center gap-2 text-sm">
                 <StatusBadge status={a.status} />
                 <ClassBadge cls={a.class} />
                 <span data-raw-value="true" className="text-kumo-default">{a.name || a.id}</span>
                 <span className="text-xs text-kumo-subtle">
-                  {translateOr(lang, "action.type", a.type)} · {t("events.attempts", { n: a.attempts, ms: a.ms })}
+                  {/* Events from before 0.4.0 have no stage. */}
+                  {a.stage && <>{translateOr(lang, "stage", a.stage)} · </>}
+                  {translateOr(lang, "step.type", a.type)}
+                  {a.attempts > 0 && <> · {t("events.attempts", { n: a.attempts, ms: a.ms })}</>}
                 </span>
               </span>
               {a.message && (

@@ -148,13 +148,13 @@ echo "${res}" | grep -q '"state":"done"' || fail "load: ${res}"
 echo "${res}" | grep -q '"version":"' || fail "load version: ${res}"
 ok "load"
 
-res=$(rpc 3 save s '{"config":{"schema":1,"rules":[{"id":"t1","name":"Test","proto":"udp","local_port":41000}]},"clear":[]}')
+res=$(rpc 3 save s '{"config":{"schema":2,"rules":[{"id":"t1","name":"Test","proto":"udp","local_port":41000}]},"clear":[]}')
 echo "${res}" | grep -q '"saved":true' || fail "save: ${res}"
 echo "${res}" | grep -q '"reloaded":true' || fail "save did not reload: ${res}"
 [ "$(stat -c %a "${KS}/configs/ratatoskr/config.json")" = 600 ] || fail "config mode"
 ok "save writes a 0600 config and reloads"
 
-res=$(rpc 4 save s '{"config":{"schema":1,"rules":[{"id":"BAD","proto":"udp","local_port":0}]},"clear":[]}')
+res=$(rpc 4 save s '{"config":{"schema":2,"rules":[{"id":"BAD","proto":"udp","local_port":0}]},"clear":[]}')
 echo "${res}" | grep -q '"saved":false' || fail "invalid save: ${res}"
 grep -q '"t1"' "${KS}/configs/ratatoskr/config.json" || fail "invalid save changed the file"
 ok "invalid config is refused"
@@ -202,6 +202,35 @@ running || fail "rollback did not restart the old daemon"
 [ "$(dbus get softcenter_module_ratatoskr_install)" = 1 ] || fail "rollback lost dbus"
 [ ! -d /tmp/ratatoskr-run/install.lock ] || fail "lock left behind"
 ok "failed upgrade restores the old files and daemon"
+
+# --- schema 1 config: converted once, the old file kept -------------------------
+CONF="${KS}/configs/ratatoskr"
+V1='{"schema":1,"notify":{"channels":[],"update":true},"rules":[{"id":"t1","name":"Test","proto":"udp","local_port":41000,"notify":false,"actions":[]}]}'
+converted() {
+	[ "$(cat "${CONF}/config.v1.json")" = "${V1}" ] || fail "$1: config.v1.json"
+	[ "$(stat -c %a "${CONF}/config.v1.json")" = 600 ] || fail "$1: config.v1.json mode"
+	grep -q '"schema": 2' "${CONF}/config.json" || fail "$1: not converted"
+	grep -q '"mode": "off"' "${CONF}/config.json" || fail "$1: alerts"
+	grep -q '"update"' "${CONF}/config.json" && fail "$1: update switch kept"
+}
+"${CTL}" stop >/dev/null 2>&1
+running && fail "stop"
+echo "${V1}" >"${CONF}/config.json"
+sh "${SCRIPT}" watchdog
+running || fail "daemon not running after the conversion"
+# The daemon converts before it opens its socket.
+converted "daemon start"
+ok "the daemon converts a schema 1 config at start and keeps it as config.v1.json"
+
+"${CTL}" stop >/dev/null 2>&1
+rm -f "${CONF}/config.v1.json"
+echo "${V1}" >"${CONF}/config.json"
+res=$(rpc 8 save s '{"config":{"schema":2,"rules":[{"id":"t1","name":"Test","proto":"udp","local_port":41000,"alerts":{"mode":"off"}}]},"clear":[]}')
+echo "${res}" | grep -q '"saved":true' || fail "save over schema 1: ${res}"
+converted "save"
+sh "${SCRIPT}" watchdog
+running || fail "watchdog did not restart the daemon"
+ok "a save while the daemon is stopped keeps the schema 1 file too"
 
 # --- disable and uninstall ------------------------------------------------------
 res=$(rpc 7 disable s)

@@ -23,14 +23,9 @@ import { SectionCard } from "../components/SectionCard";
 import { differs, fieldIssues, issuesUnder } from "../core/config";
 import { NOTIFY_EVENTS, type Issue, type Notify, type NotifyEvent } from "../core/types";
 
-const NOTIFY_FIELDS = /^(channels(\.\d+)?|update|failure|down|up|down_after|templates\.(update|failure|down|up)\.(title|body))$/;
-
-/** `notify` with channel `from` renamed to `to`, or dropped when `to` is null. */
-export function renameChannel(notify: Notify, from: string, to: string | null): Notify {
-  if (from === to || !notify.channels.includes(from)) return notify;
-  const channels = notify.channels.flatMap((c) => (c === from ? (to === null ? [] : [to]) : [c]));
-  return { ...notify, channels };
-}
+const NOTIFY_FIELDS = /^(channels(\.\d+)?|failure|down|up|down_after|templates\.(success|failure|down|up)\.(title|body))$/;
+/** System notifications that can be turned off; `success` is the template of notify steps. */
+const SWITCHES = ["failure", "down", "up"] as const;
 
 export function NotifyCard() {
   const { config, data, status, saveConfig, notify: toast, t } = useApp();
@@ -38,7 +33,7 @@ export function NotifyCard() {
   const [draft, setDraft] = useState<Notify | null>(null);
   const [issues, setIssues] = useState<Issue[]>([]);
   const [saving, setSaving] = useState(false);
-  const [event, setEvent] = useState<NotifyEvent>("update");
+  const [event, setEvent] = useState<NotifyEvent>("success");
 
   const saved = config?.notify;
   const cur = draft ?? saved;
@@ -103,7 +98,7 @@ export function NotifyCard() {
       {cur.channels.length === 0 && <Banner variant="secondary" size="sm" title={t("notify.off")} />}
 
       <div className="grid gap-3 rounded-lg border border-kumo-line p-3">
-        {NOTIFY_EVENTS.map((ev) => (
+        {SWITCHES.map((ev) => (
           <SwitchRow
             key={ev}
             label={t(`notify.event.${ev}`)}

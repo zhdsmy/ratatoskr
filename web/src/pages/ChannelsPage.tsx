@@ -18,7 +18,7 @@ import {
 } from "../components/Fields";
 import { HeadersEditor } from "../components/HeadersEditor";
 import { SectionCard } from "../components/SectionCard";
-import { NotifyCard, renameChannel } from "./NotifyCard";
+import { NotifyCard } from "./NotifyCard";
 import {
   channelSecrets,
   clearList,
@@ -26,13 +26,14 @@ import {
   fieldIssues,
   issuesUnder,
   newChannel,
+  renameChannel,
   secretState,
   slugify,
   uniqueId,
 } from "../core/config";
 import { translateOr } from "../i18n";
 import type { Channel, ChannelType, Issue } from "../core/types";
-import { METHODS } from "./rules/ActionEditor";
+import { METHODS } from "./rules/StepEditor";
 
 const CHANNEL_TYPES: ChannelType[] = ["bark", "telegram", "webhook"];
 const CHANNEL_FIELDS =
@@ -139,9 +140,9 @@ function ChannelEditor({
     const channels = [...config.channels];
     if (isNew) channels.push(draft);
     else channels[index] = draft;
-    // The global notifications follow a renamed channel.
-    const notify = isNew ? config.notify : renameChannel(config.notify, initial.id, draft.id);
-    const out = await saveConfig({ ...config, channels, notify }, clearList(clear, savedSecrets));
+    // Default channels, failure branches and notify steps follow a renamed channel.
+    const next = isNew ? { ...config, channels } : renameChannel({ ...config, channels }, initial.id, draft.id);
+    const out = await saveConfig(next, clearList(clear, savedSecrets));
     setSaving(false);
     if (out && !out.saved) setIssues(out.issues);
     if (out?.saved) onDone();
@@ -280,7 +281,7 @@ function ChannelEditor({
         <div className="grid gap-4">
           <div className="grid gap-4 @md:grid-cols-[8rem_minmax(0,1fr)]">
             <SelectField
-              label={t("action.http.method")}
+              label={t("step.http.method")}
               value={draft.method}
               errors={e.method}
               items={Object.fromEntries(METHODS.map((m) => [m, m]))}
@@ -399,7 +400,7 @@ export function ChannelsPage() {
   }
 
   const usage = (id: string) =>
-    config.rules.flatMap((r) => r.actions.filter((a) => a.type === "notify" && a.channel === id).map(() => r.id)).length;
+    config.rules.flatMap((r) => r.steps.filter((a) => a.type === "notify" && a.channel === id)).length;
 
   const rows = [...config.channels];
   const newDraft = open && open.origId === null ? open : null;
@@ -556,11 +557,8 @@ export function ChannelsPage() {
           const target = deleteTarget;
           setDeleteTarget(null);
           if (!target) return;
-          void saveConfig({
-            ...config,
-            channels: config.channels.filter((c) => c.$key !== target.ch.$key),
-            notify: renameChannel(config.notify, target.ch.id, null),
-          }, []);
+          const channels = config.channels.filter((c) => c.$key !== target.ch.$key);
+          void saveConfig(renameChannel({ ...config, channels }, target.ch.id, null), []);
         }}
       />
       <NotifyCard />

@@ -125,8 +125,8 @@ fn handle(paths: &Paths, target: &str, input: &Value, progress: &dyn Fn(Value)) 
             },
         ),
         "fw_apply" => daemon(paths, Request::FwApply),
-        "test_action" => {
-            let r = crate::run_test_action(paths, text(input, "rule")?, text(input, "action")?)?;
+        "test_step" => {
+            let r = crate::run_test_step(paths, text(input, "rule")?, text(input, "step")?)?;
             serde_json::to_value(r).map_err(|e| e.to_string())
         }
         "doctor" => {
@@ -238,9 +238,10 @@ fn save(paths: &Paths, input: &Value) -> Result<Value, String> {
         fsx::ensure_dir(&paths.config_dir, 0o700).map_err(|e| format!("创建配置目录：{e}"))?;
         let _guard =
             lock::acquire(&paths.config_lock(), Duration::from_secs(10)).map_err(|e| format!("配置锁：{e}"))?;
+        config::upgrade_config(paths)?;
         let old = Config::load(&paths.config())?;
         config::merge_secrets(&mut new, &old, &clear);
-        new.schema = config::SCHEMA;
+        // A page from an older version sends its own schema and is refused.
         let issues = config::validate(&new);
         if !issues.is_empty() {
             return Ok(json!({"saved": false, "issues": issues}));
@@ -344,6 +345,7 @@ fn store_device_key(paths: &Paths, id: &str, key: &str) -> Result<(), String> {
     {
         let _guard =
             lock::acquire(&paths.config_lock(), Duration::from_secs(10)).map_err(|e| format!("配置锁：{e}"))?;
+        config::upgrade_config(paths)?;
         let mut cfg = Config::load(&paths.config())?;
         let app = cfg.apps.iter_mut().find(|a| a.id == id).ok_or("关联期间连接被删除")?;
         let config::AppKind::Plex { device_key, .. } = &mut app.kind else {

@@ -19,7 +19,7 @@ use serde::Serialize;
 use ratatoskr_sys::{Runner, fsx, lock};
 
 use crate::actions::{Event, Exec, Http, Message};
-use crate::config::{self, ActionKind, Channel, Config, DnatMode, Proto, Rule};
+use crate::config::{self, Channel, Config, DnatMode, Proto, Rule, StepKind};
 use crate::ctl::{self, Request, Response};
 use crate::fw;
 use crate::notice::{self, Decision, Kind};
@@ -292,25 +292,35 @@ fn actions_send(http: &Http, ch: &Channel, msg: &Message) -> Result<String, Stri
 
 fn log_result(id: &str, record: &EventRecord) {
     if record.ok {
-        info!(id, "{} 处理完成（{} 个动作）", record.kind, record.actions.len());
+        info!(id, "{} 处理完成（{} 个步骤）", record.kind, record.steps.len());
         return;
     }
     let failed: Vec<&str> = record
-        .actions
+        .steps
         .iter()
         .filter(|a| a.status == "failed")
         .map(|a| a.name.as_str())
         .collect();
-    warn!(
-        id,
-        "{} 处理未全部成功：{}",
-        record.kind,
-        if failed.is_empty() {
-            "DNAT".to_owned()
-        } else {
-            failed.join("、")
-        }
-    );
+    warn!(id, "{} 处理未全部成功：{}", record.kind, failed.join("、"));
+}
+
+/// The app connection a step of `rule` syncs, by step ID.
+fn app_of<'a>(rule: &'a Rule, step: &str) -> Option<&'a str> {
+    rule.steps.iter().find(|s| s.id == step).and_then(|s| match &s.kind {
+        StepKind::App { app } => Some(app.as_str()),
+        _ => None,
+    })
+}
+
+/// The enabled, reviewed app steps of `rule`: (step timeout, connection).
+fn app_steps(rule: &Rule) -> impl Iterator<Item = (u32, &str)> {
+    rule.steps
+        .iter()
+        .filter(|s| s.enabled && !s.review)
+        .filter_map(|s| match &s.kind {
+            StepKind::App { app } => Some((s.timeout, app.as_str())),
+            _ => None,
+        })
 }
 
 /// Failed events for the current mapping are retried after 5 minutes,
@@ -450,7 +460,7 @@ impl Shared {
                 Ok(_) => {
                     lock_of(&self.workers).insert(id.clone(), wtx);
                 }
-                Err(e) => error!(&id, "无法启动动作线程：{e}"),
+                Err(e) => error!(&id, "无法启动流程线程：{e}"),
             }
         }
         let epoch = self.epoch.fetch_add(1, Ordering::Relaxed) + 1;
@@ -496,7 +506,7 @@ impl Shared {
 
     fn on_report(self: &Arc<Self>, id: &str, epoch: u64, report: Report) {
         let now = time::now();
-        let mut up = None;
+        let mut up = 0;
         let work = {
             let mut live = lock_of(&self.live);
             let Some(l) = live.get_mut(id).filter(|l| l.epoch == epoch) else {
@@ -510,9 +520,7 @@ impl Shared {
                     l.servers = m.servers;
                     l.mapped = Some(m.addr);
                     let (work, down_for) = self.on_mapped(id, l, m.addr, now);
-                    if down_for > 0 {
-                        up = Some((m.addr, down_for));
-                    }
+                    up = down_for;
                     work
                 }
                 Report::ProbeFailed(e) => {
@@ -551,17 +559,16 @@ impl Shared {
         if let Some(w) = work {
             self.enqueue(id, w);
         }
-        if let Some((addr, down_for)) = up {
-            self.notify_bare(id, Kind::Up, Some(addr), (down_for, ""));
+        if up > 0 {
+            self.notify_bare(id, Kind::Up, up, &[]);
         }
         self.write_status();
     }
 
     /// Ends an outage and records the mapping. Returns the work to run and,
-    /// when a `down` was sent but no update will carry the recovery, how
-    /// long STUN was down (for an `up` notification).
+    /// when a `down` was sent but no work will carry the recovery, how long
+    /// STUN was down (for an `up` notification now).
     fn on_mapped(&self, id: &str, l: &mut LiveRule, addr: SocketAddrV4, now: u64) -> (Option<Work>, u64) {
-        let fold = Kind::Update.enabled(&self.config());
         let down_for = if l.down_sent {
             now.saturating_sub(l.down_since)
         } else {
@@ -577,19 +584,20 @@ impl Shared {
         l.down_since = 0;
         l.down_sent = false;
         match self.note_mapping(id, addr, now, l.busy) {
-            // A new address reports the outage in its update, if updates
-            // are sent.
-            Some(mut w) if w.kind != "retry" && fold => {
+            // The event's notify steps carry the outage; the `up` goes after
+            // it to the channels they did not reach.
+            Some(mut w) => {
                 w.down_for = down_for;
                 (Some(w), 0)
             }
-            other => (other, down_for),
+            None => (None, down_for),
         }
     }
 
-    /// Queues a global notification that has no pipeline run (down, up).
-    /// `outage` is how long STUN was down and its last error.
-    fn notify_bare(&self, id: &str, kind: Kind, addr: Option<SocketAddrV4>, outage: (u64, &str)) -> bool {
+    /// Queues a STUN notification (down, up) for the saved mapping to the
+    /// rule's alert channels except `reached`. `down_for` is how long STUN
+    /// was down. Returns whether the rule wants it.
+    fn notify_bare(&self, id: &str, kind: Kind, down_for: u64, reached: &[String]) -> bool {
         let cfg = self.config();
         let Some(rule) = cfg.rule(id) else {
             return false;
@@ -597,19 +605,29 @@ impl Shared {
         if !notice::active(&cfg, rule) || !kind.enabled(&cfg) {
             return false;
         }
+        let addr = lock_of(&self.state).rules.get(id).and_then(|s| s.mapped);
+        let error = if kind == Kind::Down {
+            lock_of(&self.live).get(id).map(|l| l.error.clone()).unwrap_or_default()
+        } else {
+            String::new()
+        };
         let ev = notice::bare_event(rule, kind.as_str(), addr);
-        let vars = notice::vars(&ev, rule, None, outage.0, outage.1);
-        self.send_note(&cfg, id, notice::message(&cfg, kind, &ev, vars));
+        let x = notice::Extra {
+            down_for,
+            error: &error,
+            ..notice::Extra::default()
+        };
+        let vars = notice::vars(&ev, rule, &x);
+        let channels = except(rule.alert_channels(&cfg), reached);
+        self.send_note(&cfg, id, &channels, notice::message(&cfg, kind, &ev, vars));
         true
     }
 
-    fn send_note(&self, cfg: &Config, rule: &str, msg: Message) {
-        let channels = cfg
-            .notify
-            .channels
-            .iter()
-            .filter_map(|c| cfg.channel(c).cloned())
-            .collect();
+    fn send_note(&self, cfg: &Config, rule: &str, channels: &[String], msg: Message) {
+        if channels.is_empty() {
+            return;
+        }
+        let channels = channels.iter().filter_map(|c| cfg.channel(c).cloned()).collect();
         let note = Note {
             rule: rule.to_owned(),
             channels,
@@ -691,7 +709,7 @@ impl Shared {
             }
             if unfinished(rs, addr) {
                 let old = rs.events.first().and_then(|e| e.addr);
-                info!(id, "公网映射 {addr} 的动作还没有完成，重新执行");
+                info!(id, "公网映射 {addr} 的流程还没有完成，重新执行");
                 return Some(Work::new(if old.is_some() { "changed" } else { "mapped" }, addr, old));
             }
             return retry_due(rs, addr, now).then_some(Work::new("retry", addr, None));
@@ -743,6 +761,20 @@ impl Shared {
             return;
         };
         self.set_busy(id, true);
+        let (headline, old) = {
+            let st = lock_of(&self.state);
+            let rs = st.rules.get(id);
+            // A retry reruns the event that failed first for this mapping.
+            let first = rs
+                .filter(|_| w.kind == "retry")
+                .and_then(|s| s.events.iter().take_while(|e| e.addr == Some(w.addr) && !e.ok).last());
+            let headline = if notice::failure_notified(rs) {
+                notice::RECOVERED
+            } else {
+                notice::headline(first.map_or(w.kind, |e| &e.kind))
+            };
+            (headline, first.map_or(w.old, |e| e.old))
+        };
         let host = rule.dnat.host.parse::<Ipv4Addr>().ok();
         let target = match rule.dnat.mode {
             DnatMode::None => None,
@@ -756,7 +788,7 @@ impl Shared {
             local_port: rule.local_port,
             kind: w.kind.to_owned(),
             addr: w.addr,
-            old: w.old,
+            old,
             target,
             time: time::now(),
         };
@@ -771,7 +803,7 @@ impl Shared {
         let switch = |port: u16| self.switch(id, port);
         let clock = || self.clock_ready();
         let stop = || self.stopping();
-        let (record, outcome) = pipeline::run(
+        let done = pipeline::run(
             &exec,
             &Hooks {
                 switch: &switch,
@@ -780,28 +812,51 @@ impl Shared {
             },
             rule,
             &ev,
+            &notice::Extra {
+                headline,
+                down_for: w.down_for,
+                ..notice::Extra::default()
+            },
         );
         if self.stopping() {
             // Unrecorded, a new mapping counts as unfinished at the next start.
             info!(id, "守护进程正在停止，本次 {} 不记录结果", w.kind);
             return;
         }
-        log_result(id, &record);
-        if let Some(kind) = self.record_event(&cfg, rule, record) {
-            let vars = notice::vars(&ev, rule, Some(&outcome), w.down_for, "");
-            self.send_note(&cfg, id, notice::message(&cfg, kind, &ev, vars));
+        log_result(id, &done.record);
+        if let Some((kind, channels)) = self.record_event(&cfg, rule, done.record, &done.delivered) {
+            let x = notice::Extra {
+                headline,
+                down_for: w.down_for,
+                outcome: Some(&done.outcome),
+                ..notice::Extra::default()
+            };
+            let vars = notice::vars(&ev, rule, &x);
+            self.send_note(&cfg, id, &channels, notice::message(&cfg, kind, &ev, vars));
+        }
+        if w.down_for > 0 {
+            self.notify_bare(id, Kind::Up, w.down_for, &done.delivered);
         }
         self.set_busy(id, false);
     }
 
     /// Saves `record` with its notification decision and pauses the app
-    /// connections that failed authentication. Returns the notification to
-    /// send.
-    fn record_event(&self, cfg: &Config, rule: &Rule, mut record: EventRecord) -> Option<Kind> {
+    /// connections that failed authentication. Returns the system
+    /// notification to send and the alert channels the notify steps did not
+    /// already reach.
+    fn record_event(
+        &self,
+        cfg: &Config,
+        rule: &Rule,
+        mut record: EventRecord,
+        reached: &[String],
+    ) -> Option<(Kind, Vec<String>)> {
         let mut st = lock_of(&self.state);
         let (decision, key) = notice::for_event(cfg, rule, st.rules.get(&rule.id), &record);
+        let channels = except(rule.alert_channels(cfg), reached);
         record.notice = match decision {
             Decision::None => String::new(),
+            Decision::Send(_) if channels.is_empty() => "已并入通知步骤".into(),
             Decision::Send(_) => "已通知".into(),
             Decision::Skip(why) => why.into(),
         };
@@ -815,18 +870,18 @@ impl Shared {
             error!(&rule.id, "保存状态失败：{e}");
         }
         match decision {
-            Decision::Send(kind) => Some(kind),
+            Decision::Send(kind) if !channels.is_empty() => Some((kind, channels)),
             _ => None,
         }
     }
 
     /// Pauses each app connection whose action failed authentication.
     fn pause_failed_apps(&self, st: &mut State, rule: &Rule, record: &EventRecord) {
-        for r in record.actions.iter().filter(|r| r.class == "auth") {
-            let Some(ActionKind::App { app }) = rule.actions.iter().find(|a| a.id == r.id).map(|a| &a.kind) else {
+        for r in record.steps.iter().filter(|r| r.class == "auth") {
+            let Some(app) = app_of(rule, &r.id) else {
                 continue;
             };
-            let a = st.apps.entry(app.clone()).or_default();
+            let a = st.apps.entry(app.to_owned()).or_default();
             if a.paused.is_empty() {
                 warn!(&rule.id, "连接 {app} 已暂停：{}", r.message);
                 *a = AppState {
@@ -851,14 +906,11 @@ impl Shared {
         let secrets = config::secret_values(&cfg);
         let want = addr.port();
         let mut drift = false;
-        for a in rule.actions.iter().filter(|a| a.enabled && !a.review) {
-            let ActionKind::App { app } = &a.kind else {
-                continue;
-            };
-            if !due.contains(app) {
+        for (timeout, app) in app_steps(rule) {
+            if !due.iter().any(|d| d == app) {
                 continue;
             }
-            let Some(conn) = cfg.app(app).filter(|_| !paused.contains(app)) else {
+            let Some(conn) = cfg.app(app).filter(|_| !paused.iter().any(|p| p == app)) else {
                 continue;
             };
             let listening = conn.kind.listens()
@@ -870,14 +922,10 @@ impl Shared {
             let read = if listening {
                 Ok(want)
             } else {
-                crate::apps::read(
-                    &self.http,
-                    conn,
-                    Duration::from_secs(u64::from(a.timeout.clamp(1, 300))),
-                )
+                crate::apps::read(&self.http, conn, Duration::from_secs(u64::from(timeout.clamp(1, 300))))
             };
             let mut live = lock_of(&self.app_live);
-            let l = live.entry(app.clone()).or_default();
+            let l = live.entry(app.to_owned()).or_default();
             l.checked = time::now();
             match read {
                 Ok(p) => {
@@ -930,22 +978,19 @@ impl Shared {
             let mut due = Vec::new();
             {
                 let mut live = lock_of(&self.app_live);
-                for a in rule.actions.iter().filter(|a| a.enabled && !a.review) {
-                    let ActionKind::App { app } = &a.kind else {
-                        continue;
-                    };
+                for (_, app) in app_steps(rule) {
                     let Some(conn) = cfg.app(app) else {
                         continue;
                     };
                     let interval = u64::from(conn.kind.interval());
-                    let l = live.entry(app.clone()).or_default();
+                    let l = live.entry(app.to_owned()).or_default();
                     // The first check waits one interval after start.
                     if l.checked == 0 {
                         l.checked = now;
                     }
-                    if interval > 0 && !paused.contains(app) && now >= l.checked.saturating_add(interval) {
+                    if interval > 0 && !paused.iter().any(|p| p == app) && now >= l.checked.saturating_add(interval) {
                         l.checked = now;
-                        due.push(app.clone());
+                        due.push(app.to_owned());
                     }
                 }
             }
@@ -965,14 +1010,13 @@ impl Shared {
     fn check_down(&self, cfg: &Config) {
         let now = time::now();
         let after = u64::from(cfg.notify.down_after);
-        let due: Vec<(String, u64, String)> = lock_of(&self.live)
+        let due: Vec<(String, u64)> = lock_of(&self.live)
             .iter()
             .filter(|(_, l)| l.down_since > 0 && !l.down_sent && now.saturating_sub(l.down_since) >= after)
-            .map(|(id, l)| (id.clone(), now.saturating_sub(l.down_since), l.error.clone()))
+            .map(|(id, l)| (id.clone(), now.saturating_sub(l.down_since)))
             .collect();
-        for (id, down_for, error) in due {
-            let last = lock_of(&self.state).rules.get(&id).and_then(|s| s.mapped);
-            if self.notify_bare(&id, Kind::Down, last, (down_for, &error))
+        for (id, down_for) in due {
+            if self.notify_bare(&id, Kind::Down, down_for, &[])
                 && let Some(l) = lock_of(&self.live).get_mut(&id)
             {
                 l.down_sent = true;
@@ -1286,6 +1330,17 @@ impl Shared {
     }
 }
 
+/// Converts an older config file in place, keeping the old file next to it.
+fn upgrade_config(paths: &Paths) -> Result<(), String> {
+    let _guard = lock::acquire(&paths.config_lock(), Duration::from_secs(10)).map_err(|e| format!("配置锁：{e}"))?;
+    config::upgrade_config(paths)
+}
+
+/// `channels` without `reached`.
+fn except(channels: &[String], reached: &[String]) -> Vec<String> {
+    channels.iter().filter(|c| !reached.contains(c)).cloned().collect()
+}
+
 /// Runs the daemon until `stop` is set (by a signal or a `stop` request).
 ///
 /// # Errors
@@ -1296,6 +1351,7 @@ pub fn run(paths: Paths, runner: Arc<dyn Runner>, stop: Arc<AtomicBool>) -> Resu
     crate::log::init(&paths.log());
     let _instance = lock::acquire(&paths.run_dir.join("ratatoskrd.lock"), Duration::ZERO)
         .map_err(|_| "守护进程已在运行".to_owned())?;
+    upgrade_config(&paths)?;
     let cfg = Config::load(&paths.config())?;
     if let Some(i) = config::validate(&cfg).first() {
         return Err(format!("配置无效：{} {}", i.path, i.code));
@@ -1492,7 +1548,7 @@ mod tests {
     fn checks_only_the_connections_that_are_due() {
         let root = temp_root("checks");
         let cfg: Config = serde_json::from_value(serde_json::json!({
-            "schema": 1,
+            "schema": 2,
             "apps": [
                 {"id": "qb", "type": "qbittorrent", "url": "http://127.0.0.1:1", "interval": 60},
                 {"id": "ds", "type": "downloadstation", "url": "http://127.0.0.1:1", "interval": 0}
@@ -1500,7 +1556,10 @@ mod tests {
             "rules": [{
                 "id": "r", "enabled": true, "proto": "tcp", "local_port": 41000,
                 "dnat": {"mode": "fixed", "host": "127.0.0.1", "port": 1},
-                "actions": [{"id": "q", "type": "app", "app": "qb"}, {"id": "d", "type": "app", "app": "ds"}]
+                "steps": [
+                    {"id": "q", "type": "app", "app": "qb", "stage": "sync"},
+                    {"id": "d", "type": "app", "app": "ds", "stage": "sync"}
+                ]
             }]
         }))
         .unwrap();
@@ -1659,7 +1718,7 @@ mod tests {
         let root = temp_root("reload");
         // Unreachable servers: the sessions start and fail, nothing leaves the host.
         let mut cfg: Config = serde_json::from_value(serde_json::json!({
-            "schema": 1,
+            "schema": 2,
             "rules": [
                 {"id": "a", "enabled": true, "proto": "udp", "local_port": 47001, "stun_servers": ["127.0.0.1:9"], "timeout": 1},
                 {"id": "b", "enabled": true, "proto": "udp", "local_port": 47002, "stun_servers": ["127.0.0.1:9"], "timeout": 1}
@@ -1698,6 +1757,133 @@ mod tests {
         std::fs::remove_dir_all(&root).unwrap();
     }
 
+    /// Accepts one HTTP request with a JSON body and returns its text.
+    fn accept_one(listener: std::net::TcpListener) -> thread::JoinHandle<String> {
+        use std::io::{Read, Write};
+        thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            let mut req = Vec::new();
+            let mut buf = [0u8; 4096];
+            while !String::from_utf8_lossy(&req).ends_with('}') {
+                let n = s.read(&mut buf).unwrap();
+                assert!(n > 0, "connection closed early");
+                req.extend_from_slice(&buf[..n]);
+            }
+            s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                .unwrap();
+            String::from_utf8_lossy(&req).into_owned()
+        })
+    }
+
+    #[test]
+    fn recovery_and_stun_up_fold_into_a_notify_step() {
+        let root = temp_root("fold");
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = accept_one(listener);
+        // The notify step reaches `a`; `b` refuses.
+        let cfg: Config = serde_json::from_value(serde_json::json!({
+            "schema": 2,
+            "notify": {"channels": ["a", "b"], "failure": true, "up": true},
+            "channels": [
+                {"id": "a", "type": "webhook", "url": format!("http://127.0.0.1:{port}/"), "method": "POST"},
+                {"id": "b", "type": "webhook", "url": "http://127.0.0.1:9/", "method": "POST"}
+            ],
+            "rules": [{
+                "id": "r", "enabled": true, "proto": "tcp", "local_port": 41000,
+                "steps": [{"id": "n", "type": "notify", "stage": "notify", "retries": 0}]
+            }]
+        }))
+        .unwrap();
+        let d = daemon(&root, cfg);
+        let (a, old) = (addr(2), addr(1));
+        {
+            let mut st = lock_of(&d.state);
+            let rs = st.rule_mut("r");
+            rs.record_mapping(a, 100);
+            rs.record_event(EventRecord {
+                kind: "changed".into(),
+                old: Some(old),
+                ok: false,
+                ..done(a, 110)
+            });
+            rs.notified = format!("failure|{a}|sync");
+        }
+        let (tx, rx) = mpsc::channel();
+        *lock_of(&d.outbox) = Some(tx);
+
+        d.run_event(
+            "r",
+            &Work {
+                down_for: 600,
+                ..Work::new("retry", a, None)
+            },
+        );
+        let step = server.join().unwrap();
+        assert!(step.contains("联动已恢复") && step.contains("10 分钟"), "{step}");
+        let notes: Vec<Note> = rx.try_iter().collect();
+        let sent: Vec<(&str, Vec<&str>)> = notes
+            .iter()
+            .map(|n| {
+                (
+                    n.msg.data["notice"].as_str().unwrap(),
+                    n.channels.iter().map(|c| c.id.as_str()).collect(),
+                )
+            })
+            .collect();
+        assert_eq!(sent, [("success", vec!["b"]), ("up", vec!["b"])]);
+        assert!(notes[0].msg.title.contains("联动已恢复"), "{}", notes[0].msg.title);
+        assert!(
+            notes[0].msg.body.contains(&old.to_string()),
+            "the retried event's old address"
+        );
+        let st = lock_of(&d.state);
+        let rs = &st.rules["r"];
+        assert!(rs.events[0].ok, "a failed notification does not fail the event");
+        assert_eq!(rs.events[0].steps[0].status, "failed");
+        assert_eq!(rs.events[0].notice, "已通知");
+        assert!(rs.notified.is_empty());
+        drop(st);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn a_retry_keeps_the_headline_of_the_event_it_retries() {
+        let root = temp_root("headline");
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = accept_one(listener);
+        let cfg: Config = serde_json::from_value(serde_json::json!({
+            "schema": 2,
+            "channels": [{"id": "a", "type": "webhook", "url": format!("http://127.0.0.1:{port}/"), "method": "POST"}],
+            "rules": [{
+                "id": "r", "enabled": true, "proto": "tcp", "local_port": 41000,
+                "alerts": {"mode": "off"},
+                "steps": [{"id": "n", "type": "notify", "stage": "notify", "channel": "a", "retries": 0}]
+            }]
+        }))
+        .unwrap();
+        let d = daemon(&root, cfg);
+        let a = addr(2);
+        {
+            let mut st = lock_of(&d.state);
+            let rs = st.rule_mut("r");
+            rs.record_mapping(a, 100);
+            rs.record_event(EventRecord {
+                kind: "mapped".into(),
+                ok: false,
+                ..done(a, 110)
+            });
+        }
+        d.run_event("r", &Work::new("retry", a, None));
+        let step = server.join().unwrap();
+        assert!(step.contains("已获得公网地址"), "{step}");
+        let st = lock_of(&d.state);
+        assert_eq!(st.rules["r"].events[0].notice, "");
+        drop(st);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
     #[test]
     fn daemon_answers_on_its_socket() {
         let root = std::env::temp_dir().join(format!("ratatoskr-daemon-{}", std::process::id()));
@@ -1715,13 +1901,17 @@ mod tests {
         let runner: Arc<dyn Runner> = Arc::new(fake);
         let (p, s) = (paths.clone(), Arc::clone(&stop));
         let daemon = thread::spawn(move || run(p, runner, s));
+        // The socket file appears at bind, a moment before the daemon
+        // listens: retry until a call gets through.
         let deadline = Instant::now() + Duration::from_secs(5);
-        while !paths.socket().exists() && Instant::now() < deadline {
-            thread::sleep(Duration::from_millis(20));
-        }
-        let status = ctl::call(&paths, &Request::Status, Duration::from_secs(5))
-            .unwrap()
-            .unwrap();
+        let status = loop {
+            match ctl::call(&paths, &Request::Status, Duration::from_secs(5)) {
+                Err(e) if e == "守护进程未运行" && Instant::now() < deadline => {
+                    thread::sleep(Duration::from_millis(20))
+                }
+                r => break r.unwrap().unwrap(),
+            }
+        };
         assert_eq!(status["rules"], serde_json::json!([]));
         assert!(paths.status().exists());
         assert_eq!(

@@ -10,7 +10,7 @@ use std::time::Duration;
 use serde_json::{Value, json};
 
 use ratatoskr_core::actions::{Http, Req};
-use ratatoskr_core::config::{self, Action, ActionKind, Config, Dnat, DnatMode, Proto, Rule};
+use ratatoskr_core::config::{self, Config, Dnat, DnatMode, Proto, Rule, Stage, Step, StepKind};
 use ratatoskr_core::paths::Paths;
 use ratatoskr_sys::{fsx, lock};
 
@@ -143,16 +143,16 @@ fn convert(v: &Value, taken: &HashSet<String>) -> Result<Rule, String> {
         };
     }
     if let Some(script) = v["CallScriptContent"].as_str().filter(|s| !s.trim().is_empty()) {
-        rule.actions.push(Action {
+        rule.steps.push(Step {
             id: "lucky-script".into(),
             name: "Lucky 回调脚本".into(),
             enabled: true,
-            port_sync: false,
+            stage: Stage::Publish,
             stop_on_failure: false,
             retries: 0,
             timeout: 60,
             review: true,
-            kind: ActionKind::Script {
+            kind: StepKind::Script {
                 // Lucky substitutes `${ipAddr}` / `#{ipAddr}` (ip:port) before
                 // running the script; Ratatoskr passes it as $PUBLIC_ADDR.
                 script: script
@@ -247,6 +247,7 @@ pub fn import(paths: &Paths, input: &Value) -> Result<Value, String> {
     };
     fsx::ensure_dir(&paths.config_dir, 0o700).map_err(|e| format!("创建配置目录：{e}"))?;
     let _guard = lock::acquire(&paths.config_lock(), Duration::from_secs(10)).map_err(|e| format!("配置锁：{e}"))?;
+    config::upgrade_config(paths)?;
     let mut cfg = Config::load(&paths.config())?;
     let (imported, skipped) = merge(&mut cfg, &source);
     if !imported.is_empty() {
@@ -330,8 +331,8 @@ mod tests {
         assert_eq!(r.keepalive_hosts, ["www.example.com"]);
         assert_eq!(r.dnat.mode, DnatMode::Follow);
         assert!(r.interface.is_empty(), "follows the detected WAN");
-        assert!(r.actions[0].review);
-        let ActionKind::Script { script } = &r.actions[0].kind else {
+        assert!(r.steps[0].review);
+        let StepKind::Script { script } = &r.steps[0].kind else {
             panic!("script action");
         };
         assert_eq!(script, "echo ${PUBLIC_ADDR}; hook qb \"${PUBLIC_ADDR}\"");

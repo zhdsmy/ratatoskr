@@ -43,6 +43,11 @@ impl Paths {
     pub fn config(&self) -> PathBuf {
         self.config_dir.join("config.json")
     }
+    /// The schema 1 config, kept by the conversion to schema 2.
+    #[must_use]
+    pub fn config_v1(&self) -> PathBuf {
+        self.config_dir.join("config.v1.json")
+    }
     #[must_use]
     pub fn state(&self) -> PathBuf {
         self.config_dir.join("state.json")

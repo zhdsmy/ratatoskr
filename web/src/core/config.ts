@@ -1,17 +1,19 @@
 // Pure helpers for the configuration the page edits: page-only metadata,
 // defaults for new items, IDs, secret paths (ui-rpc.md §4) and issue paths (§5).
 import type {
-  Action,
-  ActionType,
   App,
   AppType,
   Channel,
   ChannelType,
   Config,
+  CustomType,
   General,
   Header,
   Issue,
   Rule,
+  Stage,
+  Step,
+  StepType,
 } from "./types.ts";
 
 let keySeq = 0;
@@ -20,7 +22,7 @@ export function newKey(): string {
   return `k${keySeq}`;
 }
 
-/** Adds `$key`/`$orig` to every rule, action, channel, app and header of a loaded config. */
+/** Adds `$key`/`$orig` to every rule, step, channel, app and header of a loaded config. */
 export function annotate(config: Config): Config {
   const headers = (list: Header[]) => list.map((h) => ({ ...h, $key: newKey(), $orig: h.name }));
   return {
@@ -36,7 +38,7 @@ export function annotate(config: Config): Config {
       ...rule,
       $key: newKey(),
       $orig: rule.id,
-      actions: rule.actions.map((a) =>
+      steps: rule.steps.map((a) =>
         a.type === "http"
           ? { ...a, headers: headers(a.headers), $key: newKey(), $orig: a.id }
           : { ...a, $key: newKey(), $orig: a.id },
@@ -132,19 +134,24 @@ export function newRule(config: Config, proto: Rule["proto"] = "tcp"): Rule {
     retry_interval: 10,
     dnat: { mode: "none", host: "", port: 0 },
     note: "",
-    notify: true,
-    actions: [],
+    alerts: { mode: "global", channels: [] },
+    // With default channels, a new rule tells them about a new address.
+    steps: config.notify.channels.length > 0 ? [newStep("notify", "notify", [])] : [],
   };
 }
 
-/** `ref` is the channel of a notify action or the connection of an app action. */
-export function newAction(type: ActionType, taken: string[], ref = ""): Action {
+/**
+ * A new step. `stage` matters for custom steps; built-in steps have a fixed
+ * one. `ref` is the channel of a notify step (empty: the default channels)
+ * or the connection of an app step.
+ */
+export function newStep(type: StepType, stage: Stage, taken: string[], ref = ""): Step {
   const common = {
     $key: newKey(),
     id: uniqueId(type, taken, type),
     name: "",
     enabled: true,
-    port_sync: false,
+    stage,
     stop_on_failure: false,
     retries: 2,
     timeout: 20,
@@ -152,19 +159,57 @@ export function newAction(type: ActionType, taken: string[], ref = ""): Action {
   };
   switch (type) {
     case "notify":
-      return { ...common, type, channel: ref, when: "always", title: "", body: "" };
+      return { ...common, type, stage: "notify", channel: ref, title: "", body: "" };
     case "http":
       return { ...common, type, method: "GET", url: "", headers: [], body: "", expect: "" };
     case "gist":
-      return { ...common, type, gist_id: "", token: "", file: "", content: "", secret: "" };
+      return { ...common, type, stage: "publish", gist_id: "", token: "", file: "", content: "", secret: "" };
     case "ssh":
       return { ...common, type, host: "", port: 22, user: "root", command: "" };
     case "script":
       return { ...common, type, script: "" };
     case "app":
-      // An app action syncs the port, so a failure stops the rest by default.
-      return { ...common, type, app: ref, port_sync: true, stop_on_failure: true };
+      // A failed port sync stops the rest by default.
+      return { ...common, type, app: ref, stop_on_failure: stage === "sync" };
   }
+}
+
+/** `step` turned into a custom step of `type`; the fields all steps share stay. */
+export function withCustomType(step: Step, type: CustomType): Step {
+  if (step.type === type) return step;
+  const { $key, $orig, id, name, enabled, stage, stop_on_failure, retries, timeout, review } = step;
+  return { ...newStep(type, stage, []), $key, $orig, id, name, enabled, stop_on_failure, retries, timeout, review };
+}
+
+/** Moves step `i` past its neighbour in the same stage (`dir` -1 up, 1 down). */
+export function moveStep(steps: Step[], i: number, dir: -1 | 1): Step[] {
+  let j = i + dir;
+  while (j >= 0 && j < steps.length && steps[j].stage !== steps[i].stage) j += dir;
+  if (j < 0 || j >= steps.length) return steps;
+  const copy = [...steps];
+  [copy[i], copy[j]] = [copy[j], copy[i]];
+  return copy;
+}
+
+/** `config` with channel `from` renamed to `to` (or dropped when `to` is null) wherever it is chosen. */
+export function renameChannel(config: Config, from: string, to: string | null): Config {
+  if (from === to) return config;
+  const swap = (list: string[]) => list.flatMap((c) => (c === from ? (to === null ? [] : [to]) : [c]));
+  return {
+    ...config,
+    notify: { ...config.notify, channels: swap(config.notify.channels) },
+    rules: config.rules.map((r) => ({
+      ...r,
+      alerts: { ...r.alerts, channels: swap(r.alerts.channels) },
+      // A step on a deleted channel stays, so the save names it.
+      steps: r.steps.map((s) => (s.type === "notify" && s.channel === from && to !== null ? { ...s, channel: to } : s)),
+    })),
+  };
+}
+
+/** Display names of channels `ids`, joined with ` · `; empty when there are none. */
+export function channelNames(config: Config | null, ids: string[]): string {
+  return ids.map((id) => config?.channels.find((c) => c.id === id)?.name || id).join(" · ");
 }
 
 export function newChannel(type: ChannelType, taken: string[]): Channel {
@@ -194,6 +239,11 @@ export function newApp(type: AppType, taken: string[], interval: number): App {
 /** Listening apps need DNAT `follow`; publishing apps (Plex) need `fixed`. */
 export function appDnatMode(type: AppType): "follow" | "fixed" {
   return type === "plex" ? "fixed" : "follow";
+}
+
+/** Listening apps sync the port before DNAT; publishing apps (Plex) publish it after. */
+export function appStage(type: AppType): "sync" | "publish" {
+  return type === "plex" ? "publish" : "sync";
 }
 
 /** Host and port of a connection URL; the port falls back to the scheme default. */
@@ -227,7 +277,7 @@ export function ruleFromApp(config: Config, app: App): Rule {
       host: target && isLanIpv4(target.host) ? target.host : "",
       port: mode === "fixed" ? (target?.port ?? 0) : 0,
     },
-    actions: [{ ...newAction("app", [], app.id), id: "sync" }],
+    steps: [{ ...newStep("app", appStage(app.type), [], app.id), id: appStage(app.type) }, ...rule.steps],
   };
 }
 
@@ -271,14 +321,14 @@ export function channelSecrets(ch: Channel): SecretRef[] {
   }
 }
 
-export function actionSecrets(rule: Rule, action: Action): SecretRef[] {
-  const base = `rules/${rule.id}/actions/${action.id}`;
-  const orig = rule.$orig !== undefined && action.$orig !== undefined ? `rules/${rule.$orig}/actions/${action.$orig}` : null;
-  switch (action.type) {
+export function stepSecrets(rule: Rule, step: Step): SecretRef[] {
+  const base = `rules/${rule.id}/steps/${step.id}`;
+  const orig = rule.$orig !== undefined && step.$orig !== undefined ? `rules/${rule.$orig}/steps/${step.$orig}` : null;
+  switch (step.type) {
     case "gist":
       return ["token", "secret"].map((field) => ({ field, path: `${base}/${field}`, origPath: orig && `${orig}/${field}` }));
     case "http":
-      return headerRefs(base, orig, action.headers);
+      return headerRefs(base, orig, step.headers);
     default:
       return [];
   }

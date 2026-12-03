@@ -18,7 +18,7 @@ use ratatoskr_core::config::{self, Config};
 use ratatoskr_core::ctl::{self, Request};
 use ratatoskr_core::paths::Paths;
 use ratatoskr_core::state::State;
-use ratatoskr_core::{daemon, diag, fw, router, time};
+use ratatoskr_core::{daemon, diag, fw, notice, router, time};
 use ratatoskr_sys::{Runner, SystemRunner};
 
 const USAGE: &str = "用法：ratatoskrctl <命令>
@@ -26,12 +26,12 @@ const USAGE: &str = "用法：ratatoskrctl <命令>
   status [--json]            守护进程和规则状态
   reload                     重新加载配置
   probe <规则>               立即重新探测
-  resync <规则>              用当前映射重新执行动作
+  resync <规则>              用当前映射重新执行流程
   fw-apply                   重新应用 DNAT（start_nat 调用）
   fw-clear                   删除 DNAT 链
   doctor [--json]            检查路由器环境
   nat-check [tcp|udp] [端口] [--json]  检测 NAT 类型
-  test-action <规则> <动作>  用当前映射执行一个动作
+  test-step <规则> <步骤>    用当前映射执行一个步骤
   ssh-keygen                 生成或显示 SSH 公钥
   ssh-import <文件>          导入已有私钥
   ssh-trust <用户@主机> [端口]  记录主机密钥并验证登录
@@ -87,7 +87,7 @@ fn dispatch(paths: &Paths, args: &[String]) -> Result<(), String> {
         "fw-clear" => fw_clear(paths),
         "doctor" => doctor(paths, json),
         "nat-check" => nat_check(paths, rest, json),
-        "test-action" => test_action(paths, arg(0, "规则")?, arg(1, "动作")?),
+        "test-step" => test_step(paths, arg(0, "规则")?, arg(1, "步骤")?),
         "ssh-keygen" => ssh::keygen(paths, rest.iter().any(|a| a == "--force")).map(|k| println!("{k}")),
         "ssh-import" => {
             let file = arg(0, "密钥文件")?;
@@ -230,21 +230,21 @@ fn nat_check(paths: &Paths, rest: &[String], json: bool) -> Result<(), String> {
     Ok(())
 }
 
-fn test_action(paths: &Paths, rule_id: &str, action_id: &str) -> Result<(), String> {
-    let result = run_test_action(paths, rule_id, action_id)?;
+fn test_step(paths: &Paths, rule_id: &str, step_id: &str) -> Result<(), String> {
+    let result = run_test_step(paths, rule_id, step_id)?;
     println!("{}", serde_json::to_string(&result).map_err(|e| e.to_string())?);
     if result.ok() { Ok(()) } else { Err(result.message) }
 }
 
-/// Runs one saved action once, with the rule's current mapping.
-pub(crate) fn run_test_action(
+/// Runs one saved step once, with the rule's current mapping.
+pub(crate) fn run_test_step(
     paths: &Paths,
     rule_id: &str,
-    action_id: &str,
-) -> Result<ratatoskr_core::state::ActionResult, String> {
+    step_id: &str,
+) -> Result<ratatoskr_core::state::StepResult, String> {
     let cfg = Config::load(&paths.config())?;
     let rule = cfg.rule(rule_id).ok_or("规则不存在")?;
-    let action = rule.actions.iter().find(|a| a.id == action_id).ok_or("动作不存在")?;
+    let step = rule.steps.iter().find(|a| a.id == step_id).ok_or("步骤不存在")?;
     let st = State::load(&paths.state());
     let rs = st.rules.get(rule_id);
     let addr = rs
@@ -271,7 +271,12 @@ pub(crate) fn run_test_action(
         secrets: config::secret_values(&cfg),
         paused: st.paused(),
     };
-    let mut quick = action.clone();
+    let x = notice::Extra {
+        headline: notice::headline("test"),
+        ..notice::Extra::default()
+    };
+    let vars = notice::vars(&ev, rule, &x);
+    let mut quick = step.clone();
     quick.retries = 0;
-    Ok(exec.run(&quick, &ev, None, &|| false))
+    Ok(exec.run(&quick, &ev, Some(&vars), &|| false))
 }

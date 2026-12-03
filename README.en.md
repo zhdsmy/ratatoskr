@@ -5,7 +5,8 @@
 Ratatoskr is a STUN NAT-traversal plugin for the KoolCenter / Koolshare
 software center on Asuswrt-Merlin 386/388 builds (HND platform, aarch64). It
 opens a public port from behind carrier-grade NAT, keeps the mapping alive,
-and handles what has to happen when the public port changes:
+and runs a fixed sequence of stages when the public port changes: sync →
+DNAT → publish → notify.
 
 - **Port forwarding on the router**: DNAT in the plugin's own iptables
   chains, never in the firmware's port-forward list (`vts_rulelist`). A
@@ -14,15 +15,19 @@ and handles what has to happen when the public port changes:
   and Plex write the public port into the app's settings, read it back and
   reconcile it periodically. Each connection has setup steps and a read-only
   "Check connection".
-- **Notifications**: Bark, Telegram, generic webhooks. Set them up once on
-  the Notifications tab: mapping updates, failed actions, STUN outages and
-  recoveries are sent with built-in templates, and a repeated failure is
+- **Notifications**: Bark, Telegram, generic webhooks. A notify step in the
+  flow sends the new address when every earlier step succeeded. The system
+  reports failures, STUN outages and recoveries; each rule follows the
+  global channels, picks its own or turns them off. A repeated failure is
   sent only once.
-- **Sync**: HTTP callbacks, GitHub Gist, SSH commands (pinned host keys),
-  local scripts.
+- **Custom steps**: HTTP callbacks, SSH commands (pinned host keys) and
+  local scripts in the sync or publish stage; GitHub Gist in the publish
+  stage.
 - **Follow the public port**: the DNAT target port can follow the public
-  port. "Port sync" actions (for example, changing a downstream app's listen
-  port) run first; the forward switches only when all of them succeed.
+  port. The sync stage (for example, changing a downstream app's listen
+  port) runs first; the forward switches only when all of it succeeds.
+- **Flow diagram**: the rule editor and the rule list draw each rule's
+  stages with the results of its last run.
 
 The page is available in Chinese and English, in dark and light appearance,
 with diagnostics (NAT type, port conflicts, firewall chain checks), logs and
@@ -58,11 +63,11 @@ The public key is in `packaging/keys/`.
 2. Imported rules start disabled, because Lucky holds the same local ports.
    They use the WAN interface the plugin detects, not the interface set in
    Lucky (on PPPoE, Lucky often names `eth0` while traffic uses `ppp0`).
-   Lucky callback scripts become "script" actions marked for review, with
-   `${ipAddr}` replaced by `${PUBLIC_ADDR}`; they do not run until you
-   confirm them.
+   Lucky callback scripts become "local script" steps in the publish stage,
+   marked for review, with `${ipAddr}` replaced by `${PUBLIC_ADDR}`; they do
+   not run until you confirm them.
 3. Disable one rule in Lucky, enable its counterpart in Ratatoskr, then check
-   the mapping, the forward and the action results.
+   the mapping, the forward and the step results.
 
 ## App connection access
 

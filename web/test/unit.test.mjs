@@ -9,28 +9,32 @@ import {
   rpcParam,
 } from "../src/core/rpc.ts";
 import {
-  actionSecrets,
   annotate,
   appAuth,
   appSecrets,
   isLanIpv4,
   ruleFromApp,
   urlHostPort,
+  channelNames,
   channelSecrets,
   clearList,
   differs,
   fieldIssues,
   issuesUnder,
   lines,
-  newAction,
+  moveStep,
   newRule,
+  newStep,
+  renameChannel,
   restartedRules,
   secretState,
   slugify,
+  stepSecrets,
   stripMeta,
   uniqueId,
   unclaimed,
   withAuth,
+  withCustomType,
 } from "../src/core/config.ts";
 import { headerState, splitAddr } from "../src/core/format.ts";
 
@@ -179,11 +183,11 @@ test("createClient times out while a read hangs or answers too late", async () =
 
 function sampleConfig() {
   return {
-    schema: 1,
+    schema: 2,
     general: { wan_interface: "", stun_servers: ["stun.example.net:3478"], keepalive_hosts: [], validate: true },
     notify: {
-      channels: ["bark"], update: true, failure: true, down: true, up: true, down_after: 300,
-      templates: { update: { title: "", body: "" }, failure: { title: "", body: "" }, down: { title: "", body: "" }, up: { title: "", body: "" } },
+      channels: ["bark"], failure: true, down: true, up: true, down_after: 300,
+      templates: { success: { title: "", body: "" }, failure: { title: "", body: "" }, down: { title: "", body: "" }, up: { title: "", body: "" } },
     },
     apps: [
       { id: "qb", name: "qBittorrent", type: "qbittorrent", url: "http://192.168.77.10:8080", api_key: "", username: "admin", password: "", interval: 600 },
@@ -203,9 +207,9 @@ function sampleConfig() {
         stun_servers: [], keepalive_hosts: [], keepalive_interval: 25, probe_interval: 300, timeout: 3, retry_interval: 10,
         dnat: { mode: "none", host: "", port: 0 },
         note: "",
-        notify: true,
-        actions: [
-          { id: "gist", name: "", type: "gist", enabled: true, port_sync: false, stop_on_failure: false, retries: 2, timeout: 20, review: false, gist_id: "a", token: "", file: "f", content: "", secret: "" },
+        alerts: { mode: "custom", channels: ["bark", "hook"] },
+        steps: [
+          { id: "gist", name: "", type: "gist", enabled: true, stage: "publish", stop_on_failure: false, retries: 2, timeout: 20, review: false, gist_id: "a", token: "", file: "f", content: "", secret: "" },
         ],
       },
     ],
@@ -227,9 +231,58 @@ test("newRule picks a free port and stays disabled", () => {
   assert.equal(rule.local_port, 41001);
   assert.equal(rule.enabled, false);
   assert.equal(rule.id, "rule");
-  const action = newAction("notify", ["notify"], "bark");
-  assert.equal(action.id, "notify-2");
-  assert.equal(action.channel, "bark");
+  assert.deepEqual(rule.alerts, { mode: "global", channels: [] });
+  // With default channels, a new rule starts with a notify step on them.
+  assert.equal(rule.steps.length, 1);
+  assert.equal(rule.steps[0].type, "notify");
+  assert.equal(rule.steps[0].channel, "");
+  const none = newRule({ ...sampleConfig(), notify: { ...sampleConfig().notify, channels: [] } });
+  assert.deepEqual(none.steps, []);
+
+  const step = newStep("notify", "sync", ["notify"], "bark");
+  assert.equal(step.id, "notify-2");
+  assert.equal(step.channel, "bark");
+  assert.equal(step.stage, "notify", "built-in steps keep their own stage");
+  assert.equal(newStep("gist", "sync", []).stage, "publish");
+  assert.equal(newStep("app", "sync", [], "qb").stop_on_failure, true);
+  assert.equal(newStep("app", "publish", [], "plex").stop_on_failure, false);
+});
+
+test("custom steps change type and move within their stage", () => {
+  const http = { ...newStep("http", "sync", []), id: "hook", name: "Hook", retries: 4 };
+  const ssh = withCustomType(http, "ssh");
+  assert.equal(ssh.type, "ssh");
+  assert.equal(ssh.id, "hook");
+  assert.equal(ssh.name, "Hook");
+  assert.equal(ssh.stage, "sync");
+  assert.equal(ssh.retries, 4);
+  assert.equal(ssh.url, undefined);
+  assert.equal(withCustomType(http, "http"), http);
+
+  const steps = [
+    { ...newStep("http", "sync", []), id: "a" },
+    { ...newStep("notify", "notify", []), id: "n" },
+    { ...newStep("http", "sync", []), id: "b" },
+  ];
+  assert.deepEqual(moveStep(steps, 0, 1).map((s) => s.id), ["b", "n", "a"], "past the notify step to the next sync step");
+  assert.equal(moveStep(steps, 2, 1), steps, "nothing below in its stage");
+});
+
+test("renameChannel follows a channel everywhere it is chosen", () => {
+  const cfg = sampleConfig();
+  cfg.rules[0].steps.push({ ...newStep("notify", "notify", []), channel: "bark" });
+  const renamed = renameChannel(cfg, "bark", "phone");
+  assert.deepEqual(renamed.notify.channels, ["phone"]);
+  assert.deepEqual(renamed.rules[0].alerts.channels, ["phone", "hook"]);
+  assert.equal(renamed.rules[0].steps[1].channel, "phone");
+
+  const dropped = renameChannel(cfg, "bark", null);
+  assert.deepEqual(dropped.notify.channels, []);
+  assert.deepEqual(dropped.rules[0].alerts.channels, ["hook"]);
+  assert.equal(dropped.rules[0].steps[1].channel, "bark", "the save names the step that lost its channel");
+
+  assert.equal(channelNames(cfg, ["bark", "gone"]), "bark · gone");
+  assert.equal(channelNames(cfg, []), "");
 });
 
 test("restartedRules predicts which saved sessions a save restarts", () => {
@@ -240,7 +293,7 @@ test("restartedRules predicts which saved sessions a save restarts", () => {
   const withRule = (i, patch) => ({ ...before, rules: before.rules.map((r, j) => (j === i ? { ...r, ...patch } : r)) });
 
   assert.deepEqual(ids(before), [], "nothing changed");
-  assert.deepEqual(ids(withRule(0, { note: "x", actions: [] })), [], "notes and actions keep the session");
+  assert.deepEqual(ids(withRule(0, { note: "x", steps: [] })), [], "notes and steps keep the session");
   assert.deepEqual(ids(withRule(0, { local_port: 41005 })), ["qb"]);
   assert.deepEqual(ids(withRule(0, { interface: "ppp0" })), [], "the WAN it already uses");
   assert.deepEqual(ids(withRule(0, { retry_interval: 0 })), [], "0 and 1 s are the same");
@@ -265,7 +318,7 @@ test("annotate and stripMeta round-trip the saved shape", () => {
 
 test("secret paths follow ui-rpc §4 and detect renames", () => {
   const cfg = annotate(sampleConfig());
-  const saved = new Set(["channels/bark/key", "channels/hook/headers/Authorization", "rules/qb/actions/gist/token"]);
+  const saved = new Set(["channels/bark/key", "channels/hook/headers/Authorization", "rules/qb/steps/gist/token"]);
   const none = new Set();
 
   const bark = channelSecrets(cfg.channels[0]);
@@ -281,13 +334,13 @@ test("secret paths follow ui-rpc §4 and detect renames", () => {
   assert.equal(secretState(hook[0], saved, none), "empty");
 
   const renamed = { ...cfg.rules[0], id: "qbit" };
-  const gist = actionSecrets(renamed, renamed.actions[0]);
-  assert.equal(gist[0].path, "rules/qbit/actions/gist/token");
-  assert.equal(gist[0].origPath, "rules/qb/actions/gist/token");
+  const gist = stepSecrets(renamed, renamed.steps[0]);
+  assert.equal(gist[0].path, "rules/qbit/steps/gist/token");
+  assert.equal(gist[0].origPath, "rules/qb/steps/gist/token");
   assert.equal(secretState(gist[0], saved, none), "moved");
   assert.deepEqual(gist.map((r) => [r.field, r.path]), [
-    ["token", "rules/qbit/actions/gist/token"],
-    ["secret", "rules/qbit/actions/gist/secret"],
+    ["token", "rules/qbit/steps/gist/token"],
+    ["secret", "rules/qbit/steps/gist/secret"],
   ]);
   assert.equal(secretState(gist[1], saved, none), "empty");
 
@@ -349,14 +402,14 @@ test("a rule created from a connection is prefilled by app type", () => {
   assert.equal(qb.id, "qbittorrent");
   assert.equal(qb.proto, "tcp");
   assert.deepEqual(qb.dnat, { mode: "follow", host: "192.168.77.10", port: 0 });
-  assert.equal(qb.actions.length, 1);
-  assert.equal(qb.actions[0].type, "app");
-  assert.equal(qb.actions[0].app, "qb");
-  assert.equal(qb.actions[0].port_sync, true);
-  assert.equal(qb.actions[0].stop_on_failure, true);
+  assert.deepEqual(qb.steps.map((s) => [s.type, s.stage]), [["app", "sync"], ["notify", "notify"]]);
+  assert.equal(qb.steps[0].id, "sync");
+  assert.equal(qb.steps[0].app, "qb");
+  assert.equal(qb.steps[0].stop_on_failure, true);
 
   const plex = ruleFromApp(cfg, cfg.apps[1]);
   assert.deepEqual(plex.dnat, { mode: "fixed", host: "192.168.77.20", port: 32400 });
+  assert.deepEqual([plex.steps[0].id, plex.steps[0].stage, plex.steps[0].stop_on_failure], ["publish", "publish", false]);
   // A host name is not a DNAT target.
   assert.deepEqual(ruleFromApp(cfg, cfg.apps[2]).dnat, { mode: "follow", host: "", port: 0 });
 });
@@ -366,13 +419,13 @@ test("issue helpers split paths by editor and field", () => {
     { path: "rules.0.local_port", code: "invalid_port" },
     { path: "rules.0.stun_servers.2", code: "invalid_server" },
     { path: "rules.0.stun_servers", code: "too_many" },
-    { path: "rules.0.actions.1.url", code: "invalid_url" },
+    { path: "rules.0.steps.1.url", code: "invalid_url" },
     { path: "rules.1.id", code: "duplicate_id" },
     { path: "rules.10.id", code: "invalid_id" },
   ];
   const map = issuesUnder(issues, "rules.0");
   assert.deepEqual(map.get("local_port"), ["invalid_port"]);
-  assert.deepEqual(map.get("actions.1.url"), ["invalid_url"]);
+  assert.deepEqual(map.get("steps.1.url"), ["invalid_url"]);
   assert.equal(map.has("id"), false);
   assert.deepEqual(fieldIssues(map, "stun_servers"), [[2, "invalid_server"], [null, "too_many"]]);
   assert.deepEqual(issuesUnder(issues, "rules.1").get("id"), ["duplicate_id"]);

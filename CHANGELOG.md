@@ -4,6 +4,54 @@ All notable changes are listed here. Versions follow [Semantic Versioning](https
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-04
+
+### Added
+
+- Each rule runs a flow of four fixed stages: sync, DNAT, publish and notify.
+  Actions are now steps, and each step belongs to a stage. qBittorrent and
+  Download Station steps sync; Plex and Gist steps publish; a custom step
+  (HTTP, SSH or script) chooses sync or publish. Every step is optional.
+- Notify steps send only when everything before them succeeded, the DNAT
+  switch included. A notify step uses the default channels and the success
+  template unless it sets its own.
+- Each rule chooses where its system notifications go (link failure and
+  recovery, STUN down and up): the default channels, channels of its own, or
+  none. This replaces the rule's notification switch.
+- A flow diagram shows the stages of a rule with the results of the last
+  run: in the rule editor, where a step node opens the step, and read-only
+  in the rule list. The overview shows the last event's steps as dots.
+- `test_step` replaces `test_action`. A notify step's test message is headed
+  as a test.
+
+### Changed
+
+- The config is `schema` 2. A schema 1 config is converted once, when the
+  daemon starts or, while it is stopped, before the first write from the
+  page. The original is kept as `config.v1.json`. Conversions that change
+  behavior are logged.
+- The global "mapping update" notification is gone. A notify step takes its
+  place, and the `update` template is now `success`.
+- The system now reports a link recovery only after it reported the failure.
+  The recovery goes only to the alert channels that the event's notify steps
+  did not already reach; the event notice says so. A STUN recovery folds into
+  the notify steps of the address change in the same way.
+- A retry that succeeds is headed "联动已恢复" only after a failure
+  notification; otherwise it keeps the headline of the event it retries.
+- A notify step sends within the flow, with its own retries per channel. Its
+  failure is shown on the step but does not fail the event or retry it.
+- Event records list step results with their stage, and the DNAT switch as
+  a step. They no longer have `actions` and `dnat`; events saved by earlier
+  versions still show their results.
+- `port_sync_required` is gone: the stage replaces the port-sync switch. New
+  issue codes `invalid_stage` and `no_default_channel`.
+- The page script budget is 850 KB (was 800 KB).
+
+### Removed
+
+- Notify actions that sent only on failure. The rule's system notifications
+  cover failures.
+
 ## [0.3.3] - 2026-12-04
 
 ### Added
@@ -202,7 +250,8 @@ All notable changes are listed here. Versions follow [Semantic Versioning](https
   install and upgrade that keep the configuration and roll back on failure,
   uninstall, watchdog.
 
-[Unreleased]: https://github.com/zhdsmy/ratatoskr/compare/v0.3.3...HEAD
+[Unreleased]: https://github.com/zhdsmy/ratatoskr/compare/v0.4.0...HEAD
+[0.4.0]: https://github.com/zhdsmy/ratatoskr/compare/v0.3.3...v0.4.0
 [0.3.3]: https://github.com/zhdsmy/ratatoskr/compare/v0.3.2...v0.3.3
 [0.3.2]: https://github.com/zhdsmy/ratatoskr/compare/v0.3.1...v0.3.2
 [0.3.1]: https://github.com/zhdsmy/ratatoskr/compare/v0.3.0...v0.3.1

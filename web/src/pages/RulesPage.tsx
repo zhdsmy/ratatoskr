@@ -8,10 +8,13 @@ import { Switch } from "@cloudflare/kumo/components/switch";
 import { Tabs } from "@cloudflare/kumo/components/tabs";
 import { useApp } from "../app/context";
 import { ConfirmDialog } from "../components/ConfirmDialog";
+import { FlowDiagram } from "../components/FlowDiagram";
 import { Field, TextAreaField, TextField } from "../components/Fields";
 import { SectionCard } from "../components/SectionCard";
 import { newRule } from "../core/config";
-import type { LuckyImportReply, Rule } from "../core/types";
+import { formatTime } from "../core/format";
+import { translateOr } from "../i18n";
+import type { LuckyImportReply, Rule, RuleStatus } from "../core/types";
 import { RuleEditor } from "./rules/RuleEditor";
 
 function dnatSummary(rule: Rule, t: ReturnType<typeof useApp>["t"]): string {
@@ -166,8 +169,23 @@ function LuckyImport({ onClose }: { onClose: () => void }) {
   );
 }
 
+/** The read-only flow of a saved rule with the results of its last event. */
+function RuleFlow({ rule, live }: { rule: Rule; live: RuleStatus | null }) {
+  const { lang, t } = useApp();
+  const ev = live?.last_event ?? null;
+  return (
+    <div className="grid gap-3 border-t border-kumo-line pt-3">
+      <span className="text-xs text-kumo-subtle">
+        {ev ? t("flow.last", { event: translateOr(lang, "event", ev.kind), time: formatTime(ev.time) }) : t("flow.never")}
+      </span>
+      <FlowDiagram rule={rule} live={live} event={ev} />
+    </div>
+  );
+}
+
 export function RulesPage() {
-  const { config, editRequest, saveConfig, notify, t } = useApp();
+  const { config, status, editRequest, saveConfig, notify, t } = useApp();
+  const [flows, setFlows] = useState<Set<string>>(() => new Set());
   const [editing, setEditing] = useState<Rule | null>(null);
   const [showImport, setShowImport] = useState(false);
   const [deleteTarget, setDeleteTarget] = useState<{ rule: Rule; anchor: HTMLElement } | null>(null);
@@ -227,50 +245,67 @@ export function RulesPage() {
         ) : (
           <ul className="grid gap-3">
             {config.rules.map((rule) => {
-              const review = rule.actions.some((a) => a.review);
+              const review = rule.steps.some((a) => a.review);
+              const key = rule.$key ?? rule.id;
+              const flowOpen = flows.has(key);
               return (
-                <li
-                  key={rule.$key}
-                  className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-kumo-line p-3 @md:p-4"
-                >
-                  <div className="flex min-w-0 flex-1 items-center gap-3">
-                    <Switch
-                      aria-label={t("rules.enableN", { name: rule.name || rule.id })}
-                      checked={rule.enabled}
-                      disabled={toggling !== null}
-                      onCheckedChange={(v) => void toggle(rule, v)}
-                    />
-                    <div className="grid min-w-0 gap-0.5">
-                      <span className="flex flex-wrap items-center gap-2">
-                        <span data-raw-value="true" className="truncate font-medium text-kumo-strong">
-                          {rule.name || rule.id}
+                <li key={key} className="grid gap-3 rounded-lg border border-kumo-line p-3 @md:p-4">
+                  <div className="flex flex-wrap items-center justify-between gap-3">
+                    <div className="flex min-w-0 flex-1 items-center gap-3">
+                      <Switch
+                        aria-label={t("rules.enableN", { name: rule.name || rule.id })}
+                        checked={rule.enabled}
+                        disabled={toggling !== null}
+                        onCheckedChange={(v) => void toggle(rule, v)}
+                      />
+                      <div className="grid min-w-0 gap-0.5">
+                        <span className="flex flex-wrap items-center gap-2">
+                          <span data-raw-value="true" className="truncate font-medium text-kumo-strong">
+                            {rule.name || rule.id}
+                          </span>
+                          <Badge variant={rule.enabled ? "success" : "secondary"}>
+                            {rule.enabled ? t("common.enabled") : t("common.disabled")}
+                          </Badge>
+                          {review && <Badge variant="warning">{t("step.review.badge")}</Badge>}
                         </span>
-                        <Badge variant={rule.enabled ? "success" : "secondary"}>
-                          {rule.enabled ? t("common.enabled") : t("common.disabled")}
-                        </Badge>
-                        {review && <Badge variant="warning">{t("action.review.badge")}</Badge>}
-                      </span>
-                      <span className="text-xs text-kumo-subtle">
-                        {t("overview.ruleMeta", { proto: rule.proto.toUpperCase(), port: rule.local_port })}
-                        {" · "}
-                        <span data-raw-value="true">{dnatSummary(rule, t)}</span>
-                        {" · "}
-                        {t("rules.actionCount", { n: rule.actions.length })}
-                      </span>
+                        <span className="text-xs text-kumo-subtle">
+                          {t("overview.ruleMeta", { proto: rule.proto.toUpperCase(), port: rule.local_port })}
+                          {" · "}
+                          <span data-raw-value="true">{dnatSummary(rule, t)}</span>
+                          {" · "}
+                          {t("rules.stepCount", { n: rule.steps.length })}
+                        </span>
+                      </div>
+                    </div>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <Button
+                        size="sm"
+                        variant="secondary"
+                        aria-expanded={flowOpen}
+                        onClick={() =>
+                          setFlows((f) => {
+                            const next = new Set(f);
+                            if (flowOpen) next.delete(key);
+                            else next.add(key);
+                            return next;
+                          })
+                        }
+                      >
+                        {t("rules.flow")}
+                      </Button>
+                      <Button size="sm" variant="secondary" onClick={() => setEditing(rule)}>
+                        {t("common.edit")}
+                      </Button>
+                      <Button
+                        size="sm"
+                        variant="secondary"
+                        onClick={(e) => setDeleteTarget({ rule, anchor: e.currentTarget })}
+                      >
+                        {t("common.delete")}
+                      </Button>
                     </div>
                   </div>
-                  <div className="flex flex-wrap items-center gap-2">
-                    <Button size="sm" variant="secondary" onClick={() => setEditing(rule)}>
-                      {t("common.edit")}
-                    </Button>
-                    <Button
-                      size="sm"
-                      variant="secondary"
-                      onClick={(e) => setDeleteTarget({ rule, anchor: e.currentTarget })}
-                    >
-                      {t("common.delete")}
-                    </Button>
-                  </div>
+                  {flowOpen && <RuleFlow rule={rule} live={status?.rules.find((r) => r.id === rule.id) ?? null} />}
                 </li>
               );
             })}

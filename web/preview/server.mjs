@@ -17,7 +17,7 @@ const emptyAssets = new Map([
   ["/images/favicon.png", "image/png"],
 ]);
 
-const ASYNC_TARGETS = new Set(["test_action", "doctor", "nat_check", "ssh_trust", "import_lucky", "test_channel", "app_check", "plex_link"]);
+const ASYNC_TARGETS = new Set(["test_step", "doctor", "nat_check", "ssh_trust", "import_lucky", "test_channel", "app_check", "plex_link"]);
 const LAN_IP = "192.168.77.1";
 const PUBLIC_IP = "203.0.113.45";
 const DEFAULT_STUN = [
@@ -45,7 +45,7 @@ const TEMPLATE_VARS = {
 
 // Built-in global notification templates (the backend ships the same).
 const TEMPLATES = {
-  update: { title: "{{name}} {{headline}}", body: "公网地址：{{addr}}\n原地址：{{old_addr}}\n转发到：{{target}}\n中断时长：{{down_for}}\n{{note}}\n{{result}}" },
+  success: { title: "{{name}} {{headline}}", body: "公网地址：{{addr}}\n原地址：{{old_addr}}\n转发到：{{target}}\n中断时长：{{down_for}}\n{{note}}\n{{result}}" },
   failure: { title: "{{name}} 联动失败", body: "公网地址：{{addr}}\n{{result}}\n{{note}}" },
   down: { title: "{{name}} STUN 中断", body: "已中断 {{down_for}}\n上次的地址：{{addr}}\n错误：{{error}}" },
   up: { title: "{{name}} STUN 已恢复", body: "公网地址：{{addr}}\n中断时长：{{down_for}}" },
@@ -53,9 +53,8 @@ const TEMPLATES = {
 const APP_INTERVAL = { qbittorrent: 600, plex: 600, downloadstation: 1800 };
 const emptyTemplates = () => Object.fromEntries(Object.keys(TEMPLATES).map((k) => [k, { title: "", body: "" }]));
 
-const action = (fields) => ({
+const step = (fields) => ({
   enabled: true,
-  port_sync: false,
   stop_on_failure: false,
   retries: 2,
   timeout: 20,
@@ -65,11 +64,11 @@ const action = (fields) => ({
 
 function sampleConfig() {
   return {
-    schema: 1,
+    schema: 2,
     general: { wan_interface: "", stun_servers: [...DEFAULT_STUN], keepalive_hosts: [...DEFAULT_KEEPALIVE], validate: true },
     notify: {
       channels: ["bark"],
-      update: true, failure: true, down: true, up: true,
+      failure: true, down: true, up: true,
       down_after: 300,
       templates: { ...emptyTemplates(), failure: { title: "", body: "公网地址：{{addr}}\n{{result}}\n{{note}}\n请检查 NAS" } },
     },
@@ -87,34 +86,34 @@ function sampleConfig() {
         id: "qb", name: "qBittorrent", enabled: true, proto: "tcp", local_port: 41001, interface: "",
         stun_servers: [], keepalive_hosts: [], keepalive_interval: 25, probe_interval: 300, timeout: 3, retry_interval: 10,
         dnat: { mode: "follow", host: "192.168.77.10", port: 0 },
-        note: "", notify: true,
-        actions: [
-          action({
-            id: "qb-port", name: "更新 qB 监听端口", type: "http", port_sync: true, method: "POST",
+        note: "", alerts: { mode: "global", channels: [] },
+        steps: [
+          step({
+            id: "qb-port", name: "更新 qB 监听端口", type: "http", stage: "sync", method: "POST",
             url: "http://192.168.77.10:8080/api/v2/app/setPreferences",
             headers: [{ name: "Cookie", value: "SID=preview", secret: true }],
             body: 'json={"listen_port":{{port}}}', expect: "",
           }),
-          action({ id: "notify", name: "", type: "notify", channel: "bark", when: "always", title: "", body: "" }),
+          step({ id: "notify", name: "", type: "notify", stage: "notify", channel: "", title: "", body: "" }),
         ],
       },
       {
         id: "plex", name: "Plex", enabled: true, proto: "tcp", local_port: 41002, interface: "",
         stun_servers: [], keepalive_hosts: [], keepalive_interval: 25, probe_interval: 300, timeout: 3, retry_interval: 10,
         dnat: { mode: "fixed", host: "192.168.77.20", port: 32400 },
-        note: "请手动更新 Ponte 外部端口", notify: true,
-        actions: [
-          action({ id: "sync", name: "同步 Plex 公开端口", type: "app", app: "plex", port_sync: true, stop_on_failure: true }),
-          action({ id: "gist", name: "发布到 Gist", type: "gist", gist_id: "0123456789abcdef", token: "preview-gist-token", file: "plex.txt", content: "{{addr}}", secret: "" }),
-          action({ id: "nas", name: "同步到 NAS", type: "ssh", host: "192.168.77.20", port: 22, user: "admin", command: "/usr/local/bin/plex-port {{port}}" }),
+        note: "请手动更新 Ponte 外部端口", alerts: { mode: "custom", channels: ["tg"] },
+        steps: [
+          step({ id: "publish", name: "同步 Plex 公开端口", type: "app", stage: "publish", app: "plex", stop_on_failure: true }),
+          step({ id: "gist", name: "发布到 Gist", type: "gist", stage: "publish", gist_id: "0123456789abcdef", token: "preview-gist-token", file: "plex.txt", content: "{{addr}}", secret: "" }),
+          step({ id: "nas", name: "同步到 NAS", type: "ssh", stage: "publish", host: "192.168.77.20", port: 22, user: "admin", command: "/usr/local/bin/plex-port {{port}}" }),
         ],
       },
       {
         id: "game", name: "游戏主机", enabled: false, proto: "udp", local_port: 41005, interface: "",
         stun_servers: [], keepalive_hosts: [], keepalive_interval: 25, probe_interval: 300, timeout: 3, retry_interval: 10,
         dnat: { mode: "follow", host: "192.168.77.30", port: 0 },
-        note: "", notify: false,
-        actions: [],
+        note: "", alerts: { mode: "off", channels: [] },
+        steps: [],
       },
     ],
   };
@@ -138,8 +137,8 @@ function secretSlots(cfg) {
     for (const field of appFields[app.type]) out.push([`apps/${app.id}/${field}`, app, field]);
   }
   for (const rule of cfg.rules) {
-    for (const a of rule.actions) {
-      const base = `rules/${rule.id}/actions/${a.id}`;
+    for (const a of rule.steps) {
+      const base = `rules/${rule.id}/steps/${a.id}`;
       if (a.type === "gist") out.push([`${base}/token`, a, "token"], [`${base}/secret`, a, "secret"]);
       if (a.type === "http") for (const h of a.headers) if (h.secret) out.push([`${base}/headers/${h.name}`, h, "value"]);
     }
@@ -220,7 +219,7 @@ export function validate(cfg) {
       tpl(`${p}.${i}.value`, h.value, "text");
     });
 
-  if (cfg.schema !== 1) push("schema", "unsupported_schema");
+  if (cfg.schema !== 2) push("schema", "unsupported_schema");
   const g = cfg.general;
   if (g.wan_interface && !validIfname(g.wan_interface)) push("general.wan_interface", "invalid_interface");
   if (g.stun_servers.length === 0) push("general.stun_servers", "required");
@@ -302,18 +301,24 @@ export function validate(cfg) {
       if (!validLanIpv4(rule.dnat.host)) push(`${p}.dnat.host`, "invalid_lan_ip");
       if (rule.dnat.mode === "fixed" && !rule.dnat.port) push(`${p}.dnat.port`, "invalid_port");
     }
-    const actionIds = new Set();
-    rule.actions.forEach((a, j) => {
-      const ap = `${p}.actions.${j}`;
+    if (rule.alerts.mode === "custom") {
+      if (rule.alerts.channels.length === 0) push(`${p}.alerts.channels`, "required");
+      rule.alerts.channels.forEach((c, k) => cfg.channels.some((ch) => ch.id === c) || push(`${p}.alerts.channels.${k}`, "unknown_channel"));
+    }
+    const stepIds = new Set();
+    rule.steps.forEach((a, j) => {
+      const ap = `${p}.steps.${j}`;
       if (!validId(a.id)) push(`${ap}.id`, "invalid_id");
-      else if (actionIds.has(a.id)) push(`${ap}.id`, "duplicate_id");
-      actionIds.add(a.id);
+      else if (stepIds.has(a.id)) push(`${ap}.id`, "duplicate_id");
+      stepIds.add(a.id);
       if (!validName(a.name)) push(`${ap}.name`, "invalid_name");
       if (a.retries > 5) push(`${ap}.retries`, "out_of_range");
       if (!(a.timeout >= 1 && a.timeout <= 300)) push(`${ap}.timeout`, "out_of_range");
-      if (a.port_sync && a.type === "notify") push(`${ap}.port_sync`, "invalid_value");
+      if (!stageOk(a, cfg)) push(`${ap}.stage`, "invalid_stage");
       if (a.type === "notify") {
-        if (!cfg.channels.some((c) => c.id === a.channel)) push(`${ap}.channel`, "unknown_channel");
+        if (!a.channel) {
+          if (cfg.notify.channels.length === 0) push(`${ap}.channel`, "no_default_channel");
+        } else if (!cfg.channels.some((c) => c.id === a.channel)) push(`${ap}.channel`, "unknown_channel");
         tpl(`${ap}.title`, a.title, "notify");
         tpl(`${ap}.body`, a.body, "notify");
       } else if (a.type === "http") {
@@ -341,7 +346,6 @@ export function validate(cfg) {
         else {
           const want = app.type === "plex" ? "fixed" : "follow";
           if (rule.dnat.mode !== want) push(`${p}.dnat.mode`, "app_mode");
-          if (want === "follow" && !a.port_sync) push(`${ap}.port_sync`, "port_sync_required");
           if (rule.enabled && a.enabled) {
             if (appUser.has(app.id) && appUser.get(app.id) !== rule.id) push(`${ap}.app`, "app_in_use");
             appUser.set(app.id, rule.id);
@@ -354,6 +358,17 @@ export function validate(cfg) {
     });
   });
   return issues;
+}
+
+/** Built-in steps have a fixed stage; custom steps are sync or publish. */
+function stageOk(a, cfg) {
+  if (a.type === "notify") return a.stage === "notify";
+  if (a.type === "gist") return a.stage === "publish";
+  if (a.type === "app") {
+    const app = cfg.apps.find((x) => x.id === a.app);
+    return !app || a.stage === (app.type === "plex" ? "publish" : "sync");
+  }
+  return a.stage === "sync" || a.stage === "publish";
 }
 
 // ---- server ---------------------------------------------------------------
@@ -415,28 +430,38 @@ export function createPreviewServer({
     const time = nowSec() - (kind === "mapped" ? 2 * 3600 : 0);
     const history = [...(mappings.get(rule.id)?.history ?? []), { addr, time }].slice(-5);
     mappings.set(rule.id, { addr, since: time, history });
-    const dnat = dnatTarget(rule, addr);
     const record = {
       time,
       kind,
       addr,
       old,
       ok: true,
-      dnat,
-      actions: rule.actions.filter((a) => a.enabled && !a.review).map((a, i) => ({
+      steps: stepResults(rule, addr),
+      finished: time + 1,
+      notice: "",
+    };
+    events.set(rule.id, [record, ...(events.get(rule.id) ?? [])].slice(0, 20));
+  }
+
+  // Results in stage order, the DNAT switch between sync and publish (pipeline.rs).
+  function stepResults(rule, addr) {
+    const port = addr.split(":")[1];
+    const ran = (stage) =>
+      rule.steps.filter((a) => a.stage === stage).map((a, i) => ({
         id: a.id,
         name: a.name,
         type: a.type,
-        status: "ok",
-        message: a.type === "http" ? "HTTP 200" : a.type === "notify" ? "已发送" : a.type === "app" ? `端口已改为 ${port}` : "完成",
-        attempts: 1,
-        ms: 180 + i * 140,
+        stage,
+        status: a.review || !a.enabled ? "skipped" : "ok",
+        message: a.review ? "导入的步骤需要确认后才会执行" : !a.enabled ? "已停用" : a.type === "http" ? "HTTP 200" : a.type === "notify" ? "已发送" : a.type === "app" ? `端口已改为 ${port}` : "完成",
+        attempts: a.review || !a.enabled ? 0 : 1,
+        ms: a.review || !a.enabled ? 0 : 180 + i * 140,
         class: "",
-      })),
-      finished: time + 1,
-      notice: rule.notify && config.notify.channels.length > 0 ? "已通知" : "",
-    };
-    events.set(rule.id, [record, ...(events.get(rule.id) ?? [])].slice(0, 20));
+      }));
+    const dnat = rule.dnat.mode === "follow"
+      ? [{ id: "dnat", name: "DNAT", type: "dnat", stage: "dnat", status: "ok", message: `→ ${dnatTarget(rule, addr)}`, attempts: 1, ms: 40, class: "" }]
+      : [];
+    return [...ran("sync"), ...dnat, ...ran("publish"), ...ran("notify")];
   }
 
   function dnatTarget(rule, addr) {
@@ -453,8 +478,12 @@ export function createPreviewServer({
   {
     const time = nowSec() - 3 * 3600;
     events.set("plex", [...(events.get("plex") ?? []), {
-      time, kind: "retry", addr: `${PUBLIC_IP}:41004`, old: null, ok: false, dnat: null,
-      actions: [{ id: "sync", name: "同步 Plex 公开端口", type: "app", status: "failed", message: "连接 192.168.77.20:32400 超时", attempts: 3, ms: 15020, class: "offline" }],
+      time, kind: "retry", addr: `${PUBLIC_IP}:41004`, old: null, ok: false,
+      steps: [
+        { id: "publish", name: "同步 Plex 公开端口", type: "app", stage: "publish", status: "failed", message: "连接 192.168.77.20:32400 超时", attempts: 3, ms: 15020, class: "offline" },
+        { id: "gist", name: "发布到 Gist", type: "gist", stage: "publish", status: "skipped", message: "前面的步骤失败，已停止", attempts: 0, ms: 0, class: "" },
+        { id: "nas", name: "同步到 NAS", type: "ssh", stage: "publish", status: "skipped", message: "前面的步骤失败，已停止", attempts: 0, ms: 0, class: "" },
+      ],
       finished: time + 16,
       notice: "离线类失败，重试仍失败才通知",
     }]);
@@ -489,7 +518,7 @@ export function createPreviewServer({
   }
 
   function appPort(app) {
-    const rule = config.rules.find((r) => r.actions.some((a) => a.type === "app" && a.app === app.id));
+    const rule = config.rules.find((r) => r.steps.some((a) => a.type === "app" && a.app === app.id));
     if (app.type === "plex" && rule?.dnat.mode === "fixed") {
       const m = mappings.get(rule.id);
       return m ? Number(m.addr.split(":")[1]) : null;
@@ -680,18 +709,17 @@ export function createPreviewServer({
       return { lines: logLines().slice(-n) };
     },
     events: (input) => ({ events: events.get(input?.rule) ?? [] }),
-    test_action: (input) => {
+    test_step: (input) => {
       const rule = findRule(input?.rule);
-      const a = rule.actions.find((x) => x.id === input?.action);
-      if (!a) throw new BackendError(`动作 ${input?.action} 不存在`);
+      const a = rule.steps.find((x) => x.id === input?.step);
+      if (!a) throw new BackendError(`步骤 ${input?.step} 不存在`);
       if (!mappings.has(rule.id)) throw new BackendError("规则还没有公网映射");
-      if (a.review) return { id: a.id, name: a.name, type: a.type, status: "skipped", message: "动作待审核", attempts: 0, ms: 0 };
-      if (a.type === "ssh" && !pubkey) {
-        return { id: a.id, name: a.name, type: a.type, status: "failed", message: "没有 SSH 密钥", attempts: 1, ms: 3 };
-      }
+      const head = { id: a.id, name: a.name, type: a.type, stage: a.stage };
+      if (a.review) return { ...head, status: "skipped", message: "导入的步骤需要确认后才会执行", attempts: 0, ms: 0 };
+      if (a.type === "ssh" && !pubkey) return { ...head, status: "failed", message: "没有 SSH 密钥", attempts: 1, ms: 3 };
       const port = mappings.get(rule.id).addr.split(":")[1];
       const message = { notify: "已发送", http: "HTTP 200", gist: "已更新 Gist", ssh: "退出码 0", script: "退出码 0", app: `端口已是 ${port}` }[a.type];
-      return { id: a.id, name: a.name, type: a.type, status: "ok", message, attempts: 1, ms: 412 };
+      return { ...head, status: "ok", message, attempts: 1, ms: 412 };
     },
     test_channel: (input) => {
       const ch = config.channels.find((c) => c.id === input?.channel);
@@ -775,9 +803,9 @@ export function createPreviewServer({
         id, name: "NAS 网页（Lucky）", enabled: false, proto: "tcp", local_port: 41003, interface: "",
         stun_servers: [], keepalive_hosts: [], keepalive_interval: 25, probe_interval: 300, timeout: 3, retry_interval: 10,
         dnat: { mode: "follow", host: "192.168.77.20", port: 0 },
-        note: "", notify: true,
-        actions: [
-          action({ id: "hook", name: "Lucky 回调脚本", type: "script", enabled: false, review: true, script: 'echo "$PUBLIC_ADDR" > /tmp/nas-addr\n' }),
+        note: "", alerts: { mode: "global", channels: [] },
+        steps: [
+          step({ id: "hook", name: "Lucky 回调脚本", type: "script", stage: "publish", enabled: false, review: true, script: 'echo "$PUBLIC_ADDR" > /tmp/nas-addr\n' }),
         ],
       });
       return { imported: [id], skipped: [{ name: "IPv6 测试", reason: "不支持 IPv6 规则" }] };
@@ -804,7 +832,7 @@ export function createPreviewServer({
       out.push(`${stamp(s++)} [${rule.id}] 本地 ${rule.proto} ${rule.local_port} 映射到 ${m.addr}`);
       const target = dnatTarget(rule, m.addr);
       if (target) out.push(`${stamp(s++)} [${rule.id}] DNAT → ${target}`);
-      for (const a of rule.actions) if (a.enabled && !a.review) out.push(`${stamp(s++)} [${rule.id}] 动作 ${a.id} 成功`);
+      for (const a of rule.steps) if (a.enabled && !a.review) out.push(`${stamp(s++)} [${rule.id}] 步骤 ${a.id} 成功`);
     }
     for (let i = 0; i < 30; i++) out.push(`${stamp(60 + i * 300)} 自检：DNAT 链完整，FORWARD 接受`);
     return out;

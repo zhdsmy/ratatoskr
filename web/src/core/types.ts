@@ -5,7 +5,9 @@ export type UiLang = "zh-CN" | "en";
 export type UiMode = "dark" | "light" | "system";
 export type Proto = "tcp" | "udp";
 export type DnatMode = "none" | "fixed" | "follow";
-export type When = "always" | "success" | "failure";
+/** Stages a step can be in; DNAT is the system step between sync and publish. */
+export type Stage = "sync" | "publish" | "notify";
+export const STAGES: Stage[] = ["sync", "publish", "notify"];
 
 // Page-only bookkeeping lives in keys starting with `$`; stripMeta() drops them
 // before a save. `$key` is a stable React key, `$orig` the ID (or header name)
@@ -29,26 +31,39 @@ export type ChannelKind =
 export type Channel = Meta & { id: string; name: string } & ChannelKind;
 export type ChannelType = ChannelKind["type"];
 
-export type ActionKind =
-  | { type: "notify"; channel: string; when: When; title: string; body: string }
+export type StepKind =
+  /** `channel` empty: the default channels; empty title/body: the success template. */
+  | { type: "notify"; channel: string; title: string; body: string }
   | { type: "http"; method: string; url: string; headers: Header[]; body: string; expect: string }
   | { type: "gist"; gist_id: string; token: string; file: string; content: string; secret: string }
   | { type: "ssh"; host: string; port: number; user: string; command: string }
   | { type: "script"; script: string }
   | { type: "app"; app: string };
 
-export type ActionType = ActionKind["type"];
+export type StepType = StepKind["type"];
+/** Custom steps: the user picks one of these and a stage. */
+export type CustomType = "http" | "ssh" | "script";
+export const CUSTOM_TYPES: CustomType[] = ["http", "ssh", "script"];
 
-export type Action = Meta & {
+export type Step = Meta & {
   id: string;
   name: string;
   enabled: boolean;
-  port_sync: boolean;
+  stage: Stage;
   stop_on_failure: boolean;
   retries: number;
   timeout: number;
   review: boolean;
-} & ActionKind;
+} & StepKind;
+
+export type AlertMode = "global" | "custom" | "off";
+
+/** Who gets the rule's failure and STUN notifications. */
+export interface Alerts {
+  mode: AlertMode;
+  /** `custom` only. */
+  channels: string[];
+}
 
 export interface Dnat {
   mode: DnatMode;
@@ -71,9 +86,8 @@ export interface Rule extends Meta {
   retry_interval: number;
   dnat: Dnat;
   note: string;
-  /** False: this rule sends no global notifications. */
-  notify: boolean;
-  actions: Action[];
+  alerts: Alerts;
+  steps: Step[];
 }
 
 export interface General {
@@ -83,8 +97,9 @@ export interface General {
   validate: boolean;
 }
 
-export type NotifyEvent = "update" | "failure" | "down" | "up";
-export const NOTIFY_EVENTS: NotifyEvent[] = ["update", "failure", "down", "up"];
+/** `success`: the template of notify steps and of the recovery after a failure. */
+export type NotifyEvent = "success" | "failure" | "down" | "up";
+export const NOTIFY_EVENTS: NotifyEvent[] = ["success", "failure", "down", "up"];
 
 export interface Template {
   title: string;
@@ -92,8 +107,9 @@ export interface Template {
 }
 
 export interface Notify {
+  /** The default channels. */
   channels: string[];
-  update: boolean;
+  /** Failure and recovery. */
   failure: boolean;
   down: boolean;
   up: boolean;
@@ -167,10 +183,13 @@ export interface Mapping {
   time: number;
 }
 
-export interface ActionResult {
+export interface StepResult {
   id: string;
   name: string;
+  /** A step type, or `dnat` for the DNAT switch. */
   type: string;
+  /** `sync`, `dnat`, `publish`, `notify`. */
+  stage: string;
   /** `ok`, `failed`, `skipped`. */
   status: string;
   message: string;
@@ -187,8 +206,8 @@ export interface EventRecord {
   addr: string | null;
   old: string | null;
   ok: boolean;
-  dnat: string | null;
-  actions: ActionResult[];
+  /** In stage order; the DNAT switch is the step `dnat`. */
+  steps: StepResult[];
   finished: number;
   /** What the global notification did (Chinese); empty without one. */
   notice?: string;

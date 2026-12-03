@@ -40,7 +40,7 @@
 
 ## 2. 状态文件
 
-守护进程运行时维护 `/_temp/ratatoskr_status.json`，内容和 `status` 目标的 `data.status` 相同（`crates/ratatoskr-core/src/daemon.rs` 的 `Status`）。映射、DNAT、动作开始和结束、每 30 秒的自检都会刷新它。守护进程正常退出时删除它；进程崩溃时它会留下，所以页面每 30 秒和每次操作后调用一次 `status` 确认守护进程还在运行。
+守护进程运行时维护 `/_temp/ratatoskr_status.json`，内容和 `status` 目标的 `data.status` 相同（`crates/ratatoskr-core/src/daemon.rs` 的 `Status`）。映射、DNAT、流程开始和结束、每 30 秒的自检都会刷新它。守护进程正常退出时删除它；进程崩溃时它会留下，所以页面每 30 秒和每次操作后调用一次 `status` 确认守护进程还在运行。
 
 ## 3. 目标
 
@@ -56,7 +56,7 @@
 | `fw_apply` | s | 无 | `null` |
 | `logs` | s | `{"lines": n}`（默认 200，最多 2000） | `{"lines": [string]}` |
 | `events` | s | `{"rule": id}` | `{"events": [EventRecord]}`，最新的在前 |
-| `test_action` | a | `{"rule": id, "action": id}` | `ActionResult`，只试一次，用已保存的配置和当前映射 |
+| `test_step` | a | `{"rule": id, "step": id}` | `StepResult`，只试一次，用已保存的配置和当前映射。通知步骤的标题说明是「测试」 |
 | `doctor` | a | 无 | `[Check]` |
 | `nat_check` | a | `{"proto": "udp" \| "tcp", "port": n}`（0 表示随机端口） | `NatReport` |
 | `ssh_keygen` | s | `{"force": bool}` | `{"pubkey": string}` |
@@ -68,13 +68,13 @@
 | `plex_link` | a | `{"app": id}` | `{"linked": true}`；进度 `data` 是 `{"code", "url", "expires_in"}`，见下文 |
 | `ui` | s | `{"lang": "zh-CN" \| "en", "mode": "dark" \| "light" \| "system"}` | 同输入 |
 
-`probe`、`resync`、`fw_apply` 需要守护进程在运行，否则返回错误「守护进程未运行」。`test_action`、`test_channel`、`app_check`、`plex_link` 只读取已保存的配置：页面在测试或关联前先保存。
+`probe`、`resync`、`fw_apply` 需要守护进程在运行，否则返回错误「守护进程未运行」。`test_step`、`test_channel`、`app_check`、`plex_link` 只读取已保存的配置：页面在测试或关联前先保存。
 
 ### `save`
 
 `restarted` 列出这次保存启动的 STUN 会话，包括设置变了的、刚启用的和新规则：`{"id": 规则 id, "session": n, "saved": "1.2.3.4:5678" | null}`。`saved` 是保存前已存的映射，没有时为 `null`。`reloaded` 不是 `true` 时它是空数组。
 
-状态里每条规则的 `session` 是当前会话的编号，每次启动会话都会变大，没有会话时为 0。页面等到某条规则的 `session` 不小于回复里的值、`phase` 是 `mapped` 时，比较 `mapped` 和 `saved`：相同表示公网地址没变，不执行动作，也不推送；不同表示守护进程会执行动作，并按通知设置推送。
+状态里每条规则的 `session` 是当前会话的编号，每次启动会话都会变大，没有会话时为 0。页面等到某条规则的 `session` 不小于回复里的值、`phase` 是 `mapped` 时，比较 `mapped` 和 `saved`：相同表示公网地址没变，不执行流程，也不推送；不同表示守护进程会执行规则的流程。
 
 页面判断哪些已保存的规则会重启时，按 `daemon.rs` 的 `SessionKey` 比较；`web/src/core/config.ts` 的 `sessionKey` 是它的副本，两边要一起改。
 
@@ -83,7 +83,7 @@
 ```json
 {
   "config": Config,              // 秘密字段已清空
-  "secrets": ["channels/bark/key", "rules/qb/actions/gist/token", "…"],
+  "secrets": ["channels/bark/key", "rules/qb/steps/gist/token", "…"],
   "enabled": true,
   "running": true,
   "version": "0.1.0",
@@ -94,7 +94,7 @@
   "defaults": {
     "stun_servers": [...],
     "keepalive_hosts": [...],
-    "templates": {"update": {"title", "body"}, "failure": {…}, "down": {…}, "up": {…}},
+    "templates": {"success": {"title", "body"}, "failure": {…}, "down": {…}, "up": {…}},
     "app_interval": {"qbittorrent": 600, "plex": 600, "downloadstation": 1800}
   },
   "template_vars": {"notify": [...], "url": [...], "text": [...], "gist": [...], "shell": [...]}
@@ -112,48 +112,49 @@
 - `channels/<渠道 id>/key`（Bark）、`channels/<id>/token`（Telegram）、`channels/<id>/url`（Webhook）
 - `channels/<id>/headers/<头名称>`，只限 `secret: true` 的头
 - `apps/<连接 id>/api_key`、`apps/<连接 id>/password`（qBittorrent）；`apps/<连接 id>/password`（Download Station）；`apps/<连接 id>/token`、`apps/<连接 id>/device_key`（Plex）
-- `rules/<规则 id>/actions/<动作 id>/token`、`rules/<规则 id>/actions/<动作 id>/secret`（Gist）
-- `rules/<规则 id>/actions/<动作 id>/headers/<头名称>`（HTTP 动作里 `secret: true` 的头）
+- `rules/<规则 id>/steps/<步骤 id>/token`、`rules/<规则 id>/steps/<步骤 id>/secret`（Gist）
+- `rules/<规则 id>/steps/<步骤 id>/headers/<头名称>`（HTTP 步骤里 `secret: true` 的头）
 
 页面收到的配置里这些值是空字符串。`secrets` 列出已经保存了值的路径。页面规则：
 
 - 已保存的秘密字段显示为空的密码框，占位文字写「已保存，留空则不变」。
 - 用户输入新值就提交新值。留空提交时，后端保留旧值。
 - 用户点「清除」时，把路径加入 `clear`，并提交空值。
-- 改了渠道 id、连接 id、规则 id、动作 id 或头名称后，路径变了，旧值不会跟过去：页面提示需要重新输入。
+- 改了渠道 id、连接 id、规则 id、步骤 id 或头名称后，路径变了，旧值不会跟过去：页面提示需要重新输入。
 
 ## 5. 校验结果
 
 `Issue` 是 `{"path": "rules.0.local_port", "code": "invalid_port"}`。路径用 `.` 分隔，数组用下标。代码：
 
-`unsupported_schema` `required` `invalid_id` `duplicate_id` `duplicate_port` `invalid_name` `invalid_port` `invalid_interface` `invalid_server` `invalid_url` `invalid_lan_ip` `invalid_value` `invalid_template` `out_of_range` `too_long` `too_many` `unknown_channel` `unknown_app` `app_mode` `app_in_use` `port_sync_required`
+`unsupported_schema` `required` `invalid_id` `duplicate_id` `duplicate_port` `invalid_name` `invalid_port` `invalid_interface` `invalid_server` `invalid_url` `invalid_lan_ip` `invalid_value` `invalid_template` `out_of_range` `too_long` `too_many` `unknown_channel` `unknown_app` `app_mode` `app_in_use` `invalid_stage` `no_default_channel`
 
-- `unknown_app`：`app` 动作引用的连接不存在。
+- `unknown_app`：`app` 步骤引用的连接不存在。
 - `app_mode`：规则的 DNAT 模式不适合这个连接（路径是 `rules.N.dnat.mode`）。监听类（qBittorrent、Download Station）要 `follow`，发布类（Plex）要 `fixed`。
-- `app_in_use`：这个连接已经被另一条启用的规则使用（路径是 `rules.N.actions.M.app`）。
-- `port_sync_required`：监听类连接的 `app` 动作必须打开「端口同步」。
+- `app_in_use`：这个连接已经被另一条启用的规则使用（路径是 `rules.N.steps.M.app`）。
+- `invalid_stage`：步骤不能放在这个阶段（路径是 `rules.N.steps.M.stage`），见 §9。
+- `no_default_channel`：通知步骤没有指定渠道，全局又没有默认渠道（路径是 `rules.N.steps.M.channel`）。
 
 页面在对应字段下显示翻译后的说明。找不到对应字段时，在保存按钮旁列出路径和说明。
 
 ## 6. 模板
 
-动作文本用 `{{name}}` 引用变量。各处可用的变量见 `load.template_vars`：
+步骤和通知的文本用 `{{name}}` 引用变量。各处可用的变量见 `load.template_vars`：
 
 - `notify`：通知标题和正文、Bark `copy`、Webhook 正文（Webhook 正文里的值按 JSON 字符串转义）。另有 `{{headline}}`（事件的一句话说明）、`{{note}}`（规则备注）、`{{down_for}}`（中断时长）、`{{error}}`（STUN 错误）。一行里的变量全部为空时，这一行不发送
-- `url`：HTTP 动作的 URL，值会做百分号编码
+- `url`：HTTP 步骤的 URL，值会做百分号编码
 - `text`：请求体、头的值、Webhook 正文
-- `gist`：Gist 内容。变量同 `text`，另有 `{{secret}}`，取动作自己的秘密字段 `secret`（例如代理密码）。内容用了 `{{secret}}` 而 `secret` 没有值时，保存报 `required`
+- `gist`：Gist 内容。变量同 `text`，另有 `{{secret}}`，取步骤自己的秘密字段 `secret`（例如代理密码）。内容用了 `{{secret}}` 而 `secret` 没有值时，保存报 `required`
 - `shell`：SSH 命令，只含校验过的地址、端口和 ID
 
-`script` 动作不用模板，脚本从环境变量读取：`PUBLIC_IP` `PUBLIC_PORT` `PUBLIC_ADDR` `OLD_IP` `OLD_PORT` `RULE` `RULE_NAME` `PROTO` `LOCAL_PORT` `EVENT` `TARGET`。
+`script` 步骤不用模板，脚本从环境变量读取：`PUBLIC_IP` `PUBLIC_PORT` `PUBLIC_ADDR` `OLD_IP` `OLD_PORT` `RULE` `RULE_NAME` `PROTO` `LOCAL_PORT` `EVENT` `TARGET`。
 
 ## 7. 数据结构来源
 
 | 结构 | 文件 |
 |---|---|
-| `Config` `General` `Channel` `Rule` `Dnat` `Action` `Issue` | `crates/ratatoskr-core/src/config.rs` |
+| `Config` `General` `Channel` `Rule` `Dnat` `Alerts` `Step` `Issue` | `crates/ratatoskr-core/src/config.rs` |
 | `Status` `RuleStatus` `LiveRule` `FwStatus` | `crates/ratatoskr-core/src/daemon.rs` |
-| `EventRecord` `ActionResult` `Mapping` | `crates/ratatoskr-core/src/state.rs` |
+| `EventRecord` `StepResult` `Mapping` | `crates/ratatoskr-core/src/state.rs` |
 | `Check` `NatReport` | `crates/ratatoskr-core/src/diag.rs` |
 | 目标分发 | `crates/ratatoskrctl/src/rpc.rs` |
 | 桥接脚本 | `plugin/ratatoskr/scripts/ratatoskr_config.sh` |
@@ -166,10 +167,10 @@
 {
   "notify": {
     "channels": ["bark"],
-    "update": true, "failure": true, "down": true, "up": true,
+    "failure": true, "down": true, "up": true,
     "down_after": 300,
     "templates": {
-      "update": {"title": "", "body": ""},
+      "success": {"title": "", "body": ""},
       "failure": {"title": "", "body": ""},
       "down": {"title": "", "body": ""},
       "up": {"title": "", "body": ""}
@@ -184,14 +185,14 @@
   "rules": [{
     "…": "…",
     "note": "",
-    "notify": true,
-    "actions": [{"id": "sync", "name": "同步端口", "type": "app", "app": "qb", "port_sync": true, "stop_on_failure": true}]
+    "alerts": {"mode": "global", "channels": []},
+    "steps": [{"id": "sync", "name": "", "type": "app", "stage": "sync", "app": "qb", "stop_on_failure": true}]
   }]
 }
 ```
 
-- `notify.channels` 为空表示不发全局通知。`down_after` 是秒数，60 到 86400。模板为空时用 `load.defaults.templates`。
-- 规则 `notify: false` 表示这条规则不发全局通知。`note` 最多 200 个字符，不能含控制字符。
+- `notify.channels` 是默认渠道。为空时，不指定渠道的通知步骤保存报 `no_default_channel`，跟随全局的规则不发系统通知。`down_after` 是秒数，60 到 86400。模板为空时用 `load.defaults.templates`。`success` 是通知步骤和恢复通知的模板，没有开关。
+- 规则的 `alerts` 和 `steps` 见 §9。`note` 最多 200 个字符，不能含控制字符。
 - Bark `copy` 是模板，留空时为公网地址；`icon` 是图标 URL，可以留空。
 - 连接 `url` 只写协议、主机和端口。`interval` 是对账间隔（秒），0 表示关闭，否则 60 到 86400。
 - qBittorrent：`api_key` 非空时用 `Authorization: Bearer` 访问，不登录，`username` 和 `password` 不用（需要 qBittorrent 5.2 或更高版本）。`api_key` 为空时，有 `username` 就登录，没有就按白名单方式访问。
@@ -215,9 +216,9 @@
 
 `RuleStatus` 增加 `down_since`：STUN 连续失败的开始时间，0 表示没有中断。
 
-`EventRecord` 增加 `notice`：全局通知的处理结果（中文），例如「已通知」「同一失败已通知过」「离线类失败，重试仍失败才通知」，没有全局通知时为空。事件类型增加 `retry`（失败后的自动重试）和 `drift`（对账发现端口不一致）。
+`EventRecord` 增加 `notice`：系统通知的处理结果（中文），例如「已通知」「已并入通知步骤」「同一失败已通知过」「离线类失败，重试仍失败才通知」，没有系统通知时为空。事件类型增加 `retry`（失败后的自动重试）和 `drift`（对账发现端口不一致）。
 
-`ActionResult` 增加 `class`：失败分类，`offline`、`auth`、`mismatch`、`setup` 或空。
+`StepResult` 增加 `class`：失败分类，`offline`、`auth`、`mismatch`、`setup` 或空。
 
 ### `plex_link`
 
@@ -259,3 +260,34 @@
 | `manual_port` | `ok`；`off`（fail） |
 
 前一项失败时，后面依赖它的项是 `skip`。
+
+## 9. 流程（schema 2，0.4.0）
+
+设计见 PLAN §4.8。
+
+### 规则
+
+```json
+{
+  "alerts": {"mode": "global" | "custom" | "off", "channels": ["tg"]},
+  "steps": [
+    {"id": "sync", "name": "", "enabled": true, "stage": "sync", "stop_on_failure": true, "retries": 2, "timeout": 20, "review": false, "type": "app", "app": "qb"},
+    {"id": "notify", "name": "", "enabled": true, "stage": "notify", "stop_on_failure": false, "retries": 2, "timeout": 20, "review": false, "type": "notify", "channel": "", "title": "", "body": ""}
+  ]
+}
+```
+
+- `alerts` 决定这条规则的系统通知（联动失败和恢复、STUN 中断和恢复）发往哪里：`global` 用默认渠道，`custom` 用 `channels`（不能为空），`off` 不发。
+- `stage` 是 `sync`、`publish` 或 `notify`。`notify` 步骤只能在 `notify`；`gist` 只能在 `publish`；`app` 由连接决定，监听类在 `sync`，Plex 在 `publish`；`http`、`ssh`、`script` 在 `sync` 或 `publish`。不符合时报 `invalid_stage`。
+- 执行顺序：`sync` 阶段的步骤，DNAT 切换，`publish` 阶段，最后 `notify` 阶段。同一阶段内按数组顺序。DNAT 只在 `follow` 模式下切换，`sync` 阶段有失败时保持原目标。
+- `stop_on_failure` 为 true 的步骤失败后，跳过后面所有非通知步骤。
+- 通知步骤的 `channel` 为空表示默认渠道；`title`、`body` 为空时用 `success` 模板。通知步骤只在前面的步骤全部成功时发送，按自己的 `retries` 重试。
+- `review` 为 true 的步骤（从 Lucky 导入）不执行，直到页面确认后写回 false。
+
+### 升级
+
+守护进程启动时，在配置锁里把 schema 1 的配置转换成 schema 2，先把原文件复制为 `config.v1.json`（0600）。守护进程没有运行时，`save`、Plex 关联和 Lucky 导入在写入前做同样的转换和备份。转换规则见 PLAN §4.8「配置」。有损的地方写进日志。页面只提交 schema 2，旧页面提交 schema 1 时 `save` 报 `unsupported_schema`。
+
+### 事件
+
+`EventRecord.steps` 按执行顺序列出 `StepResult`，取代 `actions` 和 `dnat`。每个结果带 `stage`。DNAT 切换记成 `{"id": "dnat", "type": "dnat", "stage": "dnat"}`：成功时 `message` 是「→ 目标」，同步阶段没有全部成功时是 `skipped`。0.4.0 之前的事件只有 `actions`，读出来是没有 `stage` 的步骤结果。

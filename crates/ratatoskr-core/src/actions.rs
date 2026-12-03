@@ -1,6 +1,7 @@
-//! Actions run when a mapping changes: notifications, HTTP calls, gist
-//! updates, SSH commands, local scripts and app port syncs. Each attempt returns a short
-//! message; every message is scrubbed of stored secrets before it is kept.
+//! The steps a mapping event runs: notifications, HTTP calls, gist updates,
+//! SSH commands, local scripts and app port syncs. Each attempt returns a
+//! short message; every message is scrubbed of stored secrets before it is
+//! kept.
 
 use std::net::SocketAddrV4;
 use std::time::{Duration, Instant};
@@ -10,9 +11,10 @@ use serde_json::json;
 use ratatoskr_sys::{Cmd, Runner};
 
 use crate::apps::{Class, Failure};
-use crate::config::{Action, ActionKind, ChannelKind, Config, Header, Proto, When};
+use crate::config::{ChannelKind, Config, Header, Proto, Step, StepKind};
+use crate::notice::{self, Kind};
 use crate::paths::Paths;
-use crate::state::ActionResult;
+use crate::state::StepResult;
 use crate::template::{self, Context, Vars};
 
 const BODY_LIMIT: u64 = 64 * 1024;
@@ -189,7 +191,7 @@ impl Http {
     }
 }
 
-/// Runs actions for one rule.
+/// Runs the steps of one rule.
 pub struct Exec<'a> {
     pub http: &'a Http,
     pub runner: &'a dyn Runner,
@@ -201,109 +203,116 @@ pub struct Exec<'a> {
 }
 
 impl Exec<'_> {
-    /// Does this action reach an HTTPS endpoint (and so need a set clock)?
+    /// Does this step reach an HTTPS endpoint (and so need a set clock)?
     #[must_use]
-    pub fn needs_clock(&self, action: &Action) -> bool {
-        match &action.kind {
-            ActionKind::Gist { .. } => true,
-            ActionKind::Http { url, .. } => url.starts_with("https://"),
-            ActionKind::Notify { channel, .. } => self.cfg.channel(channel).is_some_and(|c| match &c.kind {
-                ChannelKind::Bark { server, .. } => server.starts_with("https://"),
-                ChannelKind::Telegram { api, .. } => api.starts_with("https://"),
-                ChannelKind::Webhook { url, .. } => url.starts_with("https://"),
+    pub fn needs_clock(&self, step: &Step) -> bool {
+        match &step.kind {
+            StepKind::Gist { .. } => true,
+            StepKind::Http { url, .. } => url.starts_with("https://"),
+            StepKind::Notify { .. } => step.channels(self.cfg).iter().any(|id| {
+                self.cfg.channel(id).is_some_and(|c| match &c.kind {
+                    ChannelKind::Bark { server, .. } => server.starts_with("https://"),
+                    ChannelKind::Telegram { api, .. } => api.starts_with("https://"),
+                    ChannelKind::Webhook { url, .. } => url.starts_with("https://"),
+                })
             }),
-            ActionKind::App { app } => self.cfg.app(app).is_some_and(|a| a.kind.needs_clock()),
-            ActionKind::Ssh { .. } | ActionKind::Script { .. } => false,
+            StepKind::App { app } => self.cfg.app(app).is_some_and(|a| a.kind.needs_clock()),
+            StepKind::Ssh { .. } | StepKind::Script { .. } => false,
         }
     }
 
-    /// Runs `action` with its retries. `stop` ends the retry waits early.
-    pub fn run(&self, action: &Action, ev: &Event, outcome: Option<&Outcome>, stop: &dyn Fn() -> bool) -> ActionResult {
+    /// Runs `step` with its retries. `vars` are the notification variables
+    /// for a notify step (default: the event's). `stop` ends the retry
+    /// waits early.
+    pub fn run(&self, step: &Step, ev: &Event, vars: Option<&Vars>, stop: &dyn Fn() -> bool) -> StepResult {
         let started = Instant::now();
-        let mut result = ActionResult {
-            id: action.id.clone(),
-            name: action.name.clone(),
-            kind: action.kind.type_name().to_owned(),
-            ..ActionResult::default()
+        let mut result = StepResult {
+            id: step.id.clone(),
+            name: step.name.clone(),
+            kind: step.kind.type_name().to_owned(),
+            stage: step.stage.as_str().to_owned(),
+            ..StepResult::default()
         };
-        let tries = action.retries.min(5) + 1;
-        for attempt in 0..tries {
-            if attempt > 0 {
-                let wait =
-                    Duration::from_secs(BACKOFF[usize::try_from(attempt - 1).unwrap_or(0).min(BACKOFF.len() - 1)]);
-                let until = Instant::now() + wait;
-                while Instant::now() < until {
-                    if stop() {
-                        result.status = "failed".into();
-                        result.message = format!("{}（已中止）", result.message);
-                        return finish(result, started);
-                    }
-                    std::thread::sleep(Duration::from_millis(200));
-                }
+        let done = if let StepKind::Notify { title, body, .. } = &step.kind {
+            let vars = vars.cloned().unwrap_or_else(|| ev.vars());
+            let msg = notice::message_with(self.cfg, Kind::Success, ev, vars, (title, body));
+            self.notify(step, &msg, stop, &mut result)
+        } else {
+            retry(step.retries.min(5) + 1, stop, &mut result.attempts, || {
+                self.once(step, ev)
+            })
+        };
+        match done {
+            Ok(msg) => {
+                result.status = "ok".into();
+                result.message = crate::config::scrub(&msg, &self.secrets);
             }
-            result.attempts = attempt + 1;
-            match self.once(action, ev, outcome) {
-                Ok(msg) => {
-                    result.status = "ok".into();
-                    result.class.clear();
-                    result.message = crate::config::scrub(&msg, &self.secrets);
-                    return finish(result, started);
-                }
-                Err(f) => {
-                    result.status = "failed".into();
-                    result.class = f.class.as_str().to_owned();
-                    result.message = crate::config::scrub(&f.message, &self.secrets);
-                    if f.class.final_now() {
-                        break;
-                    }
-                }
+            Err(f) => {
+                result.status = "failed".into();
+                result.class = f.class.as_str().to_owned();
+                result.message = crate::config::scrub(&f.message, &self.secrets);
             }
         }
         finish(result, started)
     }
 
-    /// One attempt.
+    /// Sends a notify step to each of its channels, each with its own
+    /// retries, so a retry never repeats a message a channel accepted.
+    /// Records the attempts and the channels reached in `result`.
+    fn notify(
+        &self,
+        step: &Step,
+        msg: &Message,
+        stop: &dyn Fn() -> bool,
+        result: &mut StepResult,
+    ) -> Result<String, Failure> {
+        let tries = step.retries.min(5) + 1;
+        let timeout = Duration::from_secs(u64::from(step.timeout.clamp(1, 300)));
+        let ids = step.channels(self.cfg);
+        if ids.is_empty() {
+            return Err("没有可用的通知渠道".into());
+        }
+        let (mut sent, mut failed) = (Vec::new(), Vec::new());
+        for id in ids {
+            let Some(ch) = self.cfg.channel(id) else {
+                failed.push(format!("{id}：渠道不存在"));
+                continue;
+            };
+            let name = if ch.name.is_empty() { &ch.id } else { &ch.name };
+            match retry(tries, stop, &mut result.attempts, || {
+                send(self.http, &ch.kind, msg, timeout).map_err(Failure::from)
+            }) {
+                Ok(_) => {
+                    sent.push(name.as_str());
+                    result.reached.push(ch.id.clone());
+                }
+                Err(f) => failed.push(format!("{name}：{}", f.message)),
+            }
+        }
+        if failed.is_empty() {
+            Ok(format!("已发送到 {}", sent.join("、")))
+        } else if !sent.is_empty() {
+            Err(format!("已发送到 {}；{}", sent.join("、"), failed.join("；")).into())
+        } else {
+            Err(failed.join("；").into())
+        }
+    }
+
+    /// One attempt of a step that is not a notification.
     ///
     /// # Errors
     /// A short reason, possibly containing secrets: callers scrub it.
-    pub fn once(&self, action: &Action, ev: &Event, outcome: Option<&Outcome>) -> Result<String, Failure> {
-        let mut vars = ev.vars();
-        if let Some(o) = outcome {
-            vars.set("ok", if o.ok { "true" } else { "false" })
-                .set("result", o.lines.join("\n"));
-        }
-        let timeout = Duration::from_secs(u64::from(action.timeout.clamp(1, 300)));
+    pub fn once(&self, step: &Step, ev: &Event) -> Result<String, Failure> {
+        let timeout = Duration::from_secs(u64::from(step.timeout.clamp(1, 300)));
         let at = Attempt {
             exec: self,
             ev,
-            vars,
+            vars: ev.vars(),
             timeout,
         };
-        match &action.kind {
-            ActionKind::Notify {
-                channel, title, body, ..
-            } => {
-                let ch = self.cfg.channel(channel).ok_or("通知渠道不存在")?;
-                let ok = outcome.is_none_or(|o| o.ok);
-                let title = if title.is_empty() {
-                    default_title(ev, ok)
-                } else {
-                    at.render(title, Context::Notify)
-                };
-                let body = if body.is_empty() {
-                    default_body(ev, outcome)
-                } else {
-                    at.render(body, Context::Notify)
-                };
-                let msg = Message {
-                    title,
-                    body,
-                    data: event_json(ev, ok),
-                    vars: at.vars.clone(),
-                };
-                Ok(send(self.http, &ch.kind, &msg, timeout)?)
-            }
-            ActionKind::Http {
+        match &step.kind {
+            StepKind::Notify { .. } => Err("通知步骤不单独执行".into()),
+            StepKind::Http {
                 method,
                 url,
                 headers,
@@ -316,21 +325,21 @@ impl Exec<'_> {
                 req.body = (!body.is_empty()).then_some(body);
                 Ok(check_reply(&self.http.send(&req)?, expect)?)
             }
-            ActionKind::Gist {
+            StepKind::Gist {
                 gist_id,
                 token,
                 file,
                 content,
                 secret,
             } => Ok(at.gist(gist_id, token, file, &at.render_gist(content, secret))?),
-            ActionKind::Ssh {
+            StepKind::Ssh {
                 host,
                 port,
                 user,
                 command,
             } => Ok(at.ssh(host, *port, user, &at.render(command, Context::Shell))?),
-            ActionKind::Script { script } => Ok(at.script(script)?),
-            ActionKind::App { app } => {
+            StepKind::Script { script } => Ok(at.script(script)?),
+            StepKind::App { app } => {
                 let conn = self.cfg.app(app).ok_or("应用连接不存在")?;
                 if ev.addr.port() == 0 {
                     return Err("还没有公网映射，不能同步端口".into());
@@ -575,7 +584,38 @@ fn done(out: &ratatoskr_sys::Output) -> Result<String, String> {
     Ok(line.to_owned())
 }
 
-fn finish(mut result: ActionResult, started: Instant) -> ActionResult {
+/// Runs `f` up to `tries` times with backoff between attempts; a failure
+/// whose class is final ends early. `stop` aborts a wait. Adds the attempts
+/// made to `attempts`.
+fn retry(
+    tries: u32,
+    stop: &dyn Fn() -> bool,
+    attempts: &mut u32,
+    mut f: impl FnMut() -> Result<String, Failure>,
+) -> Result<String, Failure> {
+    let mut last = Err(Failure::from("没有执行"));
+    for attempt in 0..tries {
+        if attempt > 0 {
+            let wait = Duration::from_secs(BACKOFF[usize::try_from(attempt - 1).unwrap_or(0).min(BACKOFF.len() - 1)]);
+            let until = Instant::now() + wait;
+            while Instant::now() < until {
+                if stop() {
+                    return last.map_err(|f| Failure::new(f.class, format!("{}（已中止）", f.message)));
+                }
+                std::thread::sleep(Duration::from_millis(200));
+            }
+        }
+        *attempts += 1;
+        last = f();
+        match &last {
+            Err(e) if !e.class.final_now() => {}
+            _ => return last,
+        }
+    }
+    last
+}
+
+fn finish(mut result: StepResult, started: Instant) -> StepResult {
     result.ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
     result.message = result.message.chars().take(300).collect();
     result
@@ -598,40 +638,6 @@ fn check_reply(reply: &Reply, expect: &str) -> Result<String, String> {
     Ok(format!("HTTP {}", reply.status))
 }
 
-/// Should a notification with `when` run for this outcome?
-#[must_use]
-pub fn notify_due(when: When, ok: bool) -> bool {
-    match when {
-        When::Always => true,
-        When::Success => ok,
-        When::Failure => !ok,
-    }
-}
-
-fn default_title(ev: &Event, ok: bool) -> String {
-    let what = match (ev.kind.as_str(), ok) {
-        ("test", _) => "测试通知",
-        (_, false) => "联动失败",
-        ("resync", true) => "已重新同步",
-        _ => "公网地址已更新",
-    };
-    format!("{} {what}", ev.name)
-}
-
-fn default_body(ev: &Event, outcome: Option<&Outcome>) -> String {
-    let mut lines = vec![format!("公网地址：{}（{}）", ev.addr, ev.proto.as_str().to_uppercase())];
-    if let Some(old) = ev.old.filter(|o| *o != ev.addr) {
-        lines.push(format!("原地址：{old}"));
-    }
-    if let Some(t) = ev.target {
-        lines.push(format!("转发到：{t}"));
-    }
-    if let Some(o) = outcome {
-        lines.extend(o.lines.iter().cloned());
-    }
-    lines.join("\n")
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -652,12 +658,12 @@ mod tests {
         }
     }
 
-    fn action(kind: ActionKind) -> Action {
-        Action {
+    fn action(kind: StepKind) -> Step {
+        Step {
             id: "a".into(),
             name: "A".into(),
             enabled: true,
-            port_sync: false,
+            stage: crate::config::Stage::Publish,
             stop_on_failure: false,
             retries: 0,
             timeout: 5,
@@ -680,7 +686,7 @@ mod tests {
             paused: vec![],
         };
         let ok = exec.run(
-            &action(ActionKind::Script {
+            &action(StepKind::Script {
                 script: "echo \"$PUBLIC_ADDR $OLD_PORT $RULE $HOME\"".into(),
             }),
             &event(),
@@ -690,7 +696,7 @@ mod tests {
         assert_eq!(ok.status, "ok");
         assert_eq!(ok.message, "203.0.113.5:40001 39000 qb /");
         let bad = exec.run(
-            &action(ActionKind::Script {
+            &action(StepKind::Script {
                 script: "echo s3cr3t >&2; exit 4".into(),
             }),
             &event(),
@@ -728,7 +734,7 @@ mod tests {
             secrets: vec![],
             paused: vec![],
         };
-        let kind = ActionKind::Ssh {
+        let kind = StepKind::Ssh {
             host: "192.168.77.8".into(),
             port: 2222,
             user: "root".into(),
@@ -745,19 +751,18 @@ mod tests {
     }
 
     #[test]
-    fn default_texts() {
-        let ev = event();
-        assert_eq!(default_title(&ev, true), "qBittorrent 公网地址已更新");
-        let o = Outcome {
-            ok: false,
-            lines: vec!["✗ A：HTTP 401".into()],
-        };
-        assert_eq!(
-            default_body(&ev, Some(&o)),
-            "公网地址：203.0.113.5:40001（TCP）\n原地址：203.0.113.5:39000\n转发到：192.168.77.8:40001\n✗ A：HTTP 401"
-        );
-        assert!(notify_due(When::Failure, false));
-        assert!(!notify_due(When::Success, false));
+    fn retries_stop_at_a_final_failure_and_count_attempts() {
+        use crate::apps::Class;
+        let mut attempts = 0;
+        let mut calls = 0;
+        let r = retry(3, &|| false, &mut attempts, || {
+            calls += 1;
+            Err(Failure::new(Class::Auth, "401"))
+        });
+        assert_eq!((r.is_err(), calls, attempts), (true, 1, 1));
+        let r = retry(3, &|| true, &mut attempts, || Err("down".into()));
+        assert_eq!(r.err().map(|f| f.message), Some("down（已中止）".into()));
+        assert_eq!(attempts, 2);
     }
 
     #[test]
@@ -790,7 +795,7 @@ mod tests {
             secrets: vec![],
             paused: vec![],
         };
-        let kind = ActionKind::Http {
+        let kind = StepKind::Http {
             method: "POST".into(),
             url: format!("http://127.0.0.1:{port}/set?port={{{{port}}}}&n={{{{name}}}}"),
             headers: vec![Header {

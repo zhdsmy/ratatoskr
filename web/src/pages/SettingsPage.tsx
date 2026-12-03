@@ -276,7 +276,7 @@ function SshCard() {
             placeholder="root@192.168.77.10"
             onChange={setTarget}
           />
-          <NumberField label={t("action.ssh.port")} value={port} onChange={(p) => setPort(Math.min(p, 65535))} />
+          <NumberField label={t("step.ssh.port")} value={port} onChange={(p) => setPort(Math.min(p, 65535))} />
           <div className="grid gap-1.5 @lg:pt-6.5">
             <Button
               variant="primary"

@@ -2,13 +2,14 @@
 
 [English](README.en.md)
 
-Ratatoskr 是 KoolCenter / Koolshare 软件中心的 STUN 内网穿透插件，适用于华硕梅林 386/388 改版固件（HND 平台，aarch64）。它在运营商 NAT 后面打出一个公网端口，保持映射不断开，并在公网端口变化时自动处理后续动作：
+Ratatoskr 是 KoolCenter / Koolshare 软件中心的 STUN 内网穿透插件，适用于华硕梅林 386/388 改版固件（HND 平台，aarch64）。它在运营商 NAT 后面打出一个公网端口，保持映射不断开，并在公网端口变化时按固定的阶段处理后续工作：同步 → DNAT → 发布 → 通知。
 
 - **路由器端口转发**：插件用自己的 iptables 链把公网映射转发到局域网设备，不写固件的端口转发表（`vts_rulelist`）。固件重建防火墙后自动恢复，不中断映射。
 - **应用连接**：内置 qBittorrent、Download Station、Plex 适配器。插件把公网端口写进应用设置，回读确认，并定期对账。每种连接都有设置引导和只读的「检查连接」。
-- **通知**：Bark、Telegram、通用 Webhook。在「通知」页设置一次，映射更新、联动失败、STUN 中断和恢复都按内置模板发送；同一个失败只通知一次。
-- **同步**：HTTP 回调、GitHub Gist、SSH 远程命令（固定主机密钥）、本地脚本。
-- **跟随公网端口**：DNAT 目标端口可以跟随公网端口。先执行「端口同步」动作（例如改下游应用的监听端口），全部成功后才切换转发。
+- **通知**：Bark、Telegram、通用 Webhook。流程里的通知步骤在前面全部成功时发出新地址。联动失败、STUN 中断和恢复由系统通知，每条规则可以跟随全局、指定渠道或关闭；同一个失败只通知一次。
+- **自定义步骤**：HTTP 回调、SSH 远程命令（固定主机密钥）、本地脚本，放在同步或发布阶段；GitHub Gist 放在发布阶段。
+- **跟随公网端口**：DNAT 目标端口可以跟随公网端口。同步阶段的步骤（例如改下游应用的监听端口）全部成功后才切换转发。
+- **流程图**：规则编辑器和规则列表按阶段画出每条规则的流程，并标出上次执行的结果。
 
 页面支持中文和英文、深色和浅色外观，还提供诊断（NAT 类型、端口冲突、防火墙链检查）和日志，并能从 Lucky 导入 STUN 规则。
 
@@ -32,8 +33,8 @@ sha256sum -c --ignore-missing SHA256SUMS
 ## 从 Lucky 迁移
 
 1. 在 Ratatoskr 页面选择「从 Lucky 导入」。可以填 Lucky 的地址和 OpenToken，也可以粘贴导出的 JSON。
-2. 导入的规则默认停用，因为它和 Lucky 会抢同一个本地端口。导入的规则使用插件检测到的 WAN 接口，不沿用 Lucky 指定的网卡（PPPoE 下 Lucky 常写 `eth0`，实际流量走 `ppp0`）。Lucky 的回调脚本转成「脚本」动作，`${ipAddr}` 换成 `${PUBLIC_ADDR}`，并标记为待审阅，确认后才会执行。
-3. 逐条停用 Lucky 里的规则，再启用 Ratatoskr 里对应的规则，核对公网映射、转发和动作结果。
+2. 导入的规则默认停用，因为它和 Lucky 会抢同一个本地端口。导入的规则使用插件检测到的 WAN 接口，不沿用 Lucky 指定的网卡（PPPoE 下 Lucky 常写 `eth0`，实际流量走 `ppp0`）。Lucky 的回调脚本转成发布阶段的「本地脚本」步骤，`${ipAddr}` 换成 `${PUBLIC_ADDR}`，并标记为待确认，确认后才会执行。
+3. 逐条停用 Lucky 里的规则，再启用 Ratatoskr 里对应的规则，核对公网映射、转发和步骤结果。
 
 ## 应用连接的权限
 
@@ -55,7 +56,7 @@ sha256sum -c --ignore-missing SHA256SUMS
 |---|---|
 | `ratatoskrctl status [--json]` | 守护进程和规则状态 |
 | `ratatoskrctl probe <规则>` | 立即重新探测 |
-| `ratatoskrctl resync <规则>` | 用当前映射重新执行动作 |
+| `ratatoskrctl resync <规则>` | 用当前映射重新执行流程 |
 | `ratatoskrctl doctor` | 检查路由器环境 |
 | `ratatoskrctl nat-check [tcp\|udp]` | 检测 NAT 类型 |
 | `ratatoskrctl logs [行数]` | 最近的日志 |
@@ -68,8 +69,9 @@ sha256sum -c --ignore-missing SHA256SUMS
 | 路径 | 内容 |
 |---|---|
 | `/koolshare/configs/ratatoskr/config.json` | 配置（0600，含密钥） |
+| `/koolshare/configs/ratatoskr/config.v1.json` | 升级到 0.4.0 时转换前的旧配置（0600） |
 | `/koolshare/configs/ratatoskr/state.json` | 最近映射、已确认的转发目标、事件历史、应用连接的暂停状态 |
-| `/koolshare/configs/ratatoskr/ssh/` | SSH 动作的密钥和 `known_hosts` |
+| `/koolshare/configs/ratatoskr/ssh/` | SSH 步骤的密钥和 `known_hosts` |
 | `/tmp/ratatoskr-run/` | 控制套接字、日志 |
 
 ## 开发

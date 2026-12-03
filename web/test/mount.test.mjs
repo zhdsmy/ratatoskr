@@ -18,7 +18,7 @@ test("bundle stays inside the size budget", async () => {
   const js = files.find((f) => /^ratatoskr-app\.[0-9a-f]{20}\.js$/.test(f));
   const css = files.find((f) => /^ratatoskr-app\.[0-9a-f]{20}\.css$/.test(f));
   assert.ok(js && css, "built assets exist");
-  assert.ok((await stat(new URL(js, dir))).size <= 800_000, "JS <= 800000 bytes");
+  assert.ok((await stat(new URL(js, dir))).size <= 850_000, "JS <= 850000 bytes");
   assert.ok((await stat(new URL(css, dir))).size <= 160_000, "CSS <= 160000 bytes");
 });
 
@@ -150,17 +150,19 @@ browserTest("Lucky import adds a disabled rule whose script needs review", async
 
   const row = page.getByRole("listitem").filter({ hasText: "NAS 网页（Lucky）" });
   await row.getByRole("button", { name: "编辑", exact: true }).click();
-  const action = page.getByRole("listitem").filter({ hasText: "Lucky 回调脚本" });
-  await action.getByText("待审阅", { exact: true }).waitFor();
-  assert.equal(await action.getByRole("button", { name: "测试", exact: true }).isDisabled(), true);
-  await action.getByRole("button", { name: "编辑", exact: true }).click();
-  await page.getByText("这个脚本从 Lucky 导入，尚未审阅").waitFor();
+  const step = page.locator("li[data-step]").filter({ hasText: "Lucky 回调脚本" });
+  await step.getByText("待确认", { exact: true }).waitFor();
+  assert.equal(await step.getByRole("button", { name: "测试", exact: true }).isDisabled(), true);
+  // The flow diagram shows the step in the publish stage, waiting for review.
+  await page.getByRole("list", { name: "NAS 网页（Lucky） 的流程" }).getByText("待确认", { exact: true }).waitFor();
+  await step.getByRole("button", { name: "编辑", exact: true }).click();
+  await page.getByText("这个脚本从 Lucky 导入，还没有确认").waitFor();
   await page.getByRole("button", { name: "确认并启用", exact: true }).click();
-  await page.getByText("待审阅", { exact: true }).waitFor({ state: "detached" });
-  assert.equal(await page.getByRole("switch", { name: "启用动作 Lucky 回调脚本" }).isChecked(), true);
+  await step.getByText("待确认", { exact: true }).waitFor({ state: "detached" });
+  assert.equal(await page.getByRole("switch", { name: "启用步骤 Lucky 回调脚本" }).isChecked(), true);
 });
 
-browserTest("testing an action with unsaved changes saves first", async (t) => {
+browserTest("testing a step with unsaved changes saves first", async (t) => {
   const { page, url } = await openPreview(t);
   await page.goto(url);
   await ready(page);
@@ -256,8 +258,9 @@ browserTest("a connection creates a prefilled rule", async (t) => {
   await page.getByRole("heading", { name: "新建规则" }).waitFor();
   assert.equal(await page.getByLabel("名称", { exact: true }).inputValue(), "qBittorrent");
   assert.equal(await page.getByLabel("局域网主机", { exact: true }).inputValue(), "192.168.77.10");
-  const action = page.getByRole("listitem").filter({ hasText: "sync" });
-  await action.getByText("端口同步", { exact: true }).waitFor();
+  // The app step lands in the sync stage, before DNAT.
+  await page.getByRole("heading", { name: "同步", exact: true }).waitFor();
+  await page.locator("li[data-step]").filter({ hasText: "应用 · sync" }).waitFor();
   await page.getByRole("button", { name: "保存", exact: true }).click();
   await page.getByText("已保存并应用", { exact: false }).first().waitFor();
 });

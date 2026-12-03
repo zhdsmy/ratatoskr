@@ -118,7 +118,7 @@ pub fn doctor(runner: &dyn Runner, paths: &Paths, daemon_running: bool) -> Vec<C
     out.push(if router::ntp_ready(runner) {
         check("clock", "ok", "已同步")
     } else {
-        check("clock", "warn", "尚未同步，HTTPS 动作会等待")
+        check("clock", "warn", "尚未同步，HTTPS 步骤会等待")
     });
     let missing: Vec<&str> = TOOLS.iter().copied().filter(|t| !on_path(t)).collect();
     out.push(if missing.is_empty() {
@@ -170,10 +170,10 @@ fn rule_checks(runner: &dyn Runner, paths: &Paths, cfg: &Config, daemon_running:
     let wants_ssh = cfg
         .rules
         .iter()
-        .flat_map(|r| &r.actions)
+        .flat_map(|r| &r.steps)
         .any(|a| a.kind.type_name() == "ssh");
     if wants_ssh && !paths.ssh_key().exists() {
-        out.push(check("ssh", "error", "有 SSH 动作但还没有密钥"));
+        out.push(check("ssh", "error", "有 SSH 步骤但还没有密钥"));
     }
 }
 

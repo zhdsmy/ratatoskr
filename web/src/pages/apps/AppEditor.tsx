@@ -33,12 +33,12 @@ const URL_PLACEHOLDER: Record<App["type"], string> = {
   downloadstation: "https://192.168.77.10:5001",
 };
 
-/** `config` with app `from` renamed to `to` in every app action. */
+/** `config` with app `from` renamed to `to` in every app step. */
 function renameApp(config: Config, from: string, to: string): Config["rules"] {
   if (from === to) return config.rules;
   return config.rules.map((r) => ({
     ...r,
-    actions: r.actions.map((a) => (a.type === "app" && a.app === from ? { ...a, app: to } : a)),
+    steps: r.steps.map((a) => (a.type === "app" && a.app === from ? { ...a, app: to } : a)),
   }));
 }
 

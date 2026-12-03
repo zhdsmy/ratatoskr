@@ -1,7 +1,7 @@
-//! The configuration file `config.json` (schema 1): global settings,
+//! The configuration file `config.json` (schema 2): global settings,
 //! global notifications, notification channels, app connections and rules
-//! with their actions. Phase-2 fields are additive with defaults, so a
-//! phase-1 file still loads as schema 1.
+//! with their steps. A schema 1 file is converted when it is loaded
+//! ([`upgrade`]).
 //!
 //! Secrets (Bark key, Telegram token, webhook URL, gist token, headers
 //! marked secret, app passwords and tokens) live only here. The page gets a copy with every secret
@@ -15,7 +15,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::template;
 
-pub const SCHEMA: u32 = 1;
+pub const SCHEMA: u32 = 2;
 
 /// Public STUN servers that answer Binding over both TCP and UDP.
 pub const DEFAULT_STUN_SERVERS: &[&str] = &[
@@ -59,15 +59,15 @@ impl Default for Config {
     }
 }
 
-/// Global notifications: which channels get them and for which events.
+/// Global notification settings: the default channels and the system
+/// notifications (failure and recovery, STUN down and up).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Notify {
-    /// Channel IDs; empty: no global notifications.
+    /// Default channel IDs: for notify steps without their own channel and
+    /// for the alerts of rules that follow the global setting.
     pub channels: Vec<String>,
-    /// Every action succeeded.
-    pub update: bool,
-    /// An action or the DNAT switch failed.
+    /// A step or the DNAT switch failed, and the recovery after it.
     pub failure: bool,
     /// No mapping for `down_after` seconds.
     pub down: bool,
@@ -81,7 +81,6 @@ impl Default for Notify {
     fn default() -> Self {
         Self {
             channels: Vec::new(),
-            update: true,
             failure: true,
             down: true,
             up: true,
@@ -91,11 +90,12 @@ impl Default for Notify {
     }
 }
 
-/// One template per event; empty fields use the built-in text.
+/// One template per message kind; empty fields use the built-in text.
+/// `success` is the default of notify steps and of recovery messages.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Templates {
-    pub update: Template,
+    pub success: Template,
     pub failure: Template,
     pub down: Template,
     pub up: Template,
@@ -405,13 +405,32 @@ pub struct Rule {
     #[serde(default)]
     pub dnat: Dnat,
     #[serde(default)]
-    pub actions: Vec<Action>,
+    pub steps: Vec<Step>,
     /// A reminder sent with notifications (`{{note}}`).
     #[serde(default)]
     pub note: String,
-    /// Global notifications for this rule (false: off).
-    #[serde(default = "yes")]
-    pub notify: bool,
+    /// Where this rule's failure, recovery and outage notifications go.
+    #[serde(default)]
+    pub alerts: Alerts,
+}
+
+/// The failure branch of a rule: system notifications for it.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Alerts {
+    pub mode: AlertMode,
+    /// `custom`: the channel IDs.
+    pub channels: Vec<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AlertMode {
+    /// The default channels.
+    #[default]
+    Global,
+    Custom,
+    Off,
 }
 
 const fn default_keepalive() -> u32 {
@@ -427,26 +446,40 @@ const fn default_retry() -> u32 {
     10
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+/// Where a step runs. A mapping event runs the stages in this order, with
+/// the DNAT switch between `sync` and `publish`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
-pub enum When {
+pub enum Stage {
+    /// Before the DNAT switch: a failure keeps the old DNAT target.
+    Sync,
     #[default]
-    Always,
-    Success,
-    Failure,
+    Publish,
+    /// Only after everything else succeeded.
+    Notify,
+}
+
+impl Stage {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Sync => "sync",
+            Self::Publish => "publish",
+            Self::Notify => "notify",
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Action {
+pub struct Step {
     pub id: String,
     #[serde(default)]
     pub name: String,
     #[serde(default = "yes")]
     pub enabled: bool,
-    /// Runs before the DNAT switch of a `follow` rule.
     #[serde(default)]
-    pub port_sync: bool,
-    /// A failure skips the remaining non-notify actions.
+    pub stage: Stage,
+    /// A failure skips every later step that is not a notification.
     #[serde(default)]
     pub stop_on_failure: bool,
     #[serde(default = "default_retries")]
@@ -458,7 +491,7 @@ pub struct Action {
     #[serde(default)]
     pub review: bool,
     #[serde(flatten)]
-    pub kind: ActionKind,
+    pub kind: StepKind,
 }
 
 const fn yes() -> bool {
@@ -473,12 +506,13 @@ const fn default_action_timeout() -> u32 {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "lowercase")]
-pub enum ActionKind {
+pub enum StepKind {
+    /// Sent only when the steps before it and the DNAT switch succeeded.
     Notify {
-        channel: String,
+        /// Empty: the default channels.
         #[serde(default)]
-        when: When,
-        /// Templates; empty uses the built-in text.
+        channel: String,
+        /// Templates; empty uses the `success` template.
         #[serde(default)]
         title: String,
         #[serde(default)]
@@ -534,7 +568,7 @@ fn default_ssh_user() -> String {
     "root".to_owned()
 }
 
-impl ActionKind {
+impl StepKind {
     #[must_use]
     pub const fn type_name(&self) -> &'static str {
         match self {
@@ -572,6 +606,28 @@ impl Rule {
     pub fn display_name(&self) -> &str {
         if self.name.is_empty() { &self.id } else { &self.name }
     }
+
+    /// The channel IDs of this rule's system notifications.
+    #[must_use]
+    pub fn alert_channels<'a>(&'a self, cfg: &'a Config) -> &'a [String] {
+        match self.alerts.mode {
+            AlertMode::Global => &cfg.notify.channels,
+            AlertMode::Custom => &self.alerts.channels,
+            AlertMode::Off => &[],
+        }
+    }
+}
+
+impl Step {
+    /// The channel IDs a notify step sends to; empty for other steps.
+    #[must_use]
+    pub fn channels<'a>(&'a self, cfg: &'a Config) -> &'a [String] {
+        match &self.kind {
+            StepKind::Notify { channel, .. } if channel.is_empty() => &cfg.notify.channels,
+            StepKind::Notify { channel, .. } => std::slice::from_ref(channel),
+            _ => &[],
+        }
+    }
 }
 
 impl Config {
@@ -582,9 +638,21 @@ impl Config {
     pub fn load(path: &std::path::Path) -> Result<Self, String> {
         match ratatoskr_sys::fsx::read_optional(path) {
             Ok(None) => Ok(Self::default()),
-            Ok(Some(data)) => serde_json::from_slice(&data).map_err(|e| format!("配置文件无法解析：{e}")),
+            Ok(Some(data)) => Self::parse(&data).map(|(cfg, _)| cfg),
             Err(e) => Err(format!("读取配置文件：{e}")),
         }
+    }
+
+    /// Parses a config file and converts schema 1. The notes say what the
+    /// conversion changed; `None` when the file needed none.
+    ///
+    /// # Errors
+    /// The data is not a config.
+    pub fn parse(data: &[u8]) -> Result<(Self, Option<Vec<String>>), String> {
+        let bad = |e: serde_json::Error| format!("配置文件无法解析：{e}");
+        let mut v: serde_json::Value = serde_json::from_slice(data).map_err(bad)?;
+        let notes = (v["schema"] == 1).then(|| upgrade(&mut v));
+        Ok((serde_json::from_value(v).map_err(bad)?, notes))
     }
 
     /// Writes `path` atomically with mode 0600.
@@ -610,6 +678,183 @@ impl Config {
     pub fn app(&self, id: &str) -> Option<&App> {
         self.apps.iter().find(|a| a.id == id)
     }
+}
+
+/// Converts a schema 1 file on disk to schema 2 and keeps the original as
+/// `backup` (unless one is there already). Returns the conversion notes;
+/// `None` when the file needed no conversion. Call it under the config lock.
+///
+/// # Errors
+/// Reading, parsing or writing failed.
+pub fn upgrade_file(path: &std::path::Path, backup: &std::path::Path) -> Result<Option<Vec<String>>, String> {
+    let Some(data) = ratatoskr_sys::fsx::read_optional(path).map_err(|e| format!("读取配置文件：{e}"))? else {
+        return Ok(None);
+    };
+    let (cfg, notes) = Config::parse(&data)?;
+    if notes.is_some() {
+        if !backup.exists() {
+            ratatoskr_sys::fsx::write_atomic(backup, &data, 0o600).map_err(|e| format!("备份旧配置：{e}"))?;
+        }
+        cfg.save(path).map_err(|e| format!("写入配置：{e}"))?;
+    }
+    Ok(notes)
+}
+
+/// [`upgrade_file`] for the config in `paths`, with what changed written to
+/// the service log. Every writer of the config calls it under the config
+/// lock, so a schema 1 file is never overwritten without its backup, even
+/// while the daemon is stopped.
+///
+/// # Errors
+/// As [`upgrade_file`].
+pub fn upgrade_config(paths: &crate::paths::Paths) -> Result<(), String> {
+    if let Some(notes) = upgrade_file(&paths.config(), &paths.config_v1())? {
+        // The conversion runs once; its lines belong in the log the page shows.
+        crate::log::init(&paths.log());
+        crate::info!(
+            "config",
+            "配置已升级到 schema {SCHEMA}，旧配置保存在 {}",
+            paths.config_v1().display()
+        );
+        for n in notes {
+            crate::warn!("config", "{n}");
+        }
+    }
+    Ok(())
+}
+
+/// Converts a schema 1 config to schema 2 in place: actions become steps
+/// with a stage, the rule's notification switch becomes its failure
+/// branch, and a rule that got the global update notification gets a notify
+/// step instead. Returns what changed in a way the user should know, as
+/// log lines.
+pub fn upgrade(v: &mut serde_json::Value) -> Vec<String> {
+    use serde_json::Value;
+    let mut notes = Vec::new();
+    let update = v["notify"]["update"].as_bool().unwrap_or(true);
+    let defaults = v["notify"]["channels"].as_array().is_some_and(|a| !a.is_empty());
+    // `get_mut`: indexing a missing key would insert a null.
+    if let Some(n) = v.get_mut("notify").and_then(Value::as_object_mut) {
+        n.remove("update");
+        if let Some(t) = n.get_mut("templates").and_then(Value::as_object_mut)
+            && let Some(u) = t.remove("update")
+        {
+            t.insert("success".into(), u);
+        }
+    }
+    let listens: BTreeMap<String, bool> = v["apps"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|a| Some((a["id"].as_str()?.to_owned(), a["type"] != "plex")))
+        .collect();
+    for rule in v.get_mut("rules").and_then(Value::as_array_mut).into_iter().flatten() {
+        if let Some(r) = rule.as_object_mut() {
+            upgrade_rule(r, &listens, update && defaults, &mut notes);
+        }
+    }
+    v["schema"] = SCHEMA.into();
+    notes
+}
+
+type JsonMap = serde_json::Map<String, serde_json::Value>;
+
+/// The name of a schema 1 rule or action, or its ID.
+fn label(o: &JsonMap) -> String {
+    ["name", "id"]
+        .iter()
+        .filter_map(|k| o.get(*k).and_then(serde_json::Value::as_str))
+        .find(|n| !n.is_empty())
+        .unwrap_or_default()
+        .to_owned()
+}
+
+/// One rule of [`upgrade`]. `update`: the global update notification was
+/// on and had channels.
+fn upgrade_rule(r: &mut JsonMap, listens: &BTreeMap<String, bool>, update: bool, notes: &mut Vec<String>) {
+    use serde_json::{Value, json};
+    let rname = label(r);
+    let notify = r.remove("notify").and_then(|n| n.as_bool()).unwrap_or(true);
+    r.insert("alerts".into(), json!({"mode": if notify { "global" } else { "off" }}));
+    let mut steps = Vec::new();
+    for mut a in r
+        .remove("actions")
+        .and_then(|a| a.as_array().cloned())
+        .unwrap_or_default()
+    {
+        let Some(o) = a.as_object_mut() else {
+            continue;
+        };
+        if let Some(stage) = upgrade_stage(o, &rname, listens, notes) {
+            o.insert("stage".into(), stage.into());
+            steps.push(a);
+        }
+    }
+    if update && notify && !steps.iter().any(|s| s["type"] == "notify") {
+        let id = (1..)
+            .map(|n| {
+                if n == 1 {
+                    "notify".to_owned()
+                } else {
+                    format!("notify-{n}")
+                }
+            })
+            .find(|id| !steps.iter().any(|s| s["id"] == id.as_str()))
+            .unwrap_or_default();
+        steps.push(json!({"id": id, "type": "notify", "stage": "notify"}));
+        notes.push(format!(
+            "规则「{rname}」加了一个通知步骤，代替原来的全局「映射更新」通知"
+        ));
+    }
+    r.insert("steps".into(), Value::Array(steps));
+}
+
+/// The stage of a schema 1 action, or `None` when it is dropped.
+fn upgrade_stage(
+    o: &mut JsonMap,
+    rname: &str,
+    listens: &BTreeMap<String, bool>,
+    notes: &mut Vec<String>,
+) -> Option<&'static str> {
+    use serde_json::Value;
+    let port_sync = o.remove("port_sync").and_then(|p| p.as_bool()).unwrap_or(false);
+    let aname = label(o);
+    Some(match o.get("type").and_then(Value::as_str).unwrap_or_default() {
+        "notify" => {
+            let when = o.remove("when");
+            match when.as_ref().and_then(Value::as_str).unwrap_or("always") {
+                "failure" => {
+                    notes.push(format!(
+                        "规则「{rname}」的通知「{aname}」只在失败时发送，已删除。失败通知改由规则的失败分支发送"
+                    ));
+                    return None;
+                }
+                "always" => notes.push(format!(
+                    "规则「{rname}」的通知「{aname}」原来成功和失败都发送，现在只在全部成功时发送"
+                )),
+                _ => {}
+            }
+            "notify"
+        }
+        "app" => {
+            let app = o.get("app").and_then(Value::as_str).unwrap_or_default();
+            if listens.get(app).copied().unwrap_or(port_sync) {
+                "sync"
+            } else {
+                "publish"
+            }
+        }
+        "gist" => {
+            if port_sync {
+                notes.push(format!(
+                    "规则「{rname}」的 Gist「{aname}」原来在端口同步阶段，现在在发布阶段"
+                ));
+            }
+            "publish"
+        }
+        _ if port_sync => "sync",
+        _ => "publish",
+    })
 }
 
 /// One problem found by [`validate`]: a path into the config and a code the
@@ -708,13 +953,13 @@ pub fn validate(cfg: &Config) -> Vec<Issue> {
             v.push(&format!("{p}.local_port"), "duplicate_port");
         }
         self::rule(&mut v, &p, rule, cfg);
-        for (j, a) in rule.actions.iter().enumerate() {
-            if let ActionKind::App { app } = &a.kind
+        for (j, a) in rule.steps.iter().enumerate() {
+            if let StepKind::App { app } = &a.kind
                 && rule.enabled
                 && a.enabled
                 && *app_users.entry(app.as_str()).or_insert(i) != i
             {
-                v.push(&format!("{p}.actions.{j}.app"), "app_in_use");
+                v.push(&format!("{p}.steps.{j}.app"), "app_in_use");
             }
         }
     }
@@ -733,7 +978,7 @@ fn notify(v: &mut Validator, cfg: &Config) {
     }
     let t = &n.templates;
     for (name, tpl) in [
-        ("update", &t.update),
+        ("success", &t.success),
         ("failure", &t.failure),
         ("down", &t.down),
         ("up", &t.up),
@@ -968,10 +1213,11 @@ fn rule(v: &mut Validator, p: &str, rule: &Rule, cfg: &Config) {
             }
         }
     }
+    alerts(v, p, &rule.alerts, cfg);
     let mut ids = HashSet::new();
     let mut mode_flagged = false;
-    for (i, a) in rule.actions.iter().enumerate() {
-        let ap = format!("{p}.actions.{i}");
+    for (i, a) in rule.steps.iter().enumerate() {
+        let ap = format!("{p}.steps.{i}");
         if !valid_id(&a.id) {
             v.push(&format!("{ap}.id"), "invalid_id");
         } else if !ids.insert(a.id.as_str()) {
@@ -986,10 +1232,10 @@ fn rule(v: &mut Validator, p: &str, rule: &Rule, cfg: &Config) {
         if !(1..=300).contains(&a.timeout) {
             v.push(&format!("{ap}.timeout"), "out_of_range");
         }
-        if a.port_sync && matches!(a.kind, ActionKind::Notify { .. }) {
-            v.push(&format!("{ap}.port_sync"), "invalid_value");
+        if !stage_ok(a, cfg) {
+            v.push(&format!("{ap}.stage"), "invalid_stage");
         }
-        if let ActionKind::App { app } = &a.kind
+        if let StepKind::App { app } = &a.kind
             && let Some(conn) = cfg.app(app)
         {
             let want = if conn.kind.listens() {
@@ -1001,27 +1247,57 @@ fn rule(v: &mut Validator, p: &str, rule: &Rule, cfg: &Config) {
                 v.push(&format!("{p}.dnat.mode"), "app_mode");
                 mode_flagged = true;
             }
-            if conn.kind.listens() && !a.port_sync {
-                v.push(&format!("{ap}.port_sync"), "port_sync_required");
-            }
         }
-        action(v, &ap, &a.kind, cfg);
+        step(v, &ap, &a.kind, cfg);
     }
 }
 
-fn action(v: &mut Validator, p: &str, kind: &ActionKind, cfg: &Config) {
+fn alerts(v: &mut Validator, p: &str, alerts: &Alerts, cfg: &Config) {
+    match alerts.mode {
+        AlertMode::Custom if alerts.channels.is_empty() => v.push(&format!("{p}.alerts.channels"), "required"),
+        AlertMode::Custom => {
+            for (i, id) in alerts.channels.iter().enumerate() {
+                if cfg.channel(id).is_none() {
+                    v.push(&format!("{p}.alerts.channels.{i}"), "unknown_channel");
+                }
+            }
+        }
+        AlertMode::Global | AlertMode::Off => {}
+    }
+}
+
+/// Built-in steps have a fixed stage; custom steps are sync or publish.
+fn stage_ok(s: &Step, cfg: &Config) -> bool {
+    match &s.kind {
+        StepKind::Notify { .. } => s.stage == Stage::Notify,
+        StepKind::Gist { .. } => s.stage == Stage::Publish,
+        StepKind::Http { .. } | StepKind::Ssh { .. } | StepKind::Script { .. } => s.stage != Stage::Notify,
+        StepKind::App { app } => cfg
+            .app(app)
+            .is_none_or(|c| s.stage == if c.kind.listens() { Stage::Sync } else { Stage::Publish }),
+    }
+}
+
+/// A notify step's channel; empty means the default channels.
+fn notify_channel(v: &mut Validator, p: &str, channel: &str, cfg: &Config) {
+    if channel.is_empty() {
+        if cfg.notify.channels.is_empty() {
+            v.push(&format!("{p}.channel"), "no_default_channel");
+        }
+    } else if cfg.channel(channel).is_none() {
+        v.push(&format!("{p}.channel"), "unknown_channel");
+    }
+}
+
+fn step(v: &mut Validator, p: &str, kind: &StepKind, cfg: &Config) {
     use template::Context as C;
     match kind {
-        ActionKind::Notify {
-            channel, title, body, ..
-        } => {
-            if cfg.channel(channel).is_none() {
-                v.push(&format!("{p}.channel"), "unknown_channel");
-            }
+        StepKind::Notify { channel, title, body } => {
+            notify_channel(v, p, channel, cfg);
             v.template(&format!("{p}.title"), title, C::Notify);
             v.template(&format!("{p}.body"), body, C::Notify);
         }
-        ActionKind::Http {
+        StepKind::Http {
             method,
             url,
             headers,
@@ -1038,7 +1314,7 @@ fn action(v: &mut Validator, p: &str, kind: &ActionKind, cfg: &Config) {
             header_list(v, &format!("{p}.headers"), headers);
             v.template(&format!("{p}.body"), body, C::Text);
         }
-        ActionKind::Gist {
+        StepKind::Gist {
             gist_id,
             token,
             file,
@@ -1056,7 +1332,7 @@ fn action(v: &mut Validator, p: &str, kind: &ActionKind, cfg: &Config) {
             }
             gist_content(v, p, content, secret);
         }
-        ActionKind::Ssh {
+        StepKind::Ssh {
             host,
             port,
             user,
@@ -1076,7 +1352,7 @@ fn action(v: &mut Validator, p: &str, kind: &ActionKind, cfg: &Config) {
             }
             v.template(&format!("{p}.command"), command, C::Shell);
         }
-        ActionKind::Script { script } => {
+        StepKind::Script { script } => {
             if script.trim().is_empty() {
                 v.push(&format!("{p}.script"), "required");
             }
@@ -1084,7 +1360,7 @@ fn action(v: &mut Validator, p: &str, kind: &ActionKind, cfg: &Config) {
                 v.push(&format!("{p}.script"), "too_long");
             }
         }
-        ActionKind::App { app } => {
+        StepKind::App { app } => {
             if cfg.app(app).is_none() {
                 v.push(&format!("{p}.app"), "unknown_app");
             }
@@ -1136,22 +1412,19 @@ fn secrets_mut(cfg: &mut Config) -> Vec<(String, &mut String)> {
         }
     }
     for rule in &mut cfg.rules {
-        for a in &mut rule.actions {
-            let base = format!("rules/{}/actions/{}", rule.id, a.id);
+        for a in &mut rule.steps {
+            let base = format!("rules/{}/steps/{}", rule.id, a.id);
             match &mut a.kind {
-                ActionKind::Gist { token, secret, .. } => {
+                StepKind::Gist { token, secret, .. } => {
                     out.push((format!("{base}/token"), token));
                     out.push((format!("{base}/secret"), secret));
                 }
-                ActionKind::Http { headers, .. } => {
+                StepKind::Http { headers, .. } => {
                     for h in headers.iter_mut().filter(|h| h.secret) {
                         out.push((format!("{base}/headers/{}", h.name), &mut h.value));
                     }
                 }
-                ActionKind::Notify { .. }
-                | ActionKind::Ssh { .. }
-                | ActionKind::Script { .. }
-                | ActionKind::App { .. } => {}
+                StepKind::Notify { .. } | StepKind::Ssh { .. } | StepKind::Script { .. } | StepKind::App { .. } => {}
             }
         }
     }
@@ -1220,13 +1493,13 @@ pub(crate) mod tests {
     pub(crate) fn sample() -> Config {
         serde_json::from_str(
             r#"{
-            "schema": 1,
+            "schema": 2,
             "channels": [{"id": "bark", "type": "bark", "key": "secretkey"}],
             "rules": [{
                 "id": "plex", "name": "Plex", "enabled": true, "proto": "tcp", "local_port": 41002,
                 "dnat": {"mode": "fixed", "host": "192.168.77.10", "port": 32400},
-                "actions": [
-                    {"id": "n", "type": "notify", "channel": "bark"},
+                "steps": [
+                    {"id": "n", "type": "notify", "stage": "notify", "channel": "bark"},
                     {"id": "g", "type": "gist", "gist_id": "abc123", "token": "ghtoken", "file": "a.txt",
                      "content": "{{ip}}:{{port}}, psk={{secret}}", "secret": "pskvalue"},
                     {"id": "h", "type": "http", "url": "http://192.168.77.10:8080/api?port={{port}}",
@@ -1248,7 +1521,11 @@ pub(crate) mod tests {
             (rule.keepalive_interval, rule.probe_interval, rule.timeout),
             (25, 300, 3)
         );
-        assert!(rule.actions[0].enabled);
+        assert!(rule.steps[0].enabled);
+        assert_eq!(
+            (rule.steps[1].stage, rule.alerts.mode),
+            (Stage::Publish, AlertMode::Global)
+        );
         assert_eq!(rule.servers(&cfg.general).len(), DEFAULT_STUN_SERVERS.len());
     }
 
@@ -1256,32 +1533,38 @@ pub(crate) mod tests {
     fn issues_are_reported_by_path() {
         let mut cfg = sample();
         cfg.rules[0].dnat.host = "8.8.8.8".into();
-        cfg.rules[0].actions[0].kind = ActionKind::Notify {
+        cfg.rules[0].steps[0].kind = StepKind::Notify {
             channel: "nope".into(),
-            when: When::Always,
             title: "{{nope}}".into(),
             body: String::new(),
+        };
+        cfg.rules[0].steps[1].stage = Stage::Sync;
+        cfg.rules[0].alerts = Alerts {
+            mode: AlertMode::Custom,
+            channels: vec!["gone".into()],
         };
         let mut dup = cfg.rules[0].clone();
         dup.id = "plex2".into();
         cfg.rules.push(dup);
         let codes: Vec<(String, &str)> = validate(&cfg).into_iter().map(|i| (i.path, i.code)).collect();
         assert!(codes.contains(&("rules.0.dnat.host".into(), "invalid_lan_ip")));
-        assert!(codes.contains(&("rules.0.actions.0.channel".into(), "unknown_channel")));
-        assert!(codes.contains(&("rules.0.actions.0.title".into(), "invalid_template")));
+        assert!(codes.contains(&("rules.0.steps.0.channel".into(), "unknown_channel")));
+        assert!(codes.contains(&("rules.0.steps.0.title".into(), "invalid_template")));
+        assert!(codes.contains(&("rules.0.steps.1.stage".into(), "invalid_stage")));
+        assert!(codes.contains(&("rules.0.alerts.channels.0".into(), "unknown_channel")));
         assert!(codes.contains(&("rules.1.local_port".into(), "duplicate_port")));
     }
 
     #[test]
     fn gist_content_that_uses_the_secret_needs_one() {
         let mut cfg = sample();
-        let ActionKind::Gist { secret, .. } = &mut cfg.rules[0].actions[1].kind else {
+        let StepKind::Gist { secret, .. } = &mut cfg.rules[0].steps[1].kind else {
             panic!()
         };
         secret.clear();
         let codes: Vec<(String, &str)> = validate(&cfg).into_iter().map(|i| (i.path, i.code)).collect();
-        assert_eq!(codes, vec![("rules.0.actions.1.secret".into(), "required")]);
-        let ActionKind::Gist { content, .. } = &mut cfg.rules[0].actions[1].kind else {
+        assert_eq!(codes, vec![("rules.0.steps.1.secret".into(), "required")]);
+        let StepKind::Gist { content, .. } = &mut cfg.rules[0].steps[1].kind else {
             panic!()
         };
         "{{ip}}:{{port}}".clone_into(content);
@@ -1291,7 +1574,7 @@ pub(crate) mod tests {
     #[test]
     fn app_connections_are_checked_against_their_rules() {
         let mut cfg: Config = serde_json::from_value(serde_json::json!({
-            "schema": 1,
+            "schema": 2,
             "channels": [{"id": "bark", "type": "bark", "key": "k"}],
             "notify": {"channels": ["bark", "gone"], "down_after": 30,
                        "templates": {"down": {"title": "{{nope}}"}}},
@@ -1304,10 +1587,10 @@ pub(crate) mod tests {
             "rules": [
                 {"id": "bt", "enabled": true, "proto": "tcp", "local_port": 41001,
                  "dnat": {"mode": "fixed", "host": "192.168.77.10", "port": 6881},
-                 "actions": [{"id": "a", "type": "app", "app": "qb"}]},
+                 "steps": [{"id": "a", "type": "app", "app": "qb", "stage": "publish"}]},
                 {"id": "bt2", "enabled": true, "proto": "tcp", "local_port": 41003,
                  "dnat": {"mode": "follow", "host": "192.168.77.10"},
-                 "actions": [{"id": "a", "type": "app", "app": "qb", "port_sync": true},
+                 "steps": [{"id": "a", "type": "app", "app": "qb", "stage": "sync"},
                              {"id": "b", "type": "app", "app": "nope"}]}
             ]
         }))
@@ -1323,14 +1606,14 @@ pub(crate) mod tests {
             ("apps.2.tls_name", "invalid_value"),
             ("apps.2.fingerprint", "invalid_value"),
             ("rules.0.dnat.mode", "app_mode"),
-            ("rules.0.actions.0.port_sync", "port_sync_required"),
-            ("rules.1.actions.0.app", "app_in_use"),
-            ("rules.1.actions.1.app", "unknown_app"),
+            ("rules.0.steps.0.stage", "invalid_stage"),
+            ("rules.1.steps.0.app", "app_in_use"),
+            ("rules.1.steps.1.app", "unknown_app"),
         ] {
             assert!(got.contains(&(want.0.into(), want.1)), "{want:?} not in {got:?}");
         }
         // Plex publishes: fixed DNAT and no port sync needed.
-        cfg.rules[0].actions[0].kind = ActionKind::App { app: "plex".into() };
+        cfg.rules[0].steps[0].kind = StepKind::App { app: "plex".into() };
         let got = codes(&cfg);
         assert!(!got.iter().any(|(p, _)| p.starts_with("rules.0.")), "{got:?}");
         assert_eq!(cfg.apps[2].kind.interval(), 1800);
@@ -1349,9 +1632,9 @@ pub(crate) mod tests {
             set,
             vec![
                 "channels/bark/key",
-                "rules/plex/actions/g/token",
-                "rules/plex/actions/g/secret",
-                "rules/plex/actions/h/headers/Authorization"
+                "rules/plex/steps/g/token",
+                "rules/plex/steps/g/secret",
+                "rules/plex/steps/h/headers/Authorization"
             ]
         );
         let text = serde_json::to_string(&page).unwrap();
@@ -1359,8 +1642,8 @@ pub(crate) mod tests {
             assert!(!text.contains(s), "{s} leaked");
         }
         // Unchanged save keeps everything; an explicit clear empties one.
-        merge_secrets(&mut page, &stored, &["rules/plex/actions/g/token".into()]);
-        let ActionKind::Gist { token, .. } = &page.rules[0].actions[1].kind else {
+        merge_secrets(&mut page, &stored, &["rules/plex/steps/g/token".into()]);
+        let StepKind::Gist { token, .. } = &page.rules[0].steps[1].kind else {
             panic!()
         };
         assert!(token.is_empty());
@@ -1369,6 +1652,78 @@ pub(crate) mod tests {
         };
         assert_eq!(key, "secretkey");
         assert_eq!(scrub("x secretkey y", &secret_values(&stored)), "x *** y");
+    }
+
+    #[test]
+    fn schema_1_is_converted() {
+        let v1 = serde_json::json!({
+            "schema": 1,
+            "notify": {"channels": ["bark"], "templates": {"update": {"title": "{{name}} ok"}}},
+            "channels": [{"id": "bark", "type": "bark", "key": "k"}],
+            "apps": [{"id": "qb", "type": "qbittorrent", "url": "http://192.168.77.10:8080"},
+                     {"id": "plex", "type": "plex", "url": "http://192.168.77.10:32400"}],
+            "rules": [
+                {"id": "bt", "name": "BT", "proto": "tcp", "local_port": 41001,
+                 "dnat": {"mode": "follow", "host": "192.168.77.10"},
+                 "actions": [{"id": "a", "type": "app", "app": "qb", "port_sync": true},
+                             {"id": "s", "type": "script", "script": "true", "port_sync": true},
+                             {"id": "notify", "type": "notify", "channel": "bark", "when": "success"},
+                             {"id": "f", "type": "notify", "channel": "bark", "when": "failure"},
+                             {"id": "g", "type": "gist", "gist_id": "a1", "token": "t", "file": "f",
+                              "content": "{{port}}", "port_sync": true}]},
+                {"id": "px", "proto": "tcp", "local_port": 41002, "notify": false,
+                 "dnat": {"mode": "fixed", "host": "192.168.77.10", "port": 32400},
+                 "actions": [{"id": "p", "type": "app", "app": "plex"}]},
+                {"id": "nt", "proto": "udp", "local_port": 41005, "note": "改端口"}
+            ]
+        });
+        let (cfg, notes) = Config::parse(v1.to_string().as_bytes()).unwrap();
+        let notes = notes.unwrap();
+        assert_eq!(validate(&cfg), vec![]);
+        assert_eq!(cfg.notify.templates.success.title, "{{name}} ok");
+        let bt = &cfg.rules[0];
+        let got: Vec<(&str, Stage)> = bt.steps.iter().map(|s| (s.id.as_str(), s.stage)).collect();
+        assert_eq!(
+            got,
+            [
+                ("a", Stage::Sync),
+                ("s", Stage::Sync),
+                ("notify", Stage::Notify),
+                ("g", Stage::Publish)
+            ]
+        );
+        assert_eq!(bt.alerts.mode, AlertMode::Global);
+        let px = &cfg.rules[1];
+        assert_eq!((px.steps.len(), px.steps[0].stage), (1, Stage::Publish));
+        assert_eq!(px.alerts.mode, AlertMode::Off);
+        let nt = &cfg.rules[2].steps;
+        assert_eq!(
+            (nt.len(), nt[0].id.as_str(), nt[0].channels(&cfg)),
+            (1, "notify", &["bark".to_owned()][..])
+        );
+        assert_eq!(notes.len(), 3, "{notes:?}");
+        assert!(notes[0].contains("只在失败时发送"));
+        // A schema 2 file is left as it is.
+        let (_, none) = Config::parse(serde_json::to_string(&cfg).unwrap().as_bytes()).unwrap();
+        assert!(none.is_none());
+    }
+
+    #[test]
+    fn upgrade_config_keeps_the_old_config() {
+        let dir = std::env::temp_dir().join(format!("ratatoskr-upgrade-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let paths = crate::paths::Paths::under(&dir);
+        std::fs::create_dir_all(&paths.config_dir).unwrap();
+        let (path, backup) = (paths.config(), paths.config_v1());
+        let old = br#"{"schema": 1, "rules": [{"id": "r", "proto": "tcp", "local_port": 1, "actions": []}]}"#;
+        std::fs::write(&path, old).unwrap();
+        // The log lines are not checked: the log sink is process-wide and
+        // the daemon tests move it while running in parallel.
+        upgrade_config(&paths).unwrap();
+        assert_eq!(std::fs::read(&backup).unwrap(), old);
+        assert_eq!(Config::load(&path).unwrap().schema, SCHEMA);
+        assert!(upgrade_file(&path, &backup).unwrap().is_none(), "converted once");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

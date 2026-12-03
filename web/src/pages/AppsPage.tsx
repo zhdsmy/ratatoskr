@@ -42,7 +42,7 @@ export function AppsPage() {
       return next;
     });
   const users = (id: string) =>
-    config.rules.filter((r) => r.actions.some((a) => a.type === "app" && a.app === id));
+    config.rules.filter((r) => r.steps.some((a) => a.type === "app" && a.app === id));
 
   async function runCheck(id: string) {
     setModes((m) => (m[id] ? m : { ...m, [id]: "guide" }));
