@@ -26,7 +26,7 @@ export const SCRIPT_ENV = [
 
 /** Action fields the editor shows issues for (relative to `actions.<i>`). */
 export const ACTION_FIELDS =
-  /^(id|name|retries|timeout|port_sync|channel|when|title|body|method|url|expect|gist_id|token|file|content|host|port|user|command|script|app|headers\.\d+\.(name|value))$/;
+  /^(id|name|retries|timeout|port_sync|channel|when|title|body|method|url|expect|gist_id|token|file|content|secret|host|port|user|command|script|app|headers\.\d+\.(name|value))$/;
 
 export function ActionEditor({
   action,
@@ -64,6 +64,7 @@ export function ActionEditor({
   const e3 = useIssueTexts(err(thirdField(action.type)));
   const e4 = useIssueTexts(err(fourthField(action.type)));
   const e5 = useIssueTexts(err("expect"));
+  const secretErr = useIssueTexts(err("secret"));
 
   return (
     <div className="grid gap-4">
@@ -278,8 +279,21 @@ export function ActionEditor({
             errors={e4}
             rows={3}
             placeholder="{{ip}}:{{port}}"
-            description={<TemplateHelp ctx="text" />}
+            description={<TemplateHelp ctx="gist" />}
             onChange={(content) => set({ content })}
+          />
+          <SecretBox
+            label={t("action.gist.secret")}
+            description={t("action.gist.secretDesc")}
+            value={action.secret}
+            secret={secret("secret")}
+            errors={secretErr}
+            onChange={(v) => set({ secret: v })}
+            onClear={(path) => {
+              set({ secret: "" });
+              onClear(path);
+            }}
+            onUndoClear={onUndoClear}
           />
         </div>
       )}

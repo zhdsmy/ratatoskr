@@ -127,7 +127,7 @@ export function newAction(type: ActionType, taken: string[], ref = ""): Action {
     case "http":
       return { ...common, type, method: "GET", url: "", headers: [], body: "", expect: "" };
     case "gist":
-      return { ...common, type, gist_id: "", token: "", file: "", content: "" };
+      return { ...common, type, gist_id: "", token: "", file: "", content: "", secret: "" };
     case "ssh":
       return { ...common, type, host: "", port: 22, user: "root", command: "" };
     case "script":
@@ -247,7 +247,7 @@ export function actionSecrets(rule: Rule, action: Action): SecretRef[] {
   const orig = rule.$orig !== undefined && action.$orig !== undefined ? `rules/${rule.$orig}/actions/${action.$orig}` : null;
   switch (action.type) {
     case "gist":
-      return [{ field: "token", path: `${base}/token`, origPath: orig && `${orig}/token` }];
+      return ["token", "secret"].map((field) => ({ field, path: `${base}/${field}`, origPath: orig && `${orig}/${field}` }));
     case "http":
       return headerRefs(base, orig, action.headers);
     default:

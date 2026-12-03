@@ -32,7 +32,7 @@ export type ChannelType = ChannelKind["type"];
 export type ActionKind =
   | { type: "notify"; channel: string; when: When; title: string; body: string }
   | { type: "http"; method: string; url: string; headers: Header[]; body: string; expect: string }
-  | { type: "gist"; gist_id: string; token: string; file: string; content: string }
+  | { type: "gist"; gist_id: string; token: string; file: string; content: string; secret: string }
   | { type: "ssh"; host: string; port: number; user: string; command: string }
   | { type: "script"; script: string }
   | { type: "app"; app: string };
@@ -138,6 +138,7 @@ export interface TemplateVars {
   notify: string[];
   url: string[];
   text: string[];
+  gist: string[];
   shell: string[];
 }
 

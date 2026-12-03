@@ -38,6 +38,7 @@ const TEMPLATE_VARS = {
   notify: [...SAFE, ...TEXT, ...OUTCOME],
   url: [...SAFE, ...TEXT],
   text: [...SAFE, ...TEXT],
+  gist: [...SAFE, ...TEXT, "secret"],
   shell: [...SAFE],
 };
 
@@ -103,7 +104,7 @@ function sampleConfig() {
         note: "请手动更新 Ponte 外部端口", notify: true,
         actions: [
           action({ id: "sync", name: "同步 Plex 公开端口", type: "app", app: "plex", port_sync: true, stop_on_failure: true }),
-          action({ id: "gist", name: "发布到 Gist", type: "gist", gist_id: "0123456789abcdef", token: "preview-gist-token", file: "plex.txt", content: "{{addr}}" }),
+          action({ id: "gist", name: "发布到 Gist", type: "gist", gist_id: "0123456789abcdef", token: "preview-gist-token", file: "plex.txt", content: "{{addr}}", secret: "" }),
           action({ id: "nas", name: "同步到 NAS", type: "ssh", host: "192.168.77.20", port: 22, user: "admin", command: "/usr/local/bin/plex-port {{port}}" }),
         ],
       },
@@ -138,7 +139,7 @@ function secretSlots(cfg) {
   for (const rule of cfg.rules) {
     for (const a of rule.actions) {
       const base = `rules/${rule.id}/actions/${a.id}`;
-      if (a.type === "gist") out.push([`${base}/token`, a, "token"]);
+      if (a.type === "gist") out.push([`${base}/token`, a, "token"], [`${base}/secret`, a, "secret"]);
       if (a.type === "http") for (const h of a.headers) if (h.secret) out.push([`${base}/headers/${h.name}`, h, "value"]);
     }
   }
@@ -324,7 +325,9 @@ export function validate(cfg) {
         if (!/^[A-Za-z0-9]+$/.test(a.gist_id)) push(`${ap}.gist_id`, "invalid_value");
         if (!a.token) push(`${ap}.token`, "required");
         if (!a.file || a.file.includes("/")) push(`${ap}.file`, "invalid_value");
-        tpl(`${ap}.content`, a.content, "text");
+        tpl(`${ap}.content`, a.content, "gist");
+        if (!a.secret && /\{\{\s*secret\s*\}\}/.test(a.content)) push(`${ap}.secret`, "required");
+        if (a.secret.length > 4096 || /[\r\n]/.test(a.secret)) push(`${ap}.secret`, "invalid_value");
       } else if (a.type === "ssh") {
         if (!a.host || !validHostname(a.host)) push(`${ap}.host`, "invalid_value");
         if (!a.port) push(`${ap}.port`, "invalid_port");

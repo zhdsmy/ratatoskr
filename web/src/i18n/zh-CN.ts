@@ -117,6 +117,7 @@ export const zhCN = {
   "tpl.ctx.notify": "可用变量：",
   "tpl.ctx.url": "可用变量（会做百分号编码）：",
   "tpl.ctx.text": "可用变量：",
+  "tpl.ctx.gist": "可用变量：",
   "tpl.ctx.shell": "可用变量（只含校验过的地址、端口和 ID）：",
 
   "result.ok": "成功",
@@ -296,6 +297,8 @@ export const zhCN = {
   "action.gist.token": "GitHub 令牌",
   "action.gist.tokenDesc": "需要 gist 权限。",
   "action.gist.content": "文件内容",
+  "action.gist.secret": "内容里的密钥",
+  "action.gist.secretDesc": "内容用 {{secret}} 引用它，例如代理密码。和令牌一样只存在路由器上，页面不显示。内容不用 {{secret}} 时留空。",
   "action.ssh.host": "主机",
   "action.ssh.port": "端口",
   "action.ssh.user": "用户",

@@ -184,7 +184,7 @@ function sampleConfig() {
         note: "",
         notify: true,
         actions: [
-          { id: "gist", name: "", type: "gist", enabled: true, port_sync: false, stop_on_failure: false, retries: 2, timeout: 20, review: false, gist_id: "a", token: "", file: "f", content: "" },
+          { id: "gist", name: "", type: "gist", enabled: true, port_sync: false, stop_on_failure: false, retries: 2, timeout: 20, review: false, gist_id: "a", token: "", file: "f", content: "", secret: "" },
         ],
       },
     ],
@@ -242,6 +242,11 @@ test("secret paths follow ui-rpc §4 and detect renames", () => {
   assert.equal(gist[0].path, "rules/qbit/actions/gist/token");
   assert.equal(gist[0].origPath, "rules/qb/actions/gist/token");
   assert.equal(secretState(gist[0], saved, none), "moved");
+  assert.deepEqual(gist.map((r) => [r.field, r.path]), [
+    ["token", "rules/qbit/actions/gist/token"],
+    ["secret", "rules/qbit/actions/gist/secret"],
+  ]);
+  assert.equal(secretState(gist[1], saved, none), "empty");
 
   const header = { ...cfg.channels[1], headers: [{ ...cfg.channels[1].headers[0], name: "X-Token" }] };
   assert.equal(secretState(channelSecrets(header)[1], saved, none), "moved");

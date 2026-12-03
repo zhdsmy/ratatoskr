@@ -502,6 +502,10 @@ pub enum ActionKind {
         token: String,
         file: String,
         content: String,
+        /// A value the content refers to as `{{secret}}`, e.g. a proxy
+        /// password; stored like the token.
+        #[serde(default)]
+        secret: String,
     },
     Ssh {
         host: String,
@@ -1039,6 +1043,7 @@ fn action(v: &mut Validator, p: &str, kind: &ActionKind, cfg: &Config) {
             token,
             file,
             content,
+            secret,
         } => {
             if gist_id.is_empty() || !gist_id.bytes().all(|b| b.is_ascii_alphanumeric()) {
                 v.push(&format!("{p}.gist_id"), "invalid_value");
@@ -1049,7 +1054,7 @@ fn action(v: &mut Validator, p: &str, kind: &ActionKind, cfg: &Config) {
             if file.is_empty() || file.contains('/') {
                 v.push(&format!("{p}.file"), "invalid_value");
             }
-            v.template(&format!("{p}.content"), content, C::Text);
+            gist_content(v, p, content, secret);
         }
         ActionKind::Ssh {
             host,
@@ -1084,6 +1089,17 @@ fn action(v: &mut Validator, p: &str, kind: &ActionKind, cfg: &Config) {
                 v.push(&format!("{p}.app"), "unknown_app");
             }
         }
+    }
+}
+
+/// Gist content and the secret it may refer to as `{{secret}}`.
+fn gist_content(v: &mut Validator, p: &str, content: &str, secret: &str) {
+    v.template(&format!("{p}.content"), content, template::Context::Gist);
+    if secret.is_empty() && template::uses(content, "secret") {
+        v.push(&format!("{p}.secret"), "required");
+    }
+    if secret.len() > 4096 || secret.contains(['\n', '\r']) {
+        v.push(&format!("{p}.secret"), "invalid_value");
     }
 }
 
@@ -1123,7 +1139,10 @@ fn secrets_mut(cfg: &mut Config) -> Vec<(String, &mut String)> {
         for a in &mut rule.actions {
             let base = format!("rules/{}/actions/{}", rule.id, a.id);
             match &mut a.kind {
-                ActionKind::Gist { token, .. } => out.push((format!("{base}/token"), token)),
+                ActionKind::Gist { token, secret, .. } => {
+                    out.push((format!("{base}/token"), token));
+                    out.push((format!("{base}/secret"), secret));
+                }
                 ActionKind::Http { headers, .. } => {
                     for h in headers.iter_mut().filter(|h| h.secret) {
                         out.push((format!("{base}/headers/{}", h.name), &mut h.value));
@@ -1209,7 +1228,7 @@ pub(crate) mod tests {
                 "actions": [
                     {"id": "n", "type": "notify", "channel": "bark"},
                     {"id": "g", "type": "gist", "gist_id": "abc123", "token": "ghtoken", "file": "a.txt",
-                     "content": "{{ip}}:{{port}}"},
+                     "content": "{{ip}}:{{port}}, psk={{secret}}", "secret": "pskvalue"},
                     {"id": "h", "type": "http", "url": "http://192.168.77.10:8080/api?port={{port}}",
                      "headers": [{"name": "Authorization", "value": "Bearer xyz1", "secret": true},
                                  {"name": "Accept", "value": "*/*"}]}
@@ -1251,6 +1270,22 @@ pub(crate) mod tests {
         assert!(codes.contains(&("rules.0.actions.0.channel".into(), "unknown_channel")));
         assert!(codes.contains(&("rules.0.actions.0.title".into(), "invalid_template")));
         assert!(codes.contains(&("rules.1.local_port".into(), "duplicate_port")));
+    }
+
+    #[test]
+    fn gist_content_that_uses_the_secret_needs_one() {
+        let mut cfg = sample();
+        let ActionKind::Gist { secret, .. } = &mut cfg.rules[0].actions[1].kind else {
+            panic!()
+        };
+        secret.clear();
+        let codes: Vec<(String, &str)> = validate(&cfg).into_iter().map(|i| (i.path, i.code)).collect();
+        assert_eq!(codes, vec![("rules.0.actions.1.secret".into(), "required")]);
+        let ActionKind::Gist { content, .. } = &mut cfg.rules[0].actions[1].kind else {
+            panic!()
+        };
+        "{{ip}}:{{port}}".clone_into(content);
+        assert_eq!(validate(&cfg), vec![]);
     }
 
     #[test]
@@ -1315,11 +1350,12 @@ pub(crate) mod tests {
             vec![
                 "channels/bark/key",
                 "rules/plex/actions/g/token",
+                "rules/plex/actions/g/secret",
                 "rules/plex/actions/h/headers/Authorization"
             ]
         );
         let text = serde_json::to_string(&page).unwrap();
-        for s in ["secretkey", "ghtoken", "xyz1"] {
+        for s in ["secretkey", "ghtoken", "pskvalue", "xyz1"] {
             assert!(!text.contains(s), "{s} leaked");
         }
         // Unchanged save keeps everything; an explicit clear empties one.

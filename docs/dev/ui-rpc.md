@@ -89,7 +89,7 @@
     "templates": {"update": {"title", "body"}, "failure": {…}, "down": {…}, "up": {…}},
     "app_interval": {"qbittorrent": 600, "plex": 600, "downloadstation": 1800}
   },
-  "template_vars": {"notify": [...], "url": [...], "text": [...], "shell": [...]}
+  "template_vars": {"notify": [...], "url": [...], "text": [...], "gist": [...], "shell": [...]}
 }
 ```
 
@@ -104,7 +104,7 @@
 - `channels/<渠道 id>/key`（Bark）、`channels/<id>/token`（Telegram）、`channels/<id>/url`（Webhook）
 - `channels/<id>/headers/<头名称>`，只限 `secret: true` 的头
 - `apps/<连接 id>/api_key`、`apps/<连接 id>/password`（qBittorrent）；`apps/<连接 id>/password`（Download Station）；`apps/<连接 id>/token`、`apps/<连接 id>/device_key`（Plex）
-- `rules/<规则 id>/actions/<动作 id>/token`（Gist）
+- `rules/<规则 id>/actions/<动作 id>/token`、`rules/<规则 id>/actions/<动作 id>/secret`（Gist）
 - `rules/<规则 id>/actions/<动作 id>/headers/<头名称>`（HTTP 动作里 `secret: true` 的头）
 
 页面收到的配置里这些值是空字符串。`secrets` 列出已经保存了值的路径。页面规则：
@@ -133,7 +133,8 @@
 
 - `notify`：通知标题和正文、Bark `copy`、Webhook 正文（Webhook 正文里的值按 JSON 字符串转义）。另有 `{{headline}}`（事件的一句话说明）、`{{note}}`（规则备注）、`{{down_for}}`（中断时长）、`{{error}}`（STUN 错误）。一行里的变量全部为空时，这一行不发送
 - `url`：HTTP 动作的 URL，值会做百分号编码
-- `text`：请求体、头的值、Gist 内容、Webhook 正文
+- `text`：请求体、头的值、Webhook 正文
+- `gist`：Gist 内容。变量同 `text`，另有 `{{secret}}`，取动作自己的秘密字段 `secret`（例如代理密码）。内容用了 `{{secret}}` 而 `secret` 没有值时，保存报 `required`
 - `shell`：SSH 命令，只含校验过的地址、端口和 ID
 
 `script` 动作不用模板，脚本从环境变量读取：`PUBLIC_IP` `PUBLIC_PORT` `PUBLIC_ADDR` `OLD_IP` `OLD_PORT` `RULE` `RULE_NAME` `PROTO` `LOCAL_PORT` `EVENT` `TARGET`。

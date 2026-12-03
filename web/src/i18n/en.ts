@@ -118,6 +118,7 @@ export const en: Record<MessageKey, string> = {
   "tpl.ctx.notify": "Variables:",
   "tpl.ctx.url": "Variables (percent-encoded):",
   "tpl.ctx.text": "Variables:",
+  "tpl.ctx.gist": "Variables:",
   "tpl.ctx.shell": "Variables (validated addresses, ports and IDs only):",
 
   "result.ok": "Succeeded",
@@ -297,6 +298,8 @@ export const en: Record<MessageKey, string> = {
   "action.gist.token": "GitHub token",
   "action.gist.tokenDesc": "Needs the gist scope.",
   "action.gist.content": "File content",
+  "action.gist.secret": "Secret in the content",
+  "action.gist.secretDesc": "The content refers to it as {{secret}}, e.g. a proxy password. Stored only on the router like the token, never shown on the page. Leave it empty if the content has no {{secret}}.",
   "action.ssh.host": "Host",
   "action.ssh.port": "Port",
   "action.ssh.user": "User",

@@ -4,6 +4,21 @@ All notable changes are listed here. Versions follow [Semantic Versioning](https
 
 ## [Unreleased]
 
+## [0.3.1] - 2026-12-03
+
+### Added
+
+- Gist actions have a secret field. The content refers to it as
+  `{{secret}}`, e.g. a proxy password in a published policy line. It is
+  stored like the token: only in the 0600 configuration, never shown on
+  the page. Saving content that uses `{{secret}}` without one is an error.
+
+### Fixed
+
+- Gist actions read replies up to 1 MiB instead of 64 KiB. GitHub returns
+  every file of the gist and its revision history, so a gist with many
+  files or revisions failed with "gist 响应不是 JSON".
+
 ## [0.3.0] - 2026-12-03
 
 ### Added
@@ -149,7 +164,8 @@ All notable changes are listed here. Versions follow [Semantic Versioning](https
   install and upgrade that keep the configuration and roll back on failure,
   uninstall, watchdog.
 
-[Unreleased]: https://github.com/zhdsmy/ratatoskr/compare/v0.3.0...HEAD
+[Unreleased]: https://github.com/zhdsmy/ratatoskr/compare/v0.3.1...HEAD
+[0.3.1]: https://github.com/zhdsmy/ratatoskr/compare/v0.3.0...v0.3.1
 [0.3.0]: https://github.com/zhdsmy/ratatoskr/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/zhdsmy/ratatoskr/compare/v0.1.5...v0.2.0
 [0.1.5]: https://github.com/zhdsmy/ratatoskr/compare/v0.1.4...v0.1.5

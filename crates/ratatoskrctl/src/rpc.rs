@@ -225,6 +225,7 @@ fn load(paths: &Paths) -> Result<Value, String> {
             "notify": vars(Context::Notify),
             "url": vars(Context::Url),
             "text": vars(Context::Text),
+            "gist": vars(Context::Gist),
             "shell": vars(Context::Shell),
         },
     }))

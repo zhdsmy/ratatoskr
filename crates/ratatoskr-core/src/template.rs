@@ -16,8 +16,10 @@ pub enum Context {
     Json,
     /// A URL: values are percent-encoded.
     Url,
-    /// Request bodies, header values, gist content.
+    /// Request bodies and header values.
     Text,
+    /// Gist content: like `Text`, plus the action's own `{{secret}}`.
+    Gist,
     /// An SSH command line.
     Shell,
 }
@@ -41,11 +43,14 @@ const SAFE: &[&str] = &[
 const TEXT: &[&str] = &["name", "target"];
 /// Only notifications know the outcome, the note and STUN outages.
 const OUTCOME: &[&str] = &["result", "ok", "headline", "note", "down_for", "error"];
+/// A gist action's stored secret, so content can carry it without showing it.
+const SECRET: &[&str] = &["secret"];
 
 fn allowed(name: &str, ctx: Context) -> bool {
     SAFE.contains(&name)
         || (ctx != Context::Shell && TEXT.contains(&name))
         || (matches!(ctx, Context::Notify | Context::Json) && OUTCOME.contains(&name))
+        || (ctx == Context::Gist && SECRET.contains(&name))
 }
 
 /// The variable names a context accepts, for the page's help text.
@@ -54,6 +59,7 @@ pub fn names(ctx: Context) -> Vec<&'static str> {
     SAFE.iter()
         .chain(TEXT)
         .chain(OUTCOME)
+        .chain(SECRET)
         .copied()
         .filter(|n| allowed(n, ctx))
         .collect()
@@ -107,6 +113,12 @@ pub fn check(text: &str, ctx: Context) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+/// Whether `text` refers to `{{name}}`.
+#[must_use]
+pub fn uses(text: &str, name: &str) -> bool {
+    parse(text).is_ok_and(|segs| segs.iter().any(|s| matches!(s, Segment::Var(n) if *n == name)))
 }
 
 /// Renders a template that passed [`check`]. Unknown or unset variables
@@ -220,6 +232,12 @@ mod tests {
         assert!(!names(Context::Shell).contains(&"name"));
         assert!(check("{{note}}", Context::Text).is_err());
         assert!(check("{{note}} {{down_for}}", Context::Json).is_ok());
+        // Only gist content may refer to the action's secret.
+        assert!(check("psk={{ secret }}, {{port}}", Context::Gist).is_ok());
+        assert!(check("{{secret}}", Context::Text).is_err());
+        assert!(!names(Context::Text).contains(&"secret"));
+        assert!(uses("a {{ secret }} b", "secret"));
+        assert!(!uses("a {{port}} b", "secret"));
     }
 
     #[test]

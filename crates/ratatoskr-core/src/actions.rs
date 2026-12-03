@@ -16,6 +16,8 @@ use crate::state::ActionResult;
 use crate::template::{self, Context, Vars};
 
 const BODY_LIMIT: u64 = 64 * 1024;
+/// Gist replies carry every file of the gist and its revision history.
+const GIST_LIMIT: u64 = 1024 * 1024;
 const BACKOFF: [u64; 5] = [3, 10, 30, 60, 120];
 
 /// What happened, for templates and notifications.
@@ -93,6 +95,8 @@ pub struct Req<'a> {
     pub headers: Vec<(String, String)>,
     pub body: Option<String>,
     pub timeout: Duration,
+    /// Longest reply body read; a longer one reads as empty.
+    pub limit: u64,
 }
 
 impl<'a> Req<'a> {
@@ -104,7 +108,14 @@ impl<'a> Req<'a> {
             headers: Vec::new(),
             body: None,
             timeout,
+            limit: BODY_LIMIT,
         }
+    }
+
+    #[must_use]
+    pub fn limit(mut self, limit: u64) -> Self {
+        self.limit = limit;
+        self
     }
 
     #[must_use]
@@ -171,7 +182,7 @@ impl Http {
         let body = response
             .into_body()
             .with_config()
-            .limit(BODY_LIMIT)
+            .limit(req.limit)
             .read_to_string()
             .unwrap_or_default();
         Ok(Reply { status, body, cookies })
@@ -310,7 +321,8 @@ impl Exec<'_> {
                 token,
                 file,
                 content,
-            } => Ok(at.gist(gist_id, token, file, &at.render(content, Context::Text))?),
+                secret,
+            } => Ok(at.gist(gist_id, token, file, &at.render_gist(content, secret))?),
             ActionKind::Ssh {
                 host,
                 port,
@@ -454,6 +466,13 @@ impl Attempt<'_, '_> {
         template::render(text, &self.vars, ctx)
     }
 
+    /// Gist content, with the action's own `{{secret}}`.
+    fn render_gist(&self, content: &str, secret: &str) -> String {
+        let mut vars = self.vars.clone();
+        vars.set("secret", secret);
+        template::render(content, &vars, Context::Gist)
+    }
+
     fn gist(&self, id: &str, token: &str, file: &str, content: &str) -> Result<String, String> {
         let http = self.exec.http;
         let url = format!("https://api.github.com/gists/{id}");
@@ -463,7 +482,11 @@ impl Attempt<'_, '_> {
             ("X-GitHub-Api-Version".to_owned(), "2022-11-28".to_owned()),
         ];
         let current = |when: &str| -> Result<Option<String>, String> {
-            let reply = http.send(&Req::new("GET", &url, self.timeout).headers(headers.clone()))?;
+            let reply = http.send(
+                &Req::new("GET", &url, self.timeout)
+                    .headers(headers.clone())
+                    .limit(GIST_LIMIT),
+            )?;
             if reply.status != 200 {
                 return Err(format!("{when}读取 gist HTTP {}", reply.status));
             }
@@ -784,5 +807,30 @@ mod tests {
         assert!(req.starts_with("POST /set?port=40001&n=qBittorrent HTTP/1.1"), "{req}");
         assert!(req.to_ascii_lowercase().contains("x-token: t-40001"));
         assert!(req.ends_with("{\"port\":40001}"));
+    }
+
+    #[test]
+    fn long_replies_need_a_raised_limit() {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/", listener.local_addr().unwrap());
+        let body = "x".repeat(100 * 1024);
+        let reply = format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        let handle = std::thread::spawn(move || {
+            for _ in 0..2 {
+                let (mut s, _) = listener.accept().unwrap();
+                let _ = s.read(&mut [0u8; 2048]);
+                let _ = s.write_all(reply.as_bytes());
+            }
+        });
+        let http = Http::new();
+        let timeout = Duration::from_secs(5);
+        assert_eq!(http.send(&Req::new("GET", &url, timeout)).unwrap().body, "");
+        let long = http.send(&Req::new("GET", &url, timeout).limit(GIST_LIMIT)).unwrap();
+        assert_eq!(long.body.len(), 100 * 1024);
+        handle.join().unwrap();
     }
 }
