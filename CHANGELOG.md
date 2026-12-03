@@ -4,6 +4,28 @@ All notable changes are listed here. Versions follow [Semantic Versioning](https
 
 ## [Unreleased]
 
+## [0.3.2] - 2026-12-03
+
+### Fixed
+
+- A mapping saved just before the daemon stopped or crashed, with its
+  actions not yet run, now runs them on the next start. Before, the page
+  showed the new mapping while apps, DNAT and the Gist kept the old one
+  until a manual resync or the next change. An event cut short by a stop
+  is no longer recorded, so it also runs again.
+- Each DNAT forward now matches only its own rule's interface. With rules
+  on different WAN interfaces, every forward used to apply on all of them.
+  The chain is rewritten once after the upgrade.
+- Concurrent writes of the status file no longer share one temporary file,
+  which could publish a torn or older snapshot. Write errors are logged.
+- App reconciliation checks only the connections that are due. A rule with
+  several connections used to check all of them on the shortest interval,
+  including connections with checks turned off.
+- A STUN server listed twice, or two names for the same address, counts as
+  one vote when servers must agree on a mapping.
+- Page calls stop at their deadline even when the router never answers a
+  result read; the page used to wait forever.
+
 ## [0.3.1] - 2026-12-03
 
 ### Added
@@ -164,7 +186,8 @@ All notable changes are listed here. Versions follow [Semantic Versioning](https
   install and upgrade that keep the configuration and roll back on failure,
   uninstall, watchdog.
 
-[Unreleased]: https://github.com/zhdsmy/ratatoskr/compare/v0.3.1...HEAD
+[Unreleased]: https://github.com/zhdsmy/ratatoskr/compare/v0.3.2...HEAD
+[0.3.2]: https://github.com/zhdsmy/ratatoskr/compare/v0.3.1...v0.3.2
 [0.3.1]: https://github.com/zhdsmy/ratatoskr/compare/v0.3.0...v0.3.1
 [0.3.0]: https://github.com/zhdsmy/ratatoskr/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/zhdsmy/ratatoskr/compare/v0.1.5...v0.2.0

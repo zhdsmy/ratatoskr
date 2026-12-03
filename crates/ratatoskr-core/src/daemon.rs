@@ -2,8 +2,8 @@
 //! DNAT upkeep, global notifications (sent from an outbox thread), app
 //! reconciliation, the control socket and the status file.
 //!
-//! Lock order: `live` before `state`; no other lock is held while taking
-//! another.
+//! Lock order: `status` before all others, `live` before `state`; no other
+//! lock is held while taking another.
 
 use std::collections::BTreeMap;
 use std::net::{Ipv4Addr, SocketAddrV4};
@@ -146,6 +146,8 @@ struct Work {
     old: Option<SocketAddrV4>,
     /// Seconds STUN was down before this mapping, when a `down` was sent.
     down_for: u64,
+    /// `check`: the app connections that are due.
+    apps: Vec<String>,
 }
 
 impl Work {
@@ -155,6 +157,7 @@ impl Work {
             addr,
             old,
             down_for: 0,
+            apps: Vec::new(),
         }
     }
 }
@@ -194,6 +197,8 @@ pub struct Shared {
     outbox: Mutex<Option<Sender<Note>>>,
     notice: Mutex<Option<NoticeStatus>>,
     app_live: Mutex<BTreeMap<String, AppLive>>,
+    /// Serializes status writes; holds the last write error.
+    status: Mutex<String>,
     clock: AtomicBool,
     stop: Arc<AtomicBool>,
     epoch: AtomicU64,
@@ -222,9 +227,9 @@ pub fn plan(cfg: &Config, st: &State, wan: &str) -> fw::Plan {
             } else {
                 &rule.interface
             };
-            plan.wans.push(iface.to_owned());
             plan.forwards.push(fw::Forward {
                 rule: rule.id.clone(),
+                iface: iface.to_owned(),
                 proto: rule.proto,
                 port: rule.local_port,
                 target,
@@ -310,10 +315,24 @@ fn retry_due(rs: &RuleState, addr: SocketAddrV4, now: u64) -> bool {
     now >= last.finished.saturating_add(delay)
 }
 
+/// The mapping was saved but no event for it was: the daemon stopped
+/// before its actions finished.
+fn unfinished(rs: &RuleState, addr: SocketAddrV4) -> bool {
+    rs.events.first().is_none_or(|e| e.addr != Some(addr))
+}
+
 /// Coalesces queued work: the newest address, the oldest previous address.
 /// A reconciliation check yields to any real work.
 fn merge(mut w: Work, next: Work) -> Work {
     if next.kind == "check" {
+        if w.kind == "check" {
+            w.addr = next.addr;
+            for app in next.apps {
+                if !w.apps.contains(&app) {
+                    w.apps.push(app);
+                }
+            }
+        }
         return w;
     }
     if w.kind == "check" {
@@ -408,6 +427,22 @@ impl Shared {
 
     fn start(self: &Arc<Self>, cfg: &Config, rule: &Rule, key: SessionKey) {
         let id = rule.id.clone();
+        // The worker comes first, so the session's first mapping has
+        // somewhere to go.
+        if !lock_of(&self.workers).contains_key(&id) {
+            let (wtx, wrx) = mpsc::channel();
+            let me = Arc::clone(self);
+            let wid = id.clone();
+            match thread::Builder::new()
+                .name(format!("w-{id}"))
+                .spawn(move || me.worker(&wid, &wrx))
+            {
+                Ok(_) => {
+                    lock_of(&self.workers).insert(id.clone(), wtx);
+                }
+                Err(e) => error!(&id, "无法启动动作线程：{e}"),
+            }
+        }
         let epoch = self.epoch.fetch_add(1, Ordering::Relaxed) + 1;
         {
             let mut live = lock_of(&self.live);
@@ -443,23 +478,9 @@ impl Shared {
                     rule.local_port,
                     key.device.as_deref().unwrap_or("默认")
                 );
-                lock_of(&self.tasks).insert(id.clone(), Task { key, ctl: tx, handle });
+                lock_of(&self.tasks).insert(id, Task { key, ctl: tx, handle });
             }
             Err(e) => error!(&id, "无法启动会话线程：{e}"),
-        }
-        if !lock_of(&self.workers).contains_key(&id) {
-            let (wtx, wrx) = mpsc::channel();
-            let me = Arc::clone(self);
-            let wid = id.clone();
-            match thread::Builder::new()
-                .name(format!("w-{id}"))
-                .spawn(move || me.worker(&wid, &wrx))
-            {
-                Ok(_) => {
-                    lock_of(&self.workers).insert(id, wtx);
-                }
-                Err(e) => error!(&id, "无法启动动作线程：{e}"),
-            }
         }
     }
 
@@ -655,7 +676,15 @@ impl Shared {
         let mut st = lock_of(&self.state);
         let rs = st.rule_mut(id);
         if rs.mapped == Some(addr) {
-            return (!busy && retry_due(rs, addr, now)).then_some(Work::new("retry", addr, None));
+            if busy {
+                return None;
+            }
+            if unfinished(rs, addr) {
+                let old = rs.events.first().and_then(|e| e.addr);
+                info!(id, "公网映射 {addr} 的动作还没有完成，重新执行");
+                return Some(Work::new(if old.is_some() { "changed" } else { "mapped" }, addr, old));
+            }
+            return retry_due(rs, addr, now).then_some(Work::new("retry", addr, None));
         }
         let old = rs.record_mapping(addr, now);
         match old {
@@ -684,7 +713,7 @@ impl Shared {
                 return;
             }
             if w.kind == "check" {
-                self.reconcile_rule(id, w.addr);
+                self.reconcile_rule(id, w.addr, &w.apps);
             } else {
                 self.run_event(id, &w);
             }
@@ -742,6 +771,11 @@ impl Shared {
             rule,
             &ev,
         );
+        if self.stopping() {
+            // Unrecorded, a new mapping counts as unfinished at the next start.
+            info!(id, "守护进程正在停止，本次 {} 不记录结果", w.kind);
+            return;
+        }
         log_result(id, &record);
         if let Some(kind) = self.record_event(&cfg, rule, record) {
             let vars = notice::vars(&ev, rule, Some(&outcome), w.down_for, "");
@@ -793,9 +827,9 @@ impl Shared {
         }
     }
 
-    /// Reconciles one rule's app connections against the public port; on a
-    /// mismatch runs the whole pipeline as a `drift` event.
-    fn reconcile_rule(self: &Arc<Self>, id: &str, addr: SocketAddrV4) {
+    /// Reconciles the due app connections of one rule against the public
+    /// port; on a mismatch runs the whole pipeline as a `drift` event.
+    fn reconcile_rule(self: &Arc<Self>, id: &str, addr: SocketAddrV4, due: &[String]) {
         let cfg = self.config();
         let Some(rule) = cfg.rule(id).filter(|r| r.enabled) else {
             return;
@@ -811,6 +845,9 @@ impl Shared {
             let ActionKind::App { app } = &a.kind else {
                 continue;
             };
+            if !due.contains(app) {
+                continue;
+            }
             let Some(conn) = cfg.app(app).filter(|_| !paused.contains(app)) else {
                 continue;
             };
@@ -880,7 +917,7 @@ impl Shared {
             if !idle {
                 continue;
             }
-            let mut due = false;
+            let mut due = Vec::new();
             {
                 let mut live = lock_of(&self.app_live);
                 for a in rule.actions.iter().filter(|a| a.enabled && !a.review) {
@@ -898,12 +935,18 @@ impl Shared {
                     }
                     if interval > 0 && !paused.contains(app) && now >= l.checked.saturating_add(interval) {
                         l.checked = now;
-                        due = true;
+                        due.push(app.clone());
                     }
                 }
             }
-            if due {
-                self.enqueue(&rule.id, Work::new("check", addr, None));
+            if !due.is_empty() {
+                self.enqueue(
+                    &rule.id,
+                    Work {
+                        apps: due,
+                        ..Work::new("check", addr, None)
+                    },
+                );
             }
         }
     }
@@ -1090,10 +1133,18 @@ impl Shared {
         }
     }
 
+    /// Publishes a fresh snapshot. Serialized, so an older snapshot never
+    /// replaces a newer one; a failure is logged when it first appears.
     fn write_status(&self) {
-        if let Ok(data) = serde_json::to_vec(&self.snapshot()) {
-            let _ = fsx::write_atomic(&self.paths.status(), &data, 0o644);
+        let mut last = lock_of(&self.status);
+        let result = serde_json::to_vec(&self.snapshot())
+            .map_err(|e| e.to_string())
+            .and_then(|data| fsx::write_atomic(&self.paths.status(), &data, 0o644).map_err(|e| e.to_string()));
+        let error = result.err().unwrap_or_default();
+        if !error.is_empty() && *last != error {
+            warn!("daemon", "写入状态文件失败：{error}");
         }
+        *last = error;
     }
 
     fn reload(self: &Arc<Self>) -> Result<(), String> {
@@ -1228,6 +1279,7 @@ pub fn run(paths: Paths, runner: Arc<dyn Runner>, stop: Arc<AtomicBool>) -> Resu
         outbox: Mutex::default(),
         notice: Mutex::default(),
         app_live: Mutex::default(),
+        status: Mutex::default(),
         clock: AtomicBool::new(false),
         stop,
         epoch: AtomicU64::new(0),
@@ -1287,6 +1339,159 @@ mod tests {
         SocketAddrV4::new([203, 0, 113, 5].into(), port)
     }
 
+    /// A daemon without threads, keeping its files under `root`.
+    fn daemon(root: &std::path::Path, cfg: Config) -> Arc<Shared> {
+        let paths = Paths::under(root);
+        std::fs::create_dir_all(&paths.config_dir).unwrap();
+        std::fs::create_dir_all(&paths.upload_dir).unwrap();
+        Arc::new(Shared {
+            state: Mutex::new(State::load(&paths.state())),
+            paths,
+            runner: Arc::new(crate::router::fake::FakeRunner::default()),
+            http: Http::new(),
+            cfg: Mutex::new(Arc::new(cfg)),
+            live: Mutex::default(),
+            tasks: Mutex::default(),
+            workers: Mutex::default(),
+            reconcile: Mutex::default(),
+            wan: Mutex::default(),
+            fw: Mutex::default(),
+            targets: Mutex::default(),
+            outbox: Mutex::default(),
+            notice: Mutex::default(),
+            app_live: Mutex::default(),
+            status: Mutex::default(),
+            clock: AtomicBool::new(false),
+            stop: Arc::new(AtomicBool::new(false)),
+            epoch: AtomicU64::new(0),
+            started: 0,
+        })
+    }
+
+    fn temp_root(name: &str) -> std::path::PathBuf {
+        let root = std::env::temp_dir().join(format!("ratatoskr-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        root
+    }
+
+    fn done(a: SocketAddrV4, finished: u64) -> EventRecord {
+        EventRecord {
+            addr: Some(a),
+            ok: true,
+            finished,
+            ..EventRecord::default()
+        }
+    }
+
+    #[test]
+    fn restart_runs_the_actions_of_an_unfinished_mapping() {
+        let root = temp_root("unfinished");
+        let (a, b) = (addr(1), addr(2));
+        {
+            let d = daemon(&root, Config::default());
+            assert_eq!(d.note_mapping("r", a, 100, false), Some(Work::new("mapped", a, None)));
+        }
+        // Stopped before the first event: the next start runs it.
+        let d = daemon(&root, Config::default());
+        assert_eq!(d.note_mapping("r", a, 150, false), Some(Work::new("mapped", a, None)));
+        lock_of(&d.state).rule_mut("r").record_event(done(a, 160));
+        assert_eq!(d.note_mapping("r", a, 170, false), None, "finished");
+        // The mapping changes and is saved; the daemon stops before the event.
+        assert_eq!(
+            d.note_mapping("r", b, 200, false),
+            Some(Work::new("changed", b, Some(a)))
+        );
+        drop(d);
+
+        let d = daemon(&root, Config::default());
+        assert_eq!(d.note_mapping("r", b, 300, true), None, "not while busy");
+        assert_eq!(
+            d.note_mapping("r", b, 300, false),
+            Some(Work::new("changed", b, Some(a)))
+        );
+        lock_of(&d.state).rule_mut("r").record_event(done(b, 310));
+        assert_eq!(d.note_mapping("r", b, 400, false), None);
+        // A failed event is the retry's job, with its backoff.
+        lock_of(&d.state).rule_mut("r").record_event(EventRecord {
+            ok: false,
+            ..done(b, 500)
+        });
+        assert_eq!(d.note_mapping("r", b, 501, false), None);
+        assert_eq!(
+            d.note_mapping("r", b, 500 + RETRY_FIRST, false),
+            Some(Work::new("retry", b, None))
+        );
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn an_event_cut_short_by_stop_is_not_recorded() {
+        let root = temp_root("stopping");
+        let d = daemon(&root, crate::config::tests::sample());
+        let a = addr(1);
+        let w = d.note_mapping("plex", a, 100, false).unwrap();
+        d.stop.store(true, Ordering::Relaxed);
+        d.run_event("plex", &w);
+        assert!(lock_of(&d.state).rules["plex"].events.is_empty());
+        d.stop.store(false, Ordering::Relaxed);
+        assert_eq!(d.note_mapping("plex", a, 200, false), Some(w), "runs again");
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn checks_only_the_connections_that_are_due() {
+        let root = temp_root("checks");
+        let cfg: Config = serde_json::from_value(serde_json::json!({
+            "schema": 1,
+            "apps": [
+                {"id": "qb", "type": "qbittorrent", "url": "http://127.0.0.1:1", "interval": 60},
+                {"id": "ds", "type": "downloadstation", "url": "http://127.0.0.1:1", "interval": 0}
+            ],
+            "rules": [{
+                "id": "r", "enabled": true, "proto": "tcp", "local_port": 41000,
+                "dnat": {"mode": "fixed", "host": "127.0.0.1", "port": 1},
+                "actions": [{"id": "q", "type": "app", "app": "qb"}, {"id": "d", "type": "app", "app": "ds"}]
+            }]
+        }))
+        .unwrap();
+        let d = daemon(&root, cfg);
+        let a = addr(1);
+        {
+            let mut st = lock_of(&d.state);
+            st.rule_mut("r").record_mapping(a, 100);
+            st.rule_mut("r").record_event(done(a, 110));
+        }
+        lock_of(&d.live).insert(
+            "r".into(),
+            LiveRule {
+                phase: "mapped",
+                mapped: Some(a),
+                ..LiveRule::default()
+            },
+        );
+        let (tx, rx) = mpsc::channel();
+        lock_of(&d.workers).insert("r".into(), tx);
+
+        let cfg = d.config();
+        d.schedule_checks(&cfg);
+        assert!(rx.try_recv().is_err(), "the first check waits one interval");
+        lock_of(&d.app_live).get_mut("qb").unwrap().checked -= 61;
+        d.schedule_checks(&cfg);
+        let w = rx.try_recv().unwrap();
+        assert_eq!((w.kind, w.apps.as_slice()), ("check", ["qb".to_owned()].as_slice()));
+
+        let ds_before = lock_of(&d.app_live)["ds"].clone();
+        d.reconcile_rule("r", a, &w.apps);
+        let live = lock_of(&d.app_live).clone();
+        assert!(!live["qb"].error.is_empty(), "qb was read");
+        assert_eq!(
+            (live["ds"].checked, &live["ds"].error),
+            (ds_before.checked, &ds_before.error),
+            "ds (interval 0) was not read"
+        );
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
     #[test]
     fn failed_targets_are_probed_again() {
         let local = |l: &std::net::TcpListener| match l.local_addr().unwrap() {
@@ -1296,9 +1501,9 @@ mod tests {
         // A free port: bind, note it, release it.
         let target = local(&std::net::TcpListener::bind("127.0.0.1:0").unwrap());
         let plan = fw::Plan {
-            wans: vec!["ppp0".into()],
             forwards: vec![fw::Forward {
                 rule: "r".into(),
+                iface: "ppp0".into(),
                 proto: Proto::Tcp,
                 port: 41000,
                 target,
@@ -1364,6 +1569,12 @@ mod tests {
         let e = Work::new("changed", addr(4), None);
         assert_eq!(merge(e.clone(), Work::new("check", addr(4), None)), e);
         assert_eq!(merge(Work::new("check", addr(4), None), e.clone()), e);
+        // Two checks check the connections of both.
+        let check = |apps: &[&str]| Work {
+            apps: apps.iter().map(|&a| a.to_owned()).collect(),
+            ..Work::new("check", addr(4), None)
+        };
+        assert_eq!(merge(check(&["qb"]), check(&["ds", "qb"])), check(&["qb", "ds"]));
     }
 
     #[test]
@@ -1381,8 +1592,14 @@ mod tests {
         );
         st.rule_mut(&cfg.rules[0].id).confirmed_port = Some(40001);
         let p = plan(&cfg, &st, "ppp0");
-        assert_eq!(p.wans, ["ppp0"]);
+        assert_eq!(p.forwards[0].iface, "ppp0");
         assert_eq!(p.forwards[0].target, "192.168.77.8:40001".parse().unwrap());
+        cfg.rules[0].interface = "wan1".into();
+        assert_eq!(
+            plan(&cfg, &st, "ppp0").forwards[0].iface,
+            "wan1",
+            "a rule's own interface"
+        );
         cfg.rules[0].enabled = false;
         assert!(plan(&cfg, &st, "ppp0").forwards.is_empty());
     }

@@ -227,15 +227,22 @@ impl Prober for UdpProber<'_> {
 
 /// Asks servers in order until `need` of them agree on one mapping, at most
 /// `need + 2` answers, so one bad server cannot block agreement but a NAT
-/// that maps per destination stops the round early.
+/// that maps per destination stops the round early. Each endpoint is asked
+/// once: a server listed twice, or two names for one address, is one vote.
 pub fn round(prober: &mut dyn Prober, servers: &[String], need: usize) -> Round {
     let need = need.max(1);
     let mut attempts: Vec<Attempt> = Vec::new();
+    let mut asked: Vec<SocketAddrV4> = Vec::new();
     let mut answers = 0;
     for server in servers {
-        let result = net::resolve(server, DEFAULT_PORT)
-            .map_err(ProbeError::Resolve)
-            .and_then(|addr| prober.binding(addr));
+        let result = match net::resolve(server, DEFAULT_PORT) {
+            Ok(addr) if asked.contains(&addr) => continue,
+            Ok(addr) => {
+                asked.push(addr);
+                prober.binding(addr)
+            }
+            Err(e) => Err(ProbeError::Resolve(e)),
+        };
         if result.is_ok() {
             answers += 1;
         }
@@ -328,6 +335,25 @@ mod tests {
         assert_eq!(r.mapped, None);
         assert!(r.inconsistent());
         assert_eq!(p.1.len(), 4);
+    }
+
+    #[test]
+    fn one_endpoint_is_one_vote() {
+        let mapped = sa(200, 40000);
+        let fake = HashMap::from([(sa(2, 3478), Some(mapped)), (sa(3, 3478), Some(mapped))]);
+        let mut p = Fake(fake, Vec::new());
+        // Listed twice, and once more without the default port.
+        let same: Vec<String> = ["192.0.2.2:3478", "192.0.2.2:3478", "192.0.2.2"]
+            .map(String::from)
+            .to_vec();
+        let r = round(&mut p, &same, 2);
+        assert_eq!(r.mapped, None, "one server cannot agree with itself");
+        assert_eq!(p.1, [sa(2, 3478)], "asked once");
+        let mut two = same;
+        two.push("192.0.2.3".into());
+        let r = round(&mut p, &two, 2);
+        assert_eq!(r.mapped, Some(mapped));
+        assert_eq!(r.agreeing, ["192.0.2.2:3478", "192.0.2.3"]);
     }
 
     #[test]

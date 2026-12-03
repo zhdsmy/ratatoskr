@@ -15,10 +15,12 @@ use crate::config::Proto;
 pub const CHAIN: &str = "RATATOSKR_DNAT";
 const RESTORE_TRIES: u32 = 3;
 
-/// One forwarded port.
+/// One forwarded port on one inbound interface.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Forward {
     pub rule: String,
+    /// The rule's interface, or the WAN.
+    pub iface: String,
     pub proto: Proto,
     pub port: u16,
     pub target: SocketAddrV4,
@@ -28,23 +30,29 @@ impl Forward {
     fn line(&self) -> String {
         let p = self.proto.as_str();
         format!(
-            "-A {CHAIN} -p {p} -m {p} --dport {} -j DNAT --to-destination {}",
-            self.port, self.target
+            "-A {CHAIN} -i {} -p {p} -m {p} --dport {} -j DNAT --to-destination {}",
+            self.iface, self.port, self.target
         )
     }
+
+    fn key(&self) -> LiveForward {
+        (self.iface.clone(), self.proto, self.port, self.target)
+    }
 }
+
+/// A forward as read back: interface (`""` for none), protocol, port, target.
+pub type LiveForward = (String, Proto, u16, SocketAddrV4);
 
 /// The desired DNAT state.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Plan {
-    /// Interfaces that jump to the chain: the WAN and any rule's own.
-    pub wans: Vec<String>,
     pub forwards: Vec<Forward>,
 }
 
 impl Plan {
+    /// Interfaces that jump to the chain: the WAN and any rule's own.
     fn interfaces(&self) -> Vec<String> {
-        let mut w = self.wans.clone();
+        let mut w: Vec<String> = self.forwards.iter().map(|f| f.iface.clone()).collect();
         w.sort();
         w.dedup();
         w
@@ -59,7 +67,7 @@ pub struct Live {
     pub jumps: Vec<String>,
     /// Position (1-based) of the first jump in PREROUTING.
     pub first_jump_at: Option<usize>,
-    pub forwards: Vec<(Proto, u16, SocketAddrV4)>,
+    pub forwards: Vec<LiveForward>,
 }
 
 /// Reads our part of the nat table.
@@ -91,7 +99,7 @@ pub fn read_live(runner: &dyn Runner) -> Result<Live, String> {
     Ok(live)
 }
 
-fn parse_forward(line: &str) -> Option<(Proto, u16, SocketAddrV4)> {
+fn parse_forward(line: &str) -> Option<LiveForward> {
     let words: Vec<&str> = line.split_whitespace().collect();
     if words.first() != Some(&"-A") || words.get(1) != Some(&CHAIN) {
         return None;
@@ -103,17 +111,18 @@ fn parse_forward(line: &str) -> Option<(Proto, u16, SocketAddrV4)> {
         _ => return None,
     };
     Some((
+        arg("-i").unwrap_or_default().to_owned(),
         proto,
         arg("--dport")?.parse().ok()?,
         arg("--to-destination")?.parse().ok()?,
     ))
 }
 
-/// Does the live table match the plan (chain content and one jump per
-/// interface)?
+/// Does the live table match the plan (chain content, each forward on its
+/// own interface, and one jump per interface)?
 #[must_use]
 pub fn matches(plan: &Plan, live: &Live) -> bool {
-    let mut want: Vec<_> = plan.forwards.iter().map(|f| (f.proto, f.port, f.target)).collect();
+    let mut want: Vec<_> = plan.forwards.iter().map(Forward::key).collect();
     let mut have = live.forwards.clone();
     want.sort();
     have.sort();
@@ -162,7 +171,7 @@ fn jump(op: &str, iface: &str) -> String {
 /// The plan has no WAN interface, or the table still differs after the
 /// last try.
 pub fn apply(runner: &dyn Runner, plan: &Plan) -> Result<(), String> {
-    if plan.wans.is_empty() || plan.wans.iter().any(String::is_empty) {
+    if plan.forwards.is_empty() || plan.forwards.iter().any(|f| f.iface.is_empty()) {
         return Err("未找到 WAN 接口".to_owned());
     }
     let mut last = String::new();
@@ -257,16 +266,17 @@ mod tests {
 
     fn plan() -> Plan {
         Plan {
-            wans: vec!["ppp0".into()],
             forwards: vec![
                 Forward {
                     rule: "qb".into(),
+                    iface: "ppp0".into(),
                     proto: Proto::Tcp,
                     port: 41000,
                     target: "192.168.77.8:9300".parse().unwrap(),
                 },
                 Forward {
                     rule: "ponte".into(),
+                    iface: "ppp0".into(),
                     proto: Proto::Udp,
                     port: 41005,
                     target: "192.168.77.3:7208".parse().unwrap(),
@@ -294,8 +304,8 @@ mod tests {
         assert_eq!(
             input,
             "*nat\n:RATATOSKR_DNAT - [0:0]\n\
-             -A RATATOSKR_DNAT -p tcp -m tcp --dport 41000 -j DNAT --to-destination 192.168.77.8:9300\n\
-             -A RATATOSKR_DNAT -p udp -m udp --dport 41005 -j DNAT --to-destination 192.168.77.3:7208\n\
+             -A RATATOSKR_DNAT -i ppp0 -p tcp -m tcp --dport 41000 -j DNAT --to-destination 192.168.77.8:9300\n\
+             -A RATATOSKR_DNAT -i ppp0 -p udp -m udp --dport 41005 -j DNAT --to-destination 192.168.77.3:7208\n\
              -D PREROUTING -i eth0 -j RATATOSKR_DNAT\n\
              -D PREROUTING -i ppp0 -j RATATOSKR_DNAT\n\
              COMMIT\n"
@@ -313,7 +323,7 @@ mod tests {
         ));
         r.replies.push((
             "iptables -t nat -S RATATOSKR_DNAT".into(),
-            out("-N RATATOSKR_DNAT\n-A RATATOSKR_DNAT -p udp -m udp --dport 41005 -m comment --comment \"ratatoskr:ponte\" -j DNAT --to-destination 192.168.77.3:7208\n-A RATATOSKR_DNAT -p tcp -m tcp --dport 41000 -m comment --comment ratatoskr:qb -j DNAT --to-destination 192.168.77.8:9300\n"),
+            out("-N RATATOSKR_DNAT\n-A RATATOSKR_DNAT -i ppp0 -p udp -m udp --dport 41005 -m comment --comment \"ratatoskr:ponte\" -j DNAT --to-destination 192.168.77.3:7208\n-A RATATOSKR_DNAT -i ppp0 -p tcp -m tcp --dport 41000 -m comment --comment ratatoskr:qb -j DNAT --to-destination 192.168.77.8:9300\n"),
         ));
         let live = read_live(&r).unwrap();
         assert_eq!(live.jumps, vec!["ppp0"]);
@@ -327,6 +337,42 @@ mod tests {
         let mut other = plan();
         other.forwards[0].target = "192.168.77.8:9999".parse().unwrap();
         assert!(!matches(&other, &live));
+    }
+
+    #[test]
+    fn forwards_stay_on_their_own_interface() {
+        let mut two = plan();
+        two.forwards[1].iface = "wan1".into();
+        let input = restore_input(&two, &Live::default());
+        assert!(input.contains("-A RATATOSKR_DNAT -i ppp0 -p tcp -m tcp --dport 41000 "));
+        assert!(input.contains("-A RATATOSKR_DNAT -i wan1 -p udp -m udp --dport 41005 "));
+        assert!(input.contains("-I PREROUTING 1 -i ppp0 -j RATATOSKR_DNAT\n"));
+        assert!(input.contains("-I PREROUTING 1 -i wan1 -j RATATOSKR_DNAT\n"));
+
+        // Both jumps exist, but each forward matches only its own interface.
+        let live = |chain: &str| {
+            let mut r = FakeRunner::default();
+            r.replies.push((
+                "iptables -t nat -S PREROUTING".into(),
+                out("-A PREROUTING -i wan1 -j RATATOSKR_DNAT\n-A PREROUTING -i ppp0 -j RATATOSKR_DNAT\n"),
+            ));
+            r.replies.push(("iptables -t nat -S RATATOSKR_DNAT".into(), out(chain)));
+            read_live(&r).unwrap()
+        };
+        let own = live(
+            "-N RATATOSKR_DNAT\n\
+             -A RATATOSKR_DNAT -i ppp0 -p tcp -m tcp --dport 41000 -j DNAT --to-destination 192.168.77.8:9300\n\
+             -A RATATOSKR_DNAT -i wan1 -p udp -m udp --dport 41005 -j DNAT --to-destination 192.168.77.3:7208\n",
+        );
+        assert!(matches(&two, &own));
+        // Rules written by 0.3.1 and older match every interface.
+        let shared = live(
+            "-N RATATOSKR_DNAT\n\
+             -A RATATOSKR_DNAT -p tcp -m tcp --dport 41000 -j DNAT --to-destination 192.168.77.8:9300\n\
+             -A RATATOSKR_DNAT -p udp -m udp --dport 41005 -j DNAT --to-destination 192.168.77.3:7208\n",
+        );
+        assert!(!matches(&two, &shared));
+        assert!(!matches(&plan(), &shared), "upgrades rewrite the chain");
     }
 
     #[test]

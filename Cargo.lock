@@ -141,7 +141,7 @@ dependencies = [
 
 [[package]]
 name = "ratatoskr-core"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "base64",
  "ratatoskr-stun",
@@ -157,21 +157,21 @@ dependencies = [
 
 [[package]]
 name = "ratatoskr-stun"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "socket2",
 ]
 
 [[package]]
 name = "ratatoskr-sys"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "rustix",
 ]
 
 [[package]]
 name = "ratatoskrctl"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "ratatoskr-core",
  "ratatoskr-stun",

@@ -5,8 +5,13 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 
-/// Writes `data` to `path` with `mode`, atomically.
+/// Numbers the temporary files of this process.
+static SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Writes `data` to `path` with `mode`, atomically. Each call writes its
+/// own temporary file, so concurrent writers never share one.
 ///
 /// # Errors
 /// Any I/O failure; the old file stays in place.
@@ -17,15 +22,11 @@ pub fn write_atomic(path: &Path, data: &[u8], mode: u32) -> io::Result<()> {
     let name = path
         .file_name()
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "no file name"))?;
-    let tmp = dir.join(format!(".{}.tmp{}", name.to_string_lossy(), std::process::id()));
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = dir.join(format!(".{}.tmp{}.{seq}", name.to_string_lossy(), std::process::id()));
     let result = (|| {
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(mode)
-            .open(&tmp)?;
-        // The mode of an existing temporary file is not changed by open.
+        let mut file = OpenOptions::new().write(true).create_new(true).mode(mode).open(&tmp)?;
+        // `mode` passes through the umask on creation.
         file.set_permissions(fs::Permissions::from_mode(mode))?;
         file.write_all(data)?;
         file.sync_all()?;
@@ -97,6 +98,44 @@ mod tests {
                 d.display()
             );
         }
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn concurrent_writers_publish_whole_files() {
+        let dir = std::env::temp_dir().join(format!("ratatoskr-fsx-race-{}", std::process::id()));
+        ensure_dir(&dir, 0o700).unwrap();
+        let path = dir.join("status.json");
+        let payloads: Vec<Vec<u8>> = (1..=4u8).map(|i| vec![b'a' + i; usize::from(i) * 4096]).collect();
+        write_atomic(&path, &payloads[0], 0o644).unwrap();
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let reader = {
+            let (path, payloads, stop) = (path.clone(), payloads.clone(), std::sync::Arc::clone(&stop));
+            std::thread::spawn(move || {
+                while !stop.load(Ordering::Relaxed) {
+                    let data = fs::read(&path).unwrap();
+                    assert!(payloads.contains(&data), "torn read of {} bytes", data.len());
+                }
+            })
+        };
+        let writers: Vec<_> = payloads
+            .iter()
+            .cloned()
+            .map(|data| {
+                let path = path.clone();
+                std::thread::spawn(move || {
+                    for _ in 0..200 {
+                        write_atomic(&path, &data, 0o644).unwrap();
+                    }
+                })
+            })
+            .collect();
+        for w in writers {
+            w.join().unwrap();
+        }
+        stop.store(true, Ordering::Relaxed);
+        reader.join().unwrap();
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1, "no temporary file left");
         fs::remove_dir_all(&dir).unwrap();
     }
 }

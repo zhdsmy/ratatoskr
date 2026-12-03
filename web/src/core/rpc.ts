@@ -27,7 +27,7 @@ export interface Transport {
   /** Resolves to true when the router answered with its login page (session expired). */
   post(body: unknown, timeoutMs: number): Promise<boolean>;
   /** A missing, half-written or unreadable file is `missing`, never an exception. */
-  get(name: string): Promise<GetOutcome>;
+  get(name: string, signal?: AbortSignal): Promise<GetOutcome>;
   upload(name: string, body: string, timeoutMs: number): Promise<void>;
 }
 
@@ -75,9 +75,9 @@ export function fetchTransport(): Transport {
       return false;
     },
 
-    async get(name) {
+    async get(name, signal) {
       try {
-        const response = await fetch(`/_temp/${name}`, { cache: "no-store", headers: HEADERS });
+        const response = await fetch(`/_temp/${name}`, { cache: "no-store", headers: HEADERS, signal });
         if (!response.ok) return { kind: "missing" };
         const text = await response.text();
         if (looksLikeHtml(text)) return { kind: "login" };
@@ -155,15 +155,28 @@ export interface Client {
   readStatusFile(): Promise<GetOutcome>;
 }
 
-const sleep = (ms: number, signal?: AbortSignal) =>
+/** Why `signal` aborted: the call's deadline or the caller. */
+const reasonOf = (signal: AbortSignal) => (signal.reason instanceof RpcError ? signal.reason : new RpcError("aborted"));
+
+const sleep = (ms: number, signal: AbortSignal) =>
   new Promise<void>((resolve, reject) => {
-    if (signal?.aborted) return reject(new RpcError("aborted"));
+    if (signal.aborted) return reject(reasonOf(signal));
     const timer = setTimeout(resolve, ms);
-    signal?.addEventListener("abort", () => {
+    signal.addEventListener("abort", () => {
       clearTimeout(timer);
-      reject(new RpcError("aborted"));
+      reject(reasonOf(signal));
     }, { once: true });
   });
+
+/** Settles like `promise`, or rejects once `signal` aborts, whichever is first. */
+function bounded<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
+  if (signal.aborted) return Promise.reject(reasonOf(signal));
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => reject(reasonOf(signal));
+    signal.addEventListener("abort", onAbort, { once: true });
+    promise.then(resolve, reject).finally(() => signal.removeEventListener("abort", onAbort));
+  });
+}
 
 export function createClient(
   transport: Transport = fetchTransport(),
@@ -176,28 +189,43 @@ export function createClient(
     const timeoutMs = options.timeoutMs ?? (async ? 120_000 : 60_000);
     const rid = newRid(random);
     const deadline = now() + timeoutMs;
-    if (input !== undefined) {
-      await transport.upload(`ratatoskr_rpc_${rid}.req`, JSON.stringify(input), 15_000);
-    }
-    seq = (seq + 1) % 1e9;
-    const login = await transport.post(
-      { id: seq, method: SCRIPT, params: [rpcParam(rid, target, async, lang)], fields: {} },
-      async ? 15_000 : Math.max(1000, timeoutMs),
-    );
-    if (login) throw new RpcError("login_expired");
-    // Sync calls have written their result before the POST returned; a short
-    // retry covers a slow file system. Async calls poll once a second.
-    const interval = async ? pollMs : syncPollMs;
-    for (;;) {
-      const got = await transport.get(`ratatoskr_rpc_${rid}.json`);
-      if (got.kind === "login") throw new RpcError("login_expired");
-      if (got.kind === "json") {
-        const env = readEnvelope(got.value, rid);
-        if (env.state === "done") return env.data as T;
-        if (env.progress !== undefined) onProgress?.(env.progress);
+    // Every step stops at the deadline or when the caller aborts, even if
+    // the router never answers.
+    const stop = new AbortController();
+    const timer = setTimeout(() => stop.abort(new RpcError("timeout")), timeoutMs);
+    const cancel = () => stop.abort(new RpcError("aborted"));
+    if (signal?.aborted) cancel();
+    else signal?.addEventListener("abort", cancel, { once: true });
+    try {
+      if (input !== undefined) {
+        await bounded(transport.upload(`ratatoskr_rpc_${rid}.req`, JSON.stringify(input), 15_000), stop.signal);
       }
-      if (now() >= deadline) throw new RpcError("timeout");
-      await sleep(interval, signal);
+      seq = (seq + 1) % 1e9;
+      const login = await bounded(
+        transport.post(
+          { id: seq, method: SCRIPT, params: [rpcParam(rid, target, async, lang)], fields: {} },
+          async ? 15_000 : Math.max(1000, timeoutMs),
+        ),
+        stop.signal,
+      );
+      if (login) throw new RpcError("login_expired");
+      // Sync calls have written their result before the POST returned; a short
+      // retry covers a slow file system. Async calls poll once a second.
+      const interval = async ? pollMs : syncPollMs;
+      for (;;) {
+        const got = await bounded(transport.get(`ratatoskr_rpc_${rid}.json`, stop.signal), stop.signal);
+        if (got.kind === "login") throw new RpcError("login_expired");
+        if (got.kind === "json") {
+          const env = readEnvelope(got.value, rid);
+          if (env.state === "done") return env.data as T;
+          if (env.progress !== undefined) onProgress?.(env.progress);
+        }
+        if (now() >= deadline) throw new RpcError("timeout");
+        await sleep(interval, stop.signal);
+      }
+    } finally {
+      clearTimeout(timer);
+      signal?.removeEventListener("abort", cancel);
     }
   }
 

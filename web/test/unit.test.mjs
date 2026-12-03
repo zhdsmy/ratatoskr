@@ -154,6 +154,26 @@ test("createClient times out when the result never arrives", async () => {
   await assert.rejects(client.call("load", undefined, { timeoutMs: 1000 }), (e) => e.code === "timeout");
 });
 
+test("createClient times out while a read hangs or answers too late", async () => {
+  const hang = fakeTransport({ get: () => new Promise(() => {}) });
+  const started = Date.now();
+  await assert.rejects(createClient(hang.transport).call("load", undefined, { timeoutMs: 20 }), (e) => e.code === "timeout");
+  assert.ok(Date.now() - started < 1000, "the deadline ends a hung read");
+
+  const late = fakeTransport({
+    get: (name) =>
+      new Promise((resolve) =>
+        setTimeout(() => resolve({ kind: "json", value: { state: "done", rid: /_([a-z0-9]{12})\.json/.exec(name)[1], data: 1 } }), 100),
+      ),
+  });
+  await assert.rejects(createClient(late.transport).call("load", undefined, { timeoutMs: 20 }), (e) => e.code === "timeout");
+
+  const stop = new AbortController();
+  const pending = createClient(hang.transport).call("load", undefined, { signal: stop.signal });
+  setTimeout(() => stop.abort(), 10);
+  await assert.rejects(pending, (e) => e.code === "aborted");
+});
+
 // ---- config helpers -------------------------------------------------------------
 
 function sampleConfig() {
