@@ -1,4 +1,4 @@
-import { useEffect, useId, useRef, useState } from "react";
+import { useCallback, useEffect, useId, useRef, useState } from "react";
 import { Badge } from "@cloudflare/kumo/components/badge";
 import { Banner } from "@cloudflare/kumo/components/banner";
 import { Button } from "@cloudflare/kumo/components/button";
@@ -7,14 +7,16 @@ import { Input } from "@cloudflare/kumo/components/input";
 import { Switch } from "@cloudflare/kumo/components/switch";
 import { Tabs } from "@cloudflare/kumo/components/tabs";
 import { useApp } from "../app/context";
+import { useMotion } from "../app/motion";
 import { ConfirmDialog } from "../components/ConfirmDialog";
-import { FlowDiagram } from "../components/FlowDiagram";
+import { FlowDiagram, type Replay } from "../components/FlowDiagram";
 import { Field, TextAreaField, TextField } from "../components/Fields";
 import { SectionCard } from "../components/SectionCard";
 import { newRule } from "../core/config";
+import { canReplay, replayCursor, replayDurations } from "../core/flow";
 import { formatTime } from "../core/format";
 import { translateOr } from "../i18n";
-import type { LuckyImportReply, Rule, RuleStatus } from "../core/types";
+import type { EventRecord, LuckyImportReply, Rule, RuleStatus } from "../core/types";
 import { RuleEditor } from "./rules/RuleEditor";
 
 function dnatSummary(rule: Rule, t: ReturnType<typeof useApp>["t"]): string {
@@ -169,16 +171,97 @@ function LuckyImport({ onClose }: { onClose: () => void }) {
   );
 }
 
+// The time of the last event each rule's flow has shown on this page. A
+// newer one replays once (PLAN §4.8 "回放").
+const shown = new Map<string, number>();
+
+/** Plays `event` step by step until it ends or is stopped. */
+function useReplay() {
+  const [replay, setReplay] = useState<Replay | null>(null);
+  const frame = useRef(0);
+  const stop = useCallback(() => {
+    cancelAnimationFrame(frame.current);
+    setReplay(null);
+  }, []);
+  const play = useCallback((event: EventRecord) => {
+    cancelAnimationFrame(frame.current);
+    const durations = replayDurations(event.steps);
+    let elapsed = 0;
+    let last = performance.now();
+    const tick = (now: number) => {
+      // A hidden page gets no frames; capping the gap resumes where it paused.
+      elapsed += Math.min(Math.max(now - last, 0), 100);
+      last = now;
+      const cursor = replayCursor(durations, elapsed);
+      if (cursor === null) {
+        setReplay(null);
+        return;
+      }
+      setReplay((r) => (r?.event === event && r.cursor === cursor ? r : { event, cursor }));
+      frame.current = requestAnimationFrame(tick);
+    };
+    setReplay({ event, cursor: -1 });
+    frame.current = requestAnimationFrame(tick);
+  }, []);
+  useEffect(() => () => cancelAnimationFrame(frame.current), []);
+  return { replay, play, stop };
+}
+
 /** The read-only flow of a saved rule with the results of its last event. */
 function RuleFlow({ rule, live }: { rule: Rule; live: RuleStatus | null }) {
-  const { lang, t } = useApp();
+  const { lang, tab, t } = useApp();
+  const motion = useMotion();
+  const { replay, play, stop } = useReplay();
   const ev = live?.last_event ?? null;
+
+  // While the rules tab shows this flow, a newer event replays once.
+  useEffect(() => {
+    if (!ev || tab !== "rules") return;
+    const before = shown.get(rule.id);
+    shown.set(rule.id, ev.time);
+    if (before !== undefined && ev.time > before && motion.active && canReplay(ev)) play(ev);
+    // The event's time identifies it; the status object changes every poll.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [rule.id, ev?.time, tab]);
+
+  const total = replay?.event.steps.length ?? 0;
   return (
     <div className="grid gap-3 border-t border-kumo-line pt-3">
-      <span className="text-xs text-kumo-subtle">
-        {ev ? t("flow.last", { event: translateOr(lang, "event", ev.kind), time: formatTime(ev.time) }) : t("flow.never")}
-      </span>
-      <FlowDiagram rule={rule} live={live} event={ev} />
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <span className="flex flex-wrap items-center gap-x-2 text-xs text-kumo-subtle">
+          <span aria-live="polite">
+            {replay
+              ? t("flow.replayTitle", { time: formatTime(replay.event.time), event: translateOr(lang, "event", replay.event.kind) })
+              : live?.busy
+                ? t("flow.running")
+                : ev
+                  ? t("flow.last", { event: translateOr(lang, "event", ev.kind), time: formatTime(ev.time) })
+                  : t("flow.never")}
+          </span>
+          {replay && replay.cursor >= 0 && total > 0 && (
+            <span>{t("flow.replayStep", { n: Math.min(replay.cursor + 1, total), total })}</span>
+          )}
+        </span>
+        <span className="flex flex-wrap items-center gap-3">
+          {replay ? (
+            <Button size="sm" variant="secondary" onClick={stop}>
+              {t("flow.stop")}
+            </Button>
+          ) : (
+            canReplay(ev) && (
+              <Button size="sm" variant="secondary" onClick={() => play(ev)}>
+                {t("flow.replay")}
+              </Button>
+            )
+          )}
+          {motion.reduced ? (
+            <span className="text-xs text-kumo-subtle">{t("flow.motionReduced")}</span>
+          ) : (
+            <Switch size="sm" label={t("flow.motion")} checked={motion.on} onCheckedChange={motion.set} />
+          )}
+        </span>
+      </div>
+      <FlowDiagram rule={rule} live={live} event={ev} replay={replay} />
     </div>
   );
 }
@@ -251,7 +334,8 @@ export function RulesPage() {
               return (
                 <li key={key} className="grid gap-3 rounded-lg border border-kumo-line p-3 @md:p-4">
                   <div className="flex flex-wrap items-center justify-between gap-3">
-                    <div className="flex min-w-0 flex-1 items-center gap-3">
+                    {/* The minimum width wraps the buttons on a narrow page instead of squeezing the name. */}
+                    <div className="flex min-w-[min(100%,15rem)] flex-1 items-center gap-3">
                       <Switch
                         aria-label={t("rules.enableN", { name: rule.name || rule.id })}
                         checked={rule.enabled}

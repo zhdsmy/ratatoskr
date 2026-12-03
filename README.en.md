@@ -27,7 +27,9 @@ DNAT → publish → notify.
   port. The sync stage (for example, changing a downstream app's listen
   port) runs first; the forward switches only when all of it succeeds.
 - **Flow diagram**: the rule editor and the rule list draw each rule's
-  stages with the results of its last run.
+  stages with the results of its last run. The rule list replays the last
+  run, once by itself when a new event arrives while the page is open.
+  Motion can be turned off and follows the system's reduced-motion setting.
 
 The page is available in Chinese and English, in dark and light appearance,
 with diagnostics (NAT type, port conflicts, firewall chain checks), logs and

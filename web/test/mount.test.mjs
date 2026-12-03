@@ -264,3 +264,56 @@ browserTest("a connection creates a prefilled rule", async (t) => {
   await page.getByRole("button", { name: "保存", exact: true }).click();
   await page.getByText("已保存并应用", { exact: false }).first().waitFor();
 });
+
+browserTest("a new event replays once on the rules tab and stops on request", async (t) => {
+  const { page, url } = await openPreview(t, { reducedMotion: "no-preference" });
+  await page.goto(url);
+  await ready(page);
+  await clickTab(page, "规则");
+  const row = page.getByRole("listitem").filter({ hasText: "qBittorrent" }).first();
+  await row.getByRole("button", { name: "流程", exact: true }).click();
+  // Waiting: only STUN → public address moves.
+  assert.deepEqual(await row.locator("[data-flow]").evaluateAll((els) => els.map((e) => e.dataset.flow)), ["flow", "off", "off", "off"]);
+  assert.equal(await row.locator(".rt-particle").count(), 1);
+  const motion = row.getByRole("switch", { name: "动效" });
+  await motion.click();
+  assert.equal(await row.locator(".rt-particle").count(), 0);
+  await motion.click();
+  assert.equal(await row.locator(".rt-particle").count(), 1);
+  // An older event only offers a replay.
+  assert.equal(await row.locator("[data-replay]").count(), 0);
+  await row.getByRole("button", { name: "回放", exact: true }).waitFor();
+
+  await clickTab(page, "概览");
+  await page.getByRole("listitem").filter({ hasText: "qBittorrent" }).first().getByRole("button", { name: "重新同步", exact: true }).click();
+  await clickTab(page, "规则");
+  // The status file is read every 5 seconds.
+  await row.locator("[data-replay]").waitFor({ timeout: 12_000 });
+  await row.getByText(/^回放 · .+ · 手动重新同步$/).waitFor();
+  await row.getByText(/^第 [1-3]\/3 步$/).waitFor();
+  await row.getByRole("button", { name: "停止", exact: true }).click();
+  assert.equal(await row.locator("[data-replay]").count(), 0);
+  await row.getByText(/^上次执行：手动重新同步 · /).waitFor();
+});
+
+browserTest("reduced motion keeps the flow still and replays only on request", async (t) => {
+  // `warning`: the Plex rule's STUN session is down.
+  const { page, url } = await openPreview(t, { warning: true });
+  await page.goto(url);
+  await ready(page);
+  await clickTab(page, "规则");
+  const plex = page.getByRole("listitem").filter({ hasText: "Plex" }).first();
+  await plex.getByRole("button", { name: "流程", exact: true }).click();
+  // STUN is down: the particle waits at the public address, still.
+  assert.equal(await plex.locator("[data-flow]").first().getAttribute("data-flow"), "held");
+  const row = page.getByRole("listitem").filter({ hasText: "qBittorrent" }).first();
+  await row.getByRole("button", { name: "流程", exact: true }).click();
+  await row.getByText("系统已开启减少动态效果，流程图不动").waitFor();
+  assert.equal(await row.locator(".rt-particle").count(), 0);
+  await row.getByRole("button", { name: "回放", exact: true }).click();
+  await row.getByText(/^第 [1-3]\/3 步$/).waitFor();
+  assert.equal(await row.locator(".rt-particle").count(), 0);
+  // The replay ends by itself and returns to the current state.
+  await row.locator("[data-replay]").waitFor({ state: "detached" });
+  await row.getByText(/^上次执行：获得映射 · /).waitFor();
+});

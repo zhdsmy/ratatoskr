@@ -22,3 +22,14 @@
 [data-mode="light"] {
   color-scheme: light;
 }
+
+/* Flow diagram particles (FlowDiagram.tsx): transform only, no @property. */
+@keyframes rt-flow-x {
+  from { transform: translateX(-100%); }
+  to { transform: translateX(0); }
+}
+
+@keyframes rt-flow-y {
+  from { transform: translateY(-100%); }
+  to { transform: translateY(0); }
+}

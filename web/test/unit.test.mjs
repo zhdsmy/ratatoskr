@@ -8,6 +8,7 @@ import {
   readEnvelope,
   rpcParam,
 } from "../src/core/rpc.ts";
+import { REPLAY_HOLD_MS, REPLAY_LEAD_MS, canReplay, replayCursor, replayDurations } from "../src/core/flow.ts";
 import {
   annotate,
   appAuth,
@@ -442,4 +443,21 @@ test("headerState and splitAddr", () => {
   assert.equal(headerState(true, false, null), "error");
   assert.equal(headerState(null, null, null), "unknown");
   assert.deepEqual(splitAddr("203.0.113.5:41001"), { ip: "203.0.113.5", port: "41001" });
+});
+
+test("a replay shows each step at least half a second and fits long runs", () => {
+  const step = (ms, stage = "sync") => ({ id: "s", name: "", type: "http", stage, status: "ok", message: "", attempts: 1, ms });
+  assert.deepEqual(replayDurations([step(0), step(1200), step(40)]), [500, 1200, 500]);
+  // 15 s recorded: scaled to 6 s in total, the short steps still get their half second.
+  assert.deepEqual(replayDurations([step(15000), step(0)]), [6000, 500]);
+  const d = [500, 1200];
+  assert.equal(replayCursor(d, 0), -1);
+  assert.equal(replayCursor(d, REPLAY_LEAD_MS), 0);
+  assert.equal(replayCursor(d, REPLAY_LEAD_MS + 500), 1);
+  assert.equal(replayCursor(d, REPLAY_LEAD_MS + 1700), 2, "holds the finished replay");
+  assert.equal(replayCursor(d, REPLAY_LEAD_MS + 1700 + REPLAY_HOLD_MS), null);
+  assert.equal(canReplay(null), false);
+  assert.equal(canReplay({ time: 1, kind: "mapped", addr: null, old: null, ok: true, steps: [step(1)], finished: 1 }), true);
+  // Events from before 0.4.0 have no stages.
+  assert.equal(canReplay({ time: 1, kind: "mapped", addr: null, old: null, ok: true, steps: [step(1, "")], finished: 1 }), false);
 });

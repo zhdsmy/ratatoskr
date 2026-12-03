@@ -4,6 +4,28 @@ All notable changes are listed here. Versions follow [Semantic Versioning](https
 
 ## [Unreleased]
 
+## [0.4.1] - 2026-12-04
+
+### Added
+
+- The rule list replays a rule's last run step by step: once by itself when
+  a new event arrives while the flow is open, or on request. The replay is
+  headed with the event's time and kind, shows its progress, scales the
+  recorded times with at least half a second per step, and can be stopped.
+- The flow diagram moves. While a session waits, particles run from STUN to
+  the public address; while the daemon runs the flow or the editor tests a
+  step, they run through every stage. During a STUN outage the particle
+  waits at the public address in the warning color. A disabled rule stays
+  still.
+- A motion switch on the flow diagram, kept in the browser. The diagram also
+  stays still when the system asks for reduced motion, and pauses while the
+  page is hidden.
+
+### Fixed
+
+- On a narrow page the rule list squeezed the enable switch and clipped the
+  rule details. The buttons now wrap below them.
+
 ## [0.4.0] - 2026-12-04
 
 ### Added
@@ -250,7 +272,8 @@ All notable changes are listed here. Versions follow [Semantic Versioning](https
   install and upgrade that keep the configuration and roll back on failure,
   uninstall, watchdog.
 
-[Unreleased]: https://github.com/zhdsmy/ratatoskr/compare/v0.4.0...HEAD
+[Unreleased]: https://github.com/zhdsmy/ratatoskr/compare/v0.4.1...HEAD
+[0.4.1]: https://github.com/zhdsmy/ratatoskr/compare/v0.4.0...v0.4.1
 [0.4.0]: https://github.com/zhdsmy/ratatoskr/compare/v0.3.3...v0.4.0
 [0.3.3]: https://github.com/zhdsmy/ratatoskr/compare/v0.3.2...v0.3.3
 [0.3.2]: https://github.com/zhdsmy/ratatoskr/compare/v0.3.1...v0.3.2

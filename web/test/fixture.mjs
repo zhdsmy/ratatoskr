@@ -5,7 +5,7 @@ import { chromium } from "playwright-core";
 import { createPreviewServer } from "../preview/server.mjs";
 
 export async function openPreview(t, options = {}) {
-  const { viewport = { width: 1100, height: 900 }, colorScheme = "light", ...serverOptions } = options;
+  const { viewport = { width: 1100, height: 900 }, colorScheme = "light", reducedMotion = "reduce", ...serverOptions } = options;
 
   const server = createPreviewServer({ asyncStepMs: 40, ...serverOptions });
   server.listen(0, "127.0.0.1");
@@ -20,7 +20,7 @@ export async function openPreview(t, options = {}) {
 
   const browser = await chromium.launch();
   t.after(() => browser.close(), { timeout: 10000 });
-  const context = await browser.newContext({ viewport, colorScheme, reducedMotion: "reduce" });
+  const context = await browser.newContext({ viewport, colorScheme, reducedMotion });
   const page = await context.newPage();
   page.setDefaultTimeout(8000);
 

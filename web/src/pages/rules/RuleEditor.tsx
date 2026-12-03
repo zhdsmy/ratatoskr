@@ -373,7 +373,13 @@ export function RuleEditor({ initial, onClose }: { initial: Rule; onClose: () =>
         }
       >
         <div ref={flowRef} className="grid gap-4">
-          <FlowDiagram rule={draft} live={live} event={live?.last_event ?? null} onSelect={openStep} />
+          <FlowDiagram
+            rule={draft}
+            live={live}
+            event={live?.last_event ?? null}
+            running={Object.values(tests).some((x) => x.running)}
+            onSelect={openStep}
+          />
           {draft.steps.length === 0 && <p className="text-sm text-kumo-subtle">{t("rule.noSteps")}</p>}
           {STAGES.map((stage) => {
             const items = draft.steps.flatMap((x, i) => (x.stage === stage ? [i] : []));
