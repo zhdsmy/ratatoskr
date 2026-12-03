@@ -120,4 +120,4 @@ v1 = 一期「闭环」（PLAN §1）。状态：`[ ]` 未开始、`[~]` 进行�
 - [x] T11.3 RPC `plex_link`；异步结果文件可以写带 `data` 的 `running` 进度
 - [x] T11.4 页面：认证方式选择、关联面板、按认证方式的权限说明和撤销步骤
 - [x] T11.5 发布，装到个人路由器；qBittorrent 换成 API 密钥、Plex 关联后检查连接
-- [ ] T11.6 Gist 动作的秘密字段 `secret`，内容用 `{{secret}}` 引用；发布 0.3.1，个人路由器的 Snell Gist 从 NAS 脚本迁到内置动作
+- [x] T11.6 Gist 动作的秘密字段 `secret`，内容用 `{{secret}}` 引用；发布 0.3.1，个人路由器的 Snell Gist 从 NAS 脚本迁到内置动作
