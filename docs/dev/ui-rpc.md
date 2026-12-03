@@ -31,7 +31,10 @@
 {"v": 1, "rid": "…", "target": "…", "state": "done", "data": { … }}
 {"v": 1, "rid": "…", "target": "…", "state": "error", "error": {"message": "中文说明"}}
 {"v": 1, "rid": "…", "target": "…", "state": "running"}
+{"v": 1, "rid": "…", "target": "…", "state": "running", "data": { … }}
 ```
+
+带 `data` 的 `running` 是异步调用在结果之前报告的进度，目前只有 `plex_link` 使用。页面读到后更新显示，继续等结果。
 
 `error.message` 来自后端，是中文。后端产生的其他说明文字也只有中文（`Check.detail`、`NatReport.summary`、`ActionResult.message`、规则的 `error` 和 `keepalive` 等），因为路由器上的消息统一用中文；`--lang` 目前不改变它们，页面原样显示。桥接脚本自己产生的错误用 `error.code`（`bridge_bad_request`、`bridge_backend_missing`、`bridge_crashed`、`bridge_dbus`），页面翻译这些代码。结果文件 10 分钟后被清理。
 
@@ -62,9 +65,10 @@
 | `import_lucky` | a | `{"url": string, "token": string}` 或 `{"json": 导出文本}` | `{"imported": [规则 id], "skipped": [{"name", "reason"}]}` |
 | `test_channel` | a | `{"channel": id}` | `{"message": string}`，用已保存的配置发一条测试通知 |
 | `app_check` | a | `{"app": id}` | `AppCheck`，见下文。只读，用已保存的配置 |
+| `plex_link` | a | `{"app": id}` | `{"linked": true}`；进度 `data` 是 `{"code", "url", "expires_in"}`，见下文 |
 | `ui` | s | `{"lang": "zh-CN" \| "en", "mode": "dark" \| "light" \| "system"}` | 同输入 |
 
-`probe`、`resync`、`fw_apply` 需要守护进程在运行，否则返回错误「守护进程未运行」。`test_action`、`test_channel`、`app_check` 只读取已保存的配置：页面在测试前先保存。
+`probe`、`resync`、`fw_apply` 需要守护进程在运行，否则返回错误「守护进程未运行」。`test_action`、`test_channel`、`app_check`、`plex_link` 只读取已保存的配置：页面在测试或关联前先保存。
 
 ### `load`
 
@@ -99,7 +103,7 @@
 
 - `channels/<渠道 id>/key`（Bark）、`channels/<id>/token`（Telegram）、`channels/<id>/url`（Webhook）
 - `channels/<id>/headers/<头名称>`，只限 `secret: true` 的头
-- `apps/<连接 id>/password`（qBittorrent、Download Station）、`apps/<连接 id>/token`（Plex）
+- `apps/<连接 id>/api_key`、`apps/<连接 id>/password`（qBittorrent）；`apps/<连接 id>/password`（Download Station）；`apps/<连接 id>/token`、`apps/<连接 id>/device_key`（Plex）
 - `rules/<规则 id>/actions/<动作 id>/token`（Gist）
 - `rules/<规则 id>/actions/<动作 id>/headers/<头名称>`（HTTP 动作里 `secret: true` 的头）
 
@@ -164,8 +168,8 @@
   },
   "channels": [{"id": "bark", "type": "bark", "…": "…", "copy": "", "icon": ""}],
   "apps": [
-    {"id": "qb", "name": "qBittorrent", "type": "qbittorrent", "url": "http://192.168.1.10:8080", "username": "admin", "password": "", "interval": 600},
-    {"id": "plex", "name": "Plex", "type": "plex", "url": "http://192.168.1.10:32400", "token": "", "interval": 600},
+    {"id": "qb", "name": "qBittorrent", "type": "qbittorrent", "url": "http://192.168.1.10:8080", "api_key": "", "username": "admin", "password": "", "interval": 600},
+    {"id": "plex", "name": "Plex", "type": "plex", "url": "http://192.168.1.10:32400", "token": "", "device_key": "", "interval": 600},
     {"id": "ds", "name": "Download Station", "type": "downloadstation", "url": "https://192.168.1.10:5001", "username": "ratatoskr", "password": "", "tls_name": "", "fingerprint": "", "interval": 1800}
   ],
   "rules": [{
@@ -180,7 +184,9 @@
 - `notify.channels` 为空表示不发全局通知。`down_after` 是秒数，60 到 86400。模板为空时用 `load.defaults.templates`。
 - 规则 `notify: false` 表示这条规则不发全局通知。`note` 最多 200 个字符，不能含控制字符。
 - Bark `copy` 是模板，留空时为公网地址；`icon` 是图标 URL，可以留空。
-- 连接 `url` 只写协议、主机和端口。`username` 留空的 qBittorrent 连接按白名单方式访问。Plex `token` 可以留空。`interval` 是对账间隔（秒），0 表示关闭，否则 60 到 86400。
+- 连接 `url` 只写协议、主机和端口。`interval` 是对账间隔（秒），0 表示关闭，否则 60 到 86400。
+- qBittorrent：`api_key` 非空时用 `Authorization: Bearer` 访问，不登录，`username` 和 `password` 不用（需要 qBittorrent 5.2 或更高版本）。`api_key` 为空时，有 `username` 就登录，没有就按白名单方式访问。
+- Plex：`device_key` 是关联 plex.tv 后保存的设备密钥（Ed25519 PKCS#8，base64），只由 `plex_link` 写入。它非空时连接向 plex.tv 换取服务器令牌，`token` 不用。两个都为空时按免认证网络访问。页面不能填写 `device_key`；换成其他认证方式时，页面把它的路径加入 `clear`。
 - Download Station 的证书：`tls_name` 按内置根证书校验，可以和 `url` 的主机不同；`fingerprint` 是服务器公钥（SPKI）SHA-256 的 64 位小写十六进制，填了就只认这个公钥。两个都空、`url` 又是 IP 时，HTTPS 连接会失败，「检查连接」返回公钥指纹供用户确认。`http://` 不校验证书。
 
 ### 状态
@@ -204,6 +210,18 @@
 
 `ActionResult` 增加 `class`：失败分类，`offline`、`auth`、`mismatch`、`setup` 或空。
 
+### `plex_link`
+
+1. 后端用连接已保存的设备密钥；没有就生成一把 Ed25519 密钥。
+2. 后端向 plex.tv 申请关联码（`POST https://clients.plex.tv/api/v2/pins`，带设备公钥 JWK），然后把结果文件写成带进度的 `running`：`{"code": "K7QX", "url": "https://plex.tv/link/?pin=K7QX", "expires_in": 900}`。
+3. 后端每 4 秒用设备密钥签的 JWT 查一次关联码。连不上 plex.tv 时继续等。
+4. 用户在 plex.tv/link 输入关联码后，后端在配置锁里把 `device_key` 写进配置，让守护进程重新加载，返回 `{"linked": true}`。
+5. 关联码过期（`expires_in`，限制在 60 秒到 30 分钟）时返回错误「关联码已过期，请重新关联」。
+
+页面停止等待不会中止路由器上的进程，它等到关联码过期才退出。关联成功后页面重新 `load`，再检查连接。
+
+服务器令牌和 plex.tv 令牌只存在内存里：plex.tv 令牌（7 天有效）按需用设备密钥续期，服务器令牌从 `GET /api/v2/resources` 里按服务器的 `machineIdentifier` 取。Plex 服务器返回 401 时，连接重新取一次令牌再试。
+
 ### `app_check`
 
 ```json
@@ -224,7 +242,7 @@
 |---|---|
 | `reach` | `ok`；`refused` `timeout` `dns` `error`（`params.message`）`http_status`（`params.status`）`bad_response` |
 | `tls` | `public`（`params.name`）`pinned`；`untrusted`（`params.spki`）`pin_mismatch`（`params.spki`）；`plain_http`（status 为 `warn`） |
-| `auth` | `login` `whitelist` `token` `allowed_network`；`bad_credentials` `banned` `unauthorized`（`params.status`）`dsm`（`params.code`）；`skipped` |
+| `auth` | `api_key` `login` `whitelist` `plex_tv` `token` `allowed_network`；`bad_key`（`params.status`）`bad_credentials` `banned` `unauthorized`（`params.status`）`unlinked` `no_server` `not_owner` `plextv_offline`（`params.message`）`dsm`（`params.code`）；`skipped` |
 | `permission` | `ok`；`not_admin` `forbidden` |
 | `port` | `ok`（`params.port`） |
 | `random_port` | `ok`；`on`（warn） |

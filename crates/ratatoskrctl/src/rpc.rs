@@ -4,12 +4,12 @@
 //! stored secret.
 
 use std::io::Read;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
 use ratatoskr_core::actions::{self, Http, Message};
-use ratatoskr_core::apps;
+use ratatoskr_core::apps::{self, plextv};
 use ratatoskr_core::config::{self, Config};
 use ratatoskr_core::ctl::{self, Request};
 use ratatoskr_core::notice;
@@ -48,18 +48,24 @@ pub fn run(paths: &Paths, args: &[String]) -> Result<(), String> {
         .take(INPUT_LIMIT)
         .read_to_string(&mut body)
         .map_err(|e| format!("读取输入：{e}"))?;
+    let out = paths.upload_dir.join(format!("ratatoskr_rpc_{rid}.json"));
+    // A long call shows what it has so far; the start matches the bridge's
+    // `running` envelope, so a crash is still reported.
+    let progress = |data: Value| {
+        let env = format!(r#"{{"v":1,"rid":"{rid}","target":"{target}","state":"running","data":{data}}}"#);
+        let _ = fsx::write_atomic(&out, env.as_bytes(), 0o644);
+    };
     let result = if body.trim().is_empty() {
-        handle(paths, &target, &Value::Null)
+        handle(paths, &target, &Value::Null, &progress)
     } else {
         serde_json::from_str(&body)
             .map_err(|e| format!("输入不是 JSON：{e}"))
-            .and_then(|input| handle(paths, &target, &input))
+            .and_then(|input| handle(paths, &target, &input, &progress))
     };
     let envelope = match result {
         Ok(data) => json!({"v": 1, "rid": rid, "target": target, "state": "done", "data": data}),
         Err(message) => json!({"v": 1, "rid": rid, "target": target, "state": "error", "error": {"message": message}}),
     };
-    let out = paths.upload_dir.join(format!("ratatoskr_rpc_{rid}.json"));
     fsx::write_atomic(&out, envelope.to_string().as_bytes(), 0o644).map_err(|e| format!("写入结果：{e}"))?;
     sweep(paths, &out);
     Ok(())
@@ -97,7 +103,7 @@ fn daemon(paths: &Paths, req: Request) -> Result<Value, String> {
     ctl::call(paths, &req, Duration::from_secs(30)).map(|d| d.unwrap_or(Value::Null))
 }
 
-fn handle(paths: &Paths, target: &str, input: &Value) -> Result<Value, String> {
+fn handle(paths: &Paths, target: &str, input: &Value, progress: &dyn Fn(Value)) -> Result<Value, String> {
     match target {
         "load" => load(paths),
         "status" => match ctl::call(paths, &Request::Status, Duration::from_secs(5)) {
@@ -150,6 +156,7 @@ fn handle(paths: &Paths, target: &str, input: &Value) -> Result<Value, String> {
         "import_lucky" => crate::lucky::import(paths, input),
         "test_channel" => test_channel(paths, text(input, "channel")?),
         "app_check" => app_check(paths, text(input, "app")?),
+        "plex_link" => plex_link(paths, text(input, "app")?, progress),
         "ui" => set_ui(input),
         _ => Err(format!("未知请求 {target}")),
     }
@@ -288,6 +295,66 @@ fn app_check(paths: &Paths, id: &str) -> Result<Value, String> {
         }
     }
     serde_json::to_value(check).map_err(|e| e.to_string())
+}
+
+/// Links a saved Plex connection to plex.tv (async): reports the PIN as
+/// progress, waits until the user enters it at plex.tv/link, then stores the
+/// device key. A stored key is reused, so plex.tv keeps one device for it.
+fn plex_link(paths: &Paths, id: &str, progress: &dyn Fn(Value)) -> Result<Value, String> {
+    let cfg = Config::load(&paths.config())?;
+    let app = cfg.app(id).ok_or("连接不存在")?;
+    let config::AppKind::Plex { device_key, .. } = &app.kind else {
+        return Err("这个连接不是 Plex".into());
+    };
+    let (stored, dev) = if device_key.is_empty() {
+        plextv::Device::generate()?
+    } else {
+        (device_key.clone(), plextv::Device::from_key(device_key)?)
+    };
+    let http = Http::new();
+    let timeout = Duration::from_secs(15);
+    let pin = plextv::create_pin(&http, &dev, timeout).map_err(|f| f.message)?;
+    let shown = json!({
+        "code": pin.code,
+        "url": format!("https://plex.tv/link/?pin={}", pin.code),
+        "expires_in": pin.expires_in,
+    });
+    progress(shown.clone());
+    let deadline = Instant::now() + Duration::from_secs(pin.expires_in.clamp(60, 1800));
+    loop {
+        std::thread::sleep(Duration::from_secs(4));
+        if Instant::now() >= deadline {
+            return Err("关联码已过期，请重新关联".into());
+        }
+        match plextv::pin_linked(&http, &dev, pin.id, timeout) {
+            Ok(true) => break,
+            Ok(false) => progress(shown.clone()),
+            Err(f) if f.class == apps::Class::Offline => progress(shown.clone()),
+            Err(f) if f.code == "not_found" => return Err("关联码已过期，请重新关联".into()),
+            Err(f) => return Err(f.message),
+        }
+    }
+    store_device_key(paths, id, &stored)?;
+    Ok(json!({"linked": true}))
+}
+
+fn store_device_key(paths: &Paths, id: &str, key: &str) -> Result<(), String> {
+    {
+        let _guard =
+            lock::acquire(&paths.config_lock(), Duration::from_secs(10)).map_err(|e| format!("配置锁：{e}"))?;
+        let mut cfg = Config::load(&paths.config())?;
+        let app = cfg.apps.iter_mut().find(|a| a.id == id).ok_or("关联期间连接被删除")?;
+        let config::AppKind::Plex { device_key, .. } = &mut app.kind else {
+            return Err("这个连接不是 Plex".into());
+        };
+        key.clone_into(device_key);
+        if !config::validate(&cfg).is_empty() {
+            return Err("配置校验未通过，设备密钥没有保存".into());
+        }
+        cfg.save(&paths.config()).map_err(|e| format!("写入配置：{e}"))?;
+    }
+    let _ = ctl::call(paths, &Request::Reload, Duration::from_secs(30));
+    Ok(())
 }
 
 fn nat_check(paths: &Paths, input: &Value) -> Result<Value, String> {

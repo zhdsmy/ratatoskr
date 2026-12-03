@@ -71,8 +71,8 @@ states this next to each connection. To revoke it, change the app:
 
 | App | Access the router has | How to revoke |
 |---|---|---|
-| qBittorrent | Full WebUI control, including "Run external program on completion" (commands on the qBittorrent host) | Change the WebUI password. With the whitelist method, remove the router IP from "Bypass authentication for clients in whitelisted IP subnets" |
-| Plex | Server owner level | Remove the router IP from "Settings → Network → List of IP addresses and networks that are allowed without auth". If you entered a token, remove its device under "Authorized Devices" in your Plex account |
+| qBittorrent | Full WebUI control, including "Run external program on completion" (commands on the qBittorrent host) | API key: delete or regenerate the API key under "Web UI → Authentication". User name and password: change the WebUI password. Whitelist: remove the router IP from "Bypass authentication for clients in whitelisted IP subnets" |
+| Plex | Server owner level; when linked through plex.tv, also access to plex.tv as your Plex account | Linked: remove Ratatoskr under "Settings → Authorized Devices" in Plex. Allowed network: remove the router IP from "Settings → Network → List of IP addresses and networks that are allowed without auth". Token: remove the token's device under "Authorized Devices" |
 | Download Station | Full NAS administrator (dedicated account) | Disable or delete the dedicated account in DSM "Control Panel → User & Group" |
 
 With the whitelist methods, LAN devices that reach qBittorrent or Plex

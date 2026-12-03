@@ -201,7 +201,7 @@ impl Exec<'_> {
                 ChannelKind::Telegram { api, .. } => api.starts_with("https://"),
                 ChannelKind::Webhook { url, .. } => url.starts_with("https://"),
             }),
-            ActionKind::App { app } => self.cfg.app(app).is_some_and(|a| a.kind.url().starts_with("https://")),
+            ActionKind::App { app } => self.cfg.app(app).is_some_and(|a| a.kind.needs_clock()),
             ActionKind::Ssh { .. } | ActionKind::Script { .. } => false,
         }
     }

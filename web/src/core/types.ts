@@ -103,14 +103,22 @@ export interface Notify {
 }
 
 export type AppKind =
-  | { type: "qbittorrent"; username: string; password: string }
-  | { type: "plex"; token: string }
+  | { type: "qbittorrent"; api_key: string; username: string; password: string }
+  | { type: "plex"; token: string; device_key: string }
   | { type: "downloadstation"; username: string; password: string; tls_name: string; fingerprint: string };
 
 /** A connection to a downstream app (ui-rpc.md §8). */
 export type App = Meta & { id: string; name: string; url: string; interval: number } & AppKind;
 export type AppType = AppKind["type"];
 export const APP_TYPES: AppType[] = ["qbittorrent", "plex", "downloadstation"];
+
+/** Progress of `plex_link`: the PIN to enter at plex.tv/link. */
+export interface PlexPin {
+  code: string;
+  url: string;
+  /** Seconds the PIN stays valid. */
+  expires_in: number;
+}
 
 export interface Config {
   schema: number;

@@ -1,4 +1,5 @@
-//! qBittorrent WebUI API v2: `listen_port` in the preferences.
+//! qBittorrent WebUI API v2: `listen_port` in the preferences. Auth is an
+//! API key (5.2 and later), a login, or the WebUI's IP whitelist.
 
 use std::time::Duration;
 
@@ -12,6 +13,8 @@ use crate::template::encode;
 pub(super) struct Qbit<'a> {
     http: &'a Http,
     base: String,
+    /// `Authorization: Bearer <key>`: no login, no session cookie.
+    key: Option<String>,
     cookie: Option<String>,
     timeout: Duration,
 }
@@ -19,6 +22,7 @@ pub(super) struct Qbit<'a> {
 pub(super) fn open<'a>(http: &'a Http, kind: &AppKind, timeout: Duration) -> Result<Qbit<'a>, Failure> {
     let AppKind::Qbittorrent {
         url,
+        api_key,
         username,
         password,
         ..
@@ -29,10 +33,11 @@ pub(super) fn open<'a>(http: &'a Http, kind: &AppKind, timeout: Duration) -> Res
     let mut q = Qbit {
         http,
         base: base(url).to_owned(),
+        key: (!api_key.is_empty()).then(|| api_key.clone()),
         cookie: None,
         timeout,
     };
-    if !username.is_empty() {
+    if q.key.is_none() && !username.is_empty() {
         q.login(username, password)?;
     }
     Ok(q)
@@ -44,6 +49,9 @@ impl Qbit<'_> {
             ("Referer".to_owned(), format!("{}/", self.base)),
             ("Origin".to_owned(), self.base.clone()),
         ];
+        if let Some(k) = &self.key {
+            h.push(("Authorization".to_owned(), format!("Bearer {k}")));
+        }
         if let Some(c) = &self.cookie {
             h.push(("Cookie".to_owned(), c.clone()));
         }
@@ -89,6 +97,16 @@ impl Qbit<'_> {
             .map_err(offline)?;
         match r.status {
             200 => serde_json::from_str(&r.body).map_err(|_| Failure::from("设置不是 JSON")),
+            // 5.2 and 5.3 answer a wrong key with 403, later versions with 401.
+            401 | 403 if self.key.is_some() => Err(Failure::new(
+                Class::Auth,
+                format!(
+                    "qBittorrent 拒绝了 API 密钥（HTTP {}）：密钥不对、已重新生成，或 qBittorrent 低于 5.2",
+                    r.status
+                ),
+            )
+            .code("bad_key")
+            .param("status", r.status)),
             403 => Err(Failure::new(
                 Class::Auth,
                 if self.cookie.is_some() {
@@ -138,7 +156,7 @@ impl Drop for Qbit<'_> {
 const KEYS: &[&str] = &["reach", "auth", "port", "random_port", "upnp"];
 
 pub(super) fn check(http: &Http, kind: &AppKind, timeout: Duration, c: &mut Check) {
-    let AppKind::Qbittorrent { username, .. } = kind else {
+    let AppKind::Qbittorrent { api_key, username, .. } = kind else {
         return;
     };
     let prefs = open(http, kind, timeout).and_then(|q| q.prefs());
@@ -147,7 +165,14 @@ pub(super) fn check(http: &Http, kind: &AppKind, timeout: Duration, c: &mut Chec
         Err(f) => return c.fail_at(&f, KEYS),
     };
     c.ok("reach", "ok");
-    c.ok("auth", if username.is_empty() { "whitelist" } else { "login" });
+    c.ok(
+        "auth",
+        match (api_key.is_empty(), username.is_empty()) {
+            (false, _) => "api_key",
+            (true, false) => "login",
+            (true, true) => "whitelist",
+        },
+    );
     match port_of(&prefs) {
         Ok(port) => {
             c.port = Some(port);

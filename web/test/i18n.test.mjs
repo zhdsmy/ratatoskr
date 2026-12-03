@@ -56,7 +56,10 @@ test("every contract code has a translation", () => {
   const appCodes = {
     reach: ["ok", "refused", "timeout", "dns", "error", "http_status", "bad_response"],
     tls: ["public", "pinned", "untrusted", "pin_mismatch", "plain_http"],
-    auth: ["login", "whitelist", "token", "allowed_network", "bad_credentials", "banned", "unauthorized", "dsm", "skipped"],
+    auth: [
+      "api_key", "bad_key", "login", "whitelist", "plex_tv", "unlinked", "no_server", "not_owner", "plextv_offline",
+      "token", "allowed_network", "bad_credentials", "banned", "unauthorized", "dsm", "skipped",
+    ],
     permission: ["ok", "not_admin", "forbidden"],
     port: ["ok"],
     random_port: ["ok", "on"],
@@ -71,8 +74,8 @@ test("every contract code has a translation", () => {
 
 test("every key built from a value exists", () => {
   const steps = {
-    qbittorrent: ["webui", "login", "whitelist", "random", "upnp", "port"],
-    plex: ["server", "network", "manual", "port"],
+    qbittorrent: ["webui", "apikey", "login", "whitelist", "random", "upnp", "port"],
+    plex: ["server", "link", "network", "token", "manual", "port"],
     downloadstation: ["account", "password", "admin", "https", "port"],
   };
   const keys = [];
@@ -84,6 +87,13 @@ test("every key built from a value exists", () => {
   for (const ev of ["update", "failure", "down", "up"]) keys.push(`notify.event.${ev}`, `notify.event.${ev}Desc`);
   for (const st of ["ok", "warn", "fail", "skip"]) keys.push(`appcheck.status.${st}`);
   for (const unit of ["s", "m", "h", "d"]) keys.push(`dur.${unit}`);
+  for (const [type, auths] of Object.entries({
+    qbittorrent: ["api_key", "login", "whitelist"],
+    plex: ["plex_tv", "network", "token"],
+    downloadstation: ["login"],
+  })) {
+    for (const auth of auths) if (type !== "downloadstation") keys.push(`conn.auth.${auth}`);
+  }
   keys.push("action.type.app");
   assert.deepEqual(keys.filter((k) => !(k in zhCN)), []);
 });

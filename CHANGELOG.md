@@ -4,6 +4,28 @@ All notable changes are listed here. Versions follow [Semantic Versioning](https
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-03
+
+### Added
+
+- qBittorrent connections can use an API key (qBittorrent 5.2 or later),
+  sent as a bearer token without a login. It is the default for new
+  connections; user name and password and the IP whitelist remain.
+- Plex connections can be linked to the owner's Plex account: the page
+  shows a code to enter at plex.tv/link, and the router keeps only a
+  device key. It gets the server token from plex.tv when needed, keeps
+  tokens in memory, and fetches a new one once when Plex rejects it.
+  Removing Ratatoskr from Plex's Authorized Devices revokes it. Linking is
+  the default for new Plex connections; the allowed network and a token
+  entered by hand remain.
+- Async page calls can report progress before their result.
+
+### Changed
+
+- The connection editor has a sign-in selector for qBittorrent and Plex;
+  saving one method clears the stored secrets of the others. The access
+  note and the revoke steps follow the selected method.
+
 ## [0.2.0] - 2026-12-03
 
 ### Added
@@ -127,7 +149,9 @@ All notable changes are listed here. Versions follow [Semantic Versioning](https
   install and upgrade that keep the configuration and roll back on failure,
   uninstall, watchdog.
 
-[Unreleased]: https://github.com/zhdsmy/ratatoskr/compare/v0.1.5...HEAD
+[Unreleased]: https://github.com/zhdsmy/ratatoskr/compare/v0.3.0...HEAD
+[0.3.0]: https://github.com/zhdsmy/ratatoskr/compare/v0.2.0...v0.3.0
+[0.2.0]: https://github.com/zhdsmy/ratatoskr/compare/v0.1.5...v0.2.0
 [0.1.5]: https://github.com/zhdsmy/ratatoskr/compare/v0.1.4...v0.1.5
 [0.1.4]: https://github.com/zhdsmy/ratatoskr/compare/v0.1.3...v0.1.4
 [0.1.3]: https://github.com/zhdsmy/ratatoskr/compare/v0.1.2...v0.1.3

@@ -11,6 +11,7 @@ import {
 import {
   actionSecrets,
   annotate,
+  appAuth,
   appSecrets,
   isLanIpv4,
   ruleFromApp,
@@ -28,6 +29,7 @@ import {
   stripMeta,
   uniqueId,
   unclaimed,
+  withAuth,
 } from "../src/core/config.ts";
 import { headerState, splitAddr } from "../src/core/format.ts";
 
@@ -104,6 +106,32 @@ test("createClient uploads input, posts the param and polls until done", async (
   assert.deepEqual(log.posts[0].fields, {});
 });
 
+test("createClient reports progress of a running call", async () => {
+  const { transport } = fakeTransport({
+    get(name, n) {
+      const rid = /_([a-z0-9]{12})\.json/.exec(name)[1];
+      if (n === 1) return { kind: "json", value: { v: 1, rid, state: "running" } };
+      if (n < 4) return { kind: "json", value: { v: 1, rid, state: "running", data: { code: `C${n}` } } };
+      return { kind: "json", value: { v: 1, rid, state: "done", data: { linked: true } } };
+    },
+  });
+  const seen = [];
+  const data = await createClient(transport, { pollMs: 1 }).call("plex_link", { app: "plex" }, {
+    async: true,
+    onProgress: (p) => seen.push(p.code),
+  });
+  assert.deepEqual(data, { linked: true });
+  assert.deepEqual(seen, ["C2", "C3"]);
+});
+
+test("createClient stops polling when aborted", async () => {
+  const { transport } = fakeTransport({ get: () => ({ kind: "missing" }) });
+  const stop = new AbortController();
+  const pending = createClient(transport, { pollMs: 5 }).call("plex_link", undefined, { async: true, signal: stop.signal });
+  setTimeout(() => stop.abort(), 20);
+  await assert.rejects(pending, (e) => e.code === "aborted");
+});
+
 test("createClient skips the upload without input", async () => {
   const { transport, log } = fakeTransport({
     get: (name) => ({ kind: "json", value: { state: "done", rid: /_([a-z0-9]{12})\.json/.exec(name)[1], data: 5 } }),
@@ -137,8 +165,8 @@ function sampleConfig() {
       templates: { update: { title: "", body: "" }, failure: { title: "", body: "" }, down: { title: "", body: "" }, up: { title: "", body: "" } },
     },
     apps: [
-      { id: "qb", name: "qBittorrent", type: "qbittorrent", url: "http://192.168.77.10:8080", username: "admin", password: "", interval: 600 },
-      { id: "plex", name: "Plex", type: "plex", url: "http://192.168.77.20:32400", token: "", interval: 600 },
+      { id: "qb", name: "qBittorrent", type: "qbittorrent", url: "http://192.168.77.10:8080", api_key: "", username: "admin", password: "", interval: 600 },
+      { id: "plex", name: "Plex", type: "plex", url: "http://192.168.77.20:32400", token: "", device_key: "", interval: 600 },
       { id: "ds", name: "", type: "downloadstation", url: "https://nas.example.com", username: "r", password: "", tls_name: "", fingerprint: "", interval: 1800 },
     ],
     channels: [
@@ -223,11 +251,41 @@ test("secret paths follow ui-rpc §4 and detect renames", () => {
 
   assert.deepEqual(clearList(new Set(["channels/bark/key", "channels/gone/key"]), saved), ["channels/bark/key"]);
 
-  const [qbPass] = appSecrets(cfg.apps[0]);
+  const [qbKey, qbPass] = appSecrets(cfg.apps[0]);
+  assert.deepEqual([qbKey.field, qbKey.path], ["api_key", "apps/qb/api_key"]);
   assert.deepEqual([qbPass.field, qbPass.path], ["password", "apps/qb/password"]);
   assert.equal(secretState(qbPass, new Set(["apps/qb/password"]), none), "saved");
-  assert.equal(secretState(appSecrets({ ...cfg.apps[0], id: "qb2" })[0], new Set(["apps/qb/password"]), none), "moved");
-  assert.equal(appSecrets(cfg.apps[1])[0].path, "apps/plex/token");
+  assert.equal(secretState(appSecrets({ ...cfg.apps[0], id: "qb2" })[1], new Set(["apps/qb/password"]), none), "moved");
+  assert.deepEqual(appSecrets(cfg.apps[1]).map((r) => r.path), ["apps/plex/token", "apps/plex/device_key"]);
+});
+
+test("a connection's sign-in comes from what it stores and saving one drops the others", () => {
+  const [qb, plex, ds] = annotate(sampleConfig()).apps;
+  const none = new Set();
+  // New connections start with the recommended method.
+  assert.equal(appAuth({ ...qb, $orig: undefined }, none), "api_key");
+  assert.equal(appAuth({ ...plex, $orig: undefined }, none), "plex_tv");
+  // Saved ones: a stored key wins, then a user name or token, then no sign-in.
+  assert.equal(appAuth(qb, new Set(["apps/qb/api_key"])), "api_key");
+  assert.equal(appAuth(qb, none), "login");
+  assert.equal(appAuth({ ...qb, username: "" }, none), "whitelist");
+  assert.equal(appAuth(plex, new Set(["apps/plex/device_key"])), "plex_tv");
+  assert.equal(appAuth(plex, new Set(["apps/plex/token"])), "token");
+  assert.equal(appAuth({ ...plex, token: "typed" }, none), "token");
+  assert.equal(appAuth(plex, none), "network");
+  assert.equal(appAuth(ds, none), "login");
+
+  const [keyed, dropQb] = withAuth({ ...qb, api_key: "qbt_x", password: "pw" }, "api_key", none);
+  assert.deepEqual([keyed.api_key, keyed.username, keyed.password], ["qbt_x", "", ""]);
+  assert.deepEqual([...dropQb].sort(), ["apps/qb/password"]);
+  const [login, dropLogin] = withAuth(qb, "login", new Set(["apps/qb/password"]));
+  assert.equal(login.username, "admin");
+  assert.deepEqual([...dropLogin].sort(), ["apps/qb/api_key", "apps/qb/password"]);
+  const [network, dropPlex] = withAuth({ ...plex, token: "t" }, "network", none);
+  assert.deepEqual([network.token, network.device_key], ["", ""]);
+  assert.deepEqual([...dropPlex].sort(), ["apps/plex/device_key", "apps/plex/token"]);
+  assert.deepEqual([...withAuth(plex, "plex_tv", none)[1]], ["apps/plex/token"]);
+  assert.deepEqual([...withAuth(ds, "login", none)[1]], []);
 });
 
 test("a rule created from a connection is prefilled by app type", () => {

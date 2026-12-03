@@ -8,6 +8,7 @@
 
 mod dsm;
 mod plex;
+pub mod plextv;
 mod qbit;
 
 use std::time::Duration;
@@ -163,6 +164,7 @@ impl Check {
     fn fail_at(&mut self, f: &Failure, keys: &[&'static str]) {
         let key = match (f.class, f.code) {
             (_, "untrusted" | "pin_mismatch") => "tls",
+            (_, "plextv_offline") => "auth",
             (Class::Offline, _) => "reach",
             (Class::Auth, _) => "auth",
             (_, "not_admin" | "forbidden") => "permission",
@@ -227,7 +229,7 @@ pub fn check(http: &Http, app: &App, timeout: Duration) -> Check {
 fn open<'a>(http: &'a Http, kind: &'a AppKind, timeout: Duration) -> Result<Box<dyn Session + 'a>, Failure> {
     match kind {
         AppKind::Qbittorrent { .. } => Ok(Box::new(qbit::open(http, kind, timeout)?)),
-        AppKind::Plex { .. } => Ok(Box::new(plex::open(http, kind, timeout))),
+        AppKind::Plex { .. } => Ok(Box::new(plex::open(http, kind, timeout)?)),
         AppKind::Downloadstation { .. } => Ok(Box::new(dsm::open(kind, timeout)?)),
     }
 }
@@ -257,6 +259,12 @@ fn reach_code(message: &str) -> &'static str {
     } else {
         "error"
     }
+}
+
+/// Is `stored` a usable plex.tv device key?
+#[must_use]
+pub fn valid_device_key(stored: &str) -> bool {
+    stored.len() <= 256 && plextv::Device::from_key(stored).is_ok()
 }
 
 /// The base URL without a trailing slash.
@@ -352,6 +360,52 @@ mod tests {
             seen.iter()
                 .all(|r| !r.contains("p&ss") && !r.contains("p%26ss") || r.contains("/login"))
         );
+    }
+
+    #[test]
+    fn qbittorrent_api_key_is_a_bearer_token_without_login() {
+        let mut port = 1000;
+        let (url, h) = serve(
+            3,
+            Box::new(move |line, body| match line.split(' ').nth(1).unwrap_or_default() {
+                "/api/v2/app/preferences" => (200, "", format!("{{\"listen_port\":{port}}}")),
+                "/api/v2/app/setPreferences" => {
+                    assert_eq!(body, "json=%7B%22listen_port%22%3A40001%7D");
+                    port = 40001;
+                    (200, "", String::new())
+                }
+                other => panic!("unexpected {other}"),
+            }),
+        );
+        let a = app(serde_json::json!({
+            "id": "qb", "type": "qbittorrent", "url": url,
+            "api_key": "qbt_abcdefghijklmnopqrstuvwxyz12", "username": "admin", "password": "unused"
+        }));
+        let got = sync(&Http::new(), &a, 40001, Duration::from_secs(5));
+        let seen = h.join().unwrap();
+        assert_eq!(got, Ok("端口 1000 → 40001，已回读确认".into()));
+        for req in &seen {
+            let lower = req.to_ascii_lowercase();
+            assert!(
+                lower.contains("authorization: bearer qbt_abcdefghijklmnopqrstuvwxyz12"),
+                "{req}"
+            );
+            assert!(!lower.contains("cookie:") && !req.contains("unused"), "{req}");
+        }
+    }
+
+    #[test]
+    fn qbittorrent_rejected_api_key_is_an_auth_failure() {
+        let (url, h) = serve(1, Box::new(|_, _| (403, "", "Forbidden".into())));
+        let a = app(serde_json::json!({
+            "id": "qb", "type": "qbittorrent", "url": url, "api_key": "qbt_wrong"
+        }));
+        let c = check(&Http::new(), &a, Duration::from_secs(5));
+        h.join().unwrap();
+        let got: Vec<(&str, &str, &str)> = c.items.iter().map(|i| (i.key, i.status, i.code)).collect();
+        assert_eq!(got[..2], [("reach", "ok", "ok"), ("auth", "fail", "bad_key")]);
+        assert_eq!(c.items[1].params["status"], 403);
+        assert!(!c.auth_ok());
     }
 
     #[test]

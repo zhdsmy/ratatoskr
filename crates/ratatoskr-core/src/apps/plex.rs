@@ -1,31 +1,48 @@
-//! Plex Media Server: `ManualPortMappingPort` in `/:/prefs`.
+//! Plex Media Server: `ManualPortMappingPort` in `/:/prefs`. Access is a
+//! token from plex.tv for the linked router (see [`super::plextv`]), a
+//! token entered by hand, or the server's `allowedNetworks`.
 
 use std::time::Duration;
 
 use serde_json::Value;
 
+use super::plextv::{self, Device};
 use super::{Check, Class, Failure, Session, base, offline, status_failure};
-use crate::actions::{Http, Req};
+use crate::actions::{Http, Reply, Req};
 use crate::config::AppKind;
 
 pub(super) struct Plex<'a> {
     http: &'a Http,
     base: String,
     token: String,
+    /// Linked through plex.tv: `token` comes from there.
+    device: Option<Device>,
+    /// The token was fetched again after a 401 during this session.
+    refreshed: bool,
     timeout: Duration,
 }
 
-pub(super) fn open<'a>(http: &'a Http, kind: &AppKind, timeout: Duration) -> Plex<'a> {
-    let (url, token) = match kind {
-        AppKind::Plex { url, token, .. } => (url.as_str(), token.clone()),
-        _ => ("", String::new()),
+pub(super) fn open<'a>(http: &'a Http, kind: &AppKind, timeout: Duration) -> Result<Plex<'a>, Failure> {
+    let AppKind::Plex {
+        url, token, device_key, ..
+    } = kind
+    else {
+        return Err("连接类型不符".into());
     };
-    Plex {
+    let mut p = Plex {
         http,
         base: base(url).to_owned(),
-        token,
+        token: token.clone(),
+        device: None,
+        refreshed: false,
         timeout,
+    };
+    if !device_key.is_empty() {
+        let dev = Device::from_key(device_key)?;
+        p.token = plextv::access_token(http, &dev, &p.base, timeout, false)?;
+        p.device = Some(dev);
     }
+    Ok(p)
 }
 
 impl Plex<'_> {
@@ -37,10 +54,24 @@ impl Plex<'_> {
         Req::new(method, url, self.timeout).headers(h)
     }
 
+    /// Sends; a 401 with a plex.tv token fetches a new one and tries once more.
+    fn send(&mut self, method: &str, url: &str) -> Result<Reply, Failure> {
+        let r = self.http.send(&self.req(method, url)).map_err(offline)?;
+        if r.status != 401 || self.refreshed {
+            return Ok(r);
+        }
+        let Some(dev) = &self.device else {
+            return Ok(r);
+        };
+        self.refreshed = true;
+        self.token = plextv::access_token(self.http, dev, &self.base, self.timeout, true)?;
+        self.http.send(&self.req(method, url)).map_err(offline)
+    }
+
     /// The two settings the adapter needs: manual mode and the port.
-    fn settings(&self) -> Result<(bool, u16), Failure> {
+    fn settings(&mut self) -> Result<(bool, u16), Failure> {
         let url = format!("{}/:/prefs", self.base);
-        let r = self.http.send(&self.req("GET", &url)).map_err(offline)?;
+        let r = self.send("GET", &url)?;
         if r.status != 200 {
             return Err(auth_or(&r));
         }
@@ -92,7 +123,7 @@ impl Session for Plex<'_> {
 
     fn write(&mut self, port: u16) -> Result<(), Failure> {
         let url = format!("{}/:/prefs?ManualPortMappingPort={port}", self.base);
-        let r = self.http.send(&self.req("PUT", &url)).map_err(offline)?;
+        let r = self.send("PUT", &url)?;
         if r.status == 200 { Ok(()) } else { Err(auth_or(&r)) }
     }
 }
@@ -100,13 +131,20 @@ impl Session for Plex<'_> {
 const KEYS: &[&str] = &["reach", "auth", "manual_port", "port"];
 
 pub(super) fn check(http: &Http, kind: &AppKind, timeout: Duration, c: &mut Check) {
-    let p = open(http, kind, timeout);
-    let (manual, port) = match p.settings() {
+    let (manual, port, method) = match open(http, kind, timeout).and_then(|mut p| {
+        let (manual, port) = p.settings()?;
+        let method = match (&p.device, p.token.is_empty()) {
+            (Some(_), _) => "plex_tv",
+            (None, false) => "token",
+            (None, true) => "allowed_network",
+        };
+        Ok((manual, port, method))
+    }) {
         Ok(s) => s,
         Err(f) => return c.fail_at(&f, KEYS),
     };
     c.ok("reach", "ok");
-    c.ok("auth", if p.token.is_empty() { "allowed_network" } else { "token" });
+    c.ok("auth", method);
     if manual {
         c.ok("manual_port", "ok");
     } else {

@@ -121,11 +121,15 @@ export function rpcParam(rid: string, target: string, async: boolean, lang: UiLa
 }
 
 /** What a result file means: keep waiting, a result, or an error. */
-export function readEnvelope(value: unknown, rid: string): { state: "wait" } | { state: "done"; data: unknown } {
+export function readEnvelope(
+  value: unknown,
+  rid: string,
+): { state: "wait"; progress?: unknown } | { state: "done"; data: unknown } {
   if (typeof value !== "object" || value === null) return { state: "wait" };
   const env = value as { rid?: unknown; state?: unknown; data?: unknown; error?: { message?: unknown; code?: unknown } };
   if (env.rid !== undefined && env.rid !== rid) return { state: "wait" };
-  if (env.state === "running") return { state: "wait" };
+  // A long call may report what it has so far (`plex_link`: the PIN).
+  if (env.state === "running") return env.data === undefined ? { state: "wait" } : { state: "wait", progress: env.data };
   if (env.state === "done") return { state: "done", data: env.data ?? null };
   if (env.state === "error") {
     const code = typeof env.error?.code === "string" ? env.error.code : "";
@@ -142,6 +146,8 @@ export interface CallOptions {
   timeoutMs?: number;
   lang?: UiLang;
   signal?: AbortSignal;
+  /** Data a running async call reports before its result. */
+  onProgress?: (data: unknown) => void;
 }
 
 export interface Client {
@@ -166,7 +172,7 @@ export function createClient(
   let seq = Math.floor(random() * 1e6);
 
   async function call<T>(target: string, input?: unknown, options: CallOptions = {}): Promise<T> {
-    const { async = false, lang = "zh-CN", signal } = options;
+    const { async = false, lang = "zh-CN", signal, onProgress } = options;
     const timeoutMs = options.timeoutMs ?? (async ? 120_000 : 60_000);
     const rid = newRid(random);
     const deadline = now() + timeoutMs;
@@ -188,6 +194,7 @@ export function createClient(
       if (got.kind === "json") {
         const env = readEnvelope(got.value, rid);
         if (env.state === "done") return env.data as T;
+        if (env.progress !== undefined) onProgress?.(env.progress);
       }
       if (now() >= deadline) throw new RpcError("timeout");
       await sleep(interval, signal);

@@ -16,7 +16,7 @@ const emptyAssets = new Map([
   ["/images/favicon.png", "image/png"],
 ]);
 
-const ASYNC_TARGETS = new Set(["test_action", "doctor", "nat_check", "ssh_trust", "import_lucky", "test_channel", "app_check"]);
+const ASYNC_TARGETS = new Set(["test_action", "doctor", "nat_check", "ssh_trust", "import_lucky", "test_channel", "app_check", "plex_link"]);
 const LAN_IP = "192.168.77.1";
 const PUBLIC_IP = "203.0.113.45";
 const DEFAULT_STUN = [
@@ -72,8 +72,8 @@ function sampleConfig() {
       templates: { ...emptyTemplates(), failure: { title: "", body: "公网地址：{{addr}}\n{{result}}\n{{note}}\n请检查 NAS" } },
     },
     apps: [
-      { id: "qb", name: "qBittorrent", type: "qbittorrent", url: "http://192.168.77.10:8080", username: "admin", password: "preview-qb-pass", interval: 600 },
-      { id: "plex", name: "Plex", type: "plex", url: "http://192.168.77.20:32400", token: "", interval: 600 },
+      { id: "qb", name: "qBittorrent", type: "qbittorrent", url: "http://192.168.77.10:8080", api_key: "qbt_previewkey", username: "", password: "", interval: 600 },
+      { id: "plex", name: "Plex", type: "plex", url: "http://192.168.77.20:32400", token: "", device_key: "", interval: 600 },
       { id: "ds", name: "Download Station", type: "downloadstation", url: "https://192.168.77.20:5001", username: "ratatoskr", password: "preview-ds-pass", tls_name: "", fingerprint: "", interval: 1800 },
     ],
     channels: [
@@ -131,9 +131,9 @@ function secretSlots(cfg) {
       for (const h of ch.headers) if (h.secret) out.push([`${base}/headers/${h.name}`, h, "value"]);
     }
   }
+  const appFields = { qbittorrent: ["api_key", "password"], plex: ["token", "device_key"], downloadstation: ["password"] };
   for (const app of cfg.apps) {
-    const field = app.type === "plex" ? "token" : "password";
-    out.push([`apps/${app.id}/${field}`, app, field]);
+    for (const field of appFields[app.type]) out.push([`apps/${app.id}/${field}`, app, field]);
   }
   for (const rule of cfg.rules) {
     for (const a of rule.actions) {
@@ -247,7 +247,7 @@ export function validate(cfg) {
       if (!app.password) push(`${p}.password`, "required");
       if (app.fingerprint && !/^[0-9a-f]{64}$/.test(app.fingerprint)) push(`${p}.fingerprint`, "invalid_value");
     }
-    if (app.type === "qbittorrent" && app.username && !app.password) push(`${p}.password`, "required");
+    if (app.type === "qbittorrent" && !app.api_key && app.username && !app.password) push(`${p}.password`, "required");
   });
   const appUser = new Map();
 
@@ -506,7 +506,20 @@ export function createPreviewServer({
     const port = appPort(app);
     if (app.type === "qbittorrent") {
       return {
-        items: [ok("reach"), ok("auth", app.username ? "login" : "whitelist"), ok("random_port"), ok("upnp"), ok("port", "ok", { port: port ?? 0 })],
+        items: [
+          ok("reach"),
+          ok("auth", app.api_key ? "api_key" : app.username ? "login" : "whitelist"),
+          ok("random_port"),
+          ok("upnp"),
+          ok("port", "ok", { port: port ?? 0 }),
+        ],
+        port,
+        resumed: false,
+      };
+    }
+    if (app.type === "plex" && (app.device_key || app.token)) {
+      return {
+        items: [ok("reach"), ok("auth", app.device_key ? "plex_tv" : "token"), ok("manual_port"), ok("port", "ok", { port: port ?? 0 })],
         port,
         resumed: false,
       };
@@ -781,6 +794,32 @@ export function createPreviewServer({
     }
   }
 
+  // plex_link: a code after one step, the link after eight (ui-rpc §8).
+  function linkPlex(rid, input) {
+    const target = "plex_link";
+    const later = (steps, run) => {
+      const timer = setTimeout(() => {
+        timers.delete(timer);
+        run();
+      }, asyncStepMs * steps);
+      timers.add(timer);
+    };
+    const app = config.apps.find((a) => a.id === input?.app);
+    if (!app || app.type !== "plex") {
+      later(1, () => finish(rid, target, () => {
+        throw new BackendError(app ? "这个连接不是 Plex" : "连接不存在");
+      }));
+      return;
+    }
+    const pin = { code: "K7QX", url: "https://plex.tv/link/?pin=K7QX", expires_in: 900 };
+    later(1, () => results.set(rid, { v: 1, rid, target, state: "running", data: pin }));
+    later(8, () => finish(rid, target, () => {
+      app.device_key = "preview-device-key";
+      app.token = "";
+      return { linked: true };
+    }));
+  }
+
   function dispatch(param) {
     const m = /^rpc:([a-z0-9]{12}):([a-z_]+):([sa]):(zh|en)$/.exec(param ?? "");
     if (!m) return false;
@@ -807,6 +846,10 @@ export function createPreviewServer({
       return true;
     }
     results.set(rid, { v: 1, rid, target, state: "running" });
+    if (target === "plex_link") {
+      linkPlex(rid, input);
+      return true;
+    }
     const timer = setTimeout(() => {
       timers.delete(timer);
       finish(rid, target, () => handler(input));

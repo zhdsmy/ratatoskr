@@ -124,7 +124,11 @@ pub enum AppKind {
     Qbittorrent {
         /// `http(s)://host:port` of the WebUI.
         url: String,
-        /// Empty: the router is in the WebUI auth whitelist.
+        /// WebUI API key (qBittorrent 5.2 and later), sent as a bearer
+        /// token. Set: `username` and `password` are not used.
+        #[serde(default)]
+        api_key: String,
+        /// Empty (and no key): the router is in the WebUI auth whitelist.
         #[serde(default)]
         username: String,
         #[serde(default)]
@@ -137,6 +141,11 @@ pub enum AppKind {
         /// Optional: the router may be in `allowedNetworks` instead.
         #[serde(default)]
         token: String,
+        /// plex.tv device key (Ed25519 PKCS#8, base64), stored once the
+        /// device is linked. Set: the token comes from plex.tv and `token`
+        /// is not used.
+        #[serde(default)]
+        device_key: String,
         #[serde(default = "interval_short")]
         interval: u32,
     },
@@ -189,6 +198,13 @@ impl AppKind {
     #[must_use]
     pub const fn listens(&self) -> bool {
         !matches!(self, Self::Plex { .. })
+    }
+
+    /// Does using the connection need a set clock (TLS, or signed
+    /// plex.tv requests)?
+    #[must_use]
+    pub fn needs_clock(&self) -> bool {
+        self.url().starts_with("https://") || matches!(self, Self::Plex { device_key, .. } if !device_key.is_empty())
     }
 
     #[must_use]
@@ -742,17 +758,28 @@ fn app(v: &mut Validator, p: &str, kind: &AppKind) {
     }
     let plain = |s: &str| s.chars().all(|c| !c.is_control()) && s.len() <= 256;
     match kind {
-        AppKind::Qbittorrent { username, password, .. } => {
+        AppKind::Qbittorrent {
+            api_key,
+            username,
+            password,
+            ..
+        } => {
+            if !api_key.bytes().all(|b| b.is_ascii_graphic()) || api_key.len() > 256 {
+                v.push(&format!("{p}.api_key"), "invalid_value");
+            }
             if !plain(username) {
                 v.push(&format!("{p}.username"), "invalid_value");
             }
-            if !username.is_empty() && password.is_empty() {
+            if api_key.is_empty() && !username.is_empty() && password.is_empty() {
                 v.push(&format!("{p}.password"), "required");
             }
         }
-        AppKind::Plex { token, .. } => {
+        AppKind::Plex { token, device_key, .. } => {
             if !token.bytes().all(|b| b.is_ascii_graphic()) {
                 v.push(&format!("{p}.token"), "invalid_value");
+            }
+            if !device_key.is_empty() && !crate::apps::valid_device_key(device_key) {
+                v.push(&format!("{p}.device_key"), "invalid_value");
             }
         }
         AppKind::Downloadstation {
@@ -1081,10 +1108,15 @@ fn secrets_mut(cfg: &mut Config) -> Vec<(String, &mut String)> {
     for app in &mut cfg.apps {
         let base = format!("apps/{}", app.id);
         match &mut app.kind {
-            AppKind::Qbittorrent { password, .. } | AppKind::Downloadstation { password, .. } => {
+            AppKind::Qbittorrent { api_key, password, .. } => {
+                out.push((format!("{base}/api_key"), api_key));
                 out.push((format!("{base}/password"), password));
             }
-            AppKind::Plex { token, .. } => out.push((format!("{base}/token"), token)),
+            AppKind::Downloadstation { password, .. } => out.push((format!("{base}/password"), password)),
+            AppKind::Plex { token, device_key, .. } => {
+                out.push((format!("{base}/token"), token));
+                out.push((format!("{base}/device_key"), device_key));
+            }
         }
     }
     for rule in &mut cfg.rules {

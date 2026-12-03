@@ -154,9 +154,9 @@ export function newApp(type: AppType, taken: string[], interval: number): App {
   const base = { $key: newKey(), id: uniqueId(type === "downloadstation" ? "ds" : type, taken, "app"), name: "", interval };
   switch (type) {
     case "qbittorrent":
-      return { ...base, type, url: "http://", username: "", password: "" };
+      return { ...base, type, url: "http://", api_key: "", username: "", password: "" };
     case "plex":
-      return { ...base, type, url: "http://", token: "" };
+      return { ...base, type, url: "http://", token: "", device_key: "" };
     case "downloadstation":
       return { ...base, type, url: "https://", username: "", password: "", tls_name: "", fingerprint: "" };
   }
@@ -255,10 +255,80 @@ export function actionSecrets(rule: Rule, action: Action): SecretRef[] {
   }
 }
 
+/** Fields that hold a stored secret, per connection type. */
+const SECRET_FIELDS: Record<AppType, string[]> = {
+  qbittorrent: ["api_key", "password"],
+  plex: ["token", "device_key"],
+  downloadstation: ["password"],
+};
+
+/** Secret fields of a connection, in the order of `SECRET_FIELDS`. */
 export function appSecrets(app: App): SecretRef[] {
-  const field = app.type === "plex" ? "token" : "password";
-  const orig = app.$orig !== undefined ? `apps/${app.$orig}/${field}` : null;
-  return [{ field, path: `apps/${app.id}/${field}`, origPath: orig }];
+  return SECRET_FIELDS[app.type].map((field) => ({
+    field,
+    path: `apps/${app.id}/${field}`,
+    origPath: app.$orig !== undefined ? `apps/${app.$orig}/${field}` : null,
+  }));
+}
+
+/** How a connection gets access to its app. */
+export type AppAuth = "api_key" | "login" | "whitelist" | "plex_tv" | "network" | "token";
+
+/** The methods each type offers; the first is the default for a new connection. */
+export const APP_AUTHS: Record<AppType, AppAuth[]> = {
+  qbittorrent: ["api_key", "login", "whitelist"],
+  plex: ["plex_tv", "network", "token"],
+  downloadstation: ["login"],
+};
+
+/** Fields a method uses; the type's other access fields are emptied on save. */
+const AUTH_FIELDS: Record<AppAuth, string[]> = {
+  api_key: ["api_key"],
+  login: ["username", "password"],
+  whitelist: [],
+  plex_tv: ["device_key"],
+  network: [],
+  token: ["token"],
+};
+const ACCESS_FIELDS: Record<AppType, string[]> = {
+  qbittorrent: ["api_key", "username", "password"],
+  plex: ["token", "device_key"],
+  downloadstation: [],
+};
+
+/** A string field of a connection by name; "" when the type has none. */
+export function appField(app: App, field: string): string {
+  const value = (app as unknown as Record<string, unknown>)[field];
+  return typeof value === "string" ? value : "";
+}
+
+/** The method a saved connection uses, from what it has stored. */
+export function appAuth(app: App, saved: ReadonlySet<string>): AppAuth {
+  if (app.$orig === undefined) return APP_AUTHS[app.type][0];
+  const has = (field: string) => appField(app, field) !== "" || saved.has(`apps/${app.$orig}/${field}`);
+  switch (app.type) {
+    case "qbittorrent":
+      return has("api_key") ? "api_key" : app.username ? "login" : "whitelist";
+    case "plex":
+      return has("device_key") ? "plex_tv" : has("token") ? "token" : "network";
+    case "downloadstation":
+      return "login";
+  }
+}
+
+/**
+ * A connection as saved with `auth`: the other methods' fields emptied, and
+ * their stored secrets added to `clear`.
+ */
+export function withAuth(app: App, auth: AppAuth, clear: ReadonlySet<string>): [App, Set<string>] {
+  const drop = new Set(clear);
+  const next: Record<string, unknown> = { ...app };
+  for (const field of ACCESS_FIELDS[app.type]) {
+    if (AUTH_FIELDS[auth].includes(field)) continue;
+    next[field] = "";
+    if (field !== "username") drop.add(`apps/${app.id}/${field}`);
+  }
+  return [next as unknown as App, drop];
 }
 
 /**

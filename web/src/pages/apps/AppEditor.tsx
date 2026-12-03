@@ -5,8 +5,11 @@ import { Banner } from "@cloudflare/kumo/components/banner";
 import { Button } from "@cloudflare/kumo/components/button";
 import { useApp } from "../../app/context";
 import { ConfirmDialog } from "../../components/ConfirmDialog";
-import { IssueList, NumberField, SecretField, TextField, useIssueTexts } from "../../components/Fields";
+import { IssueList, NumberField, SecretField, SelectField, TextField, useIssueTexts } from "../../components/Fields";
 import {
+  APP_AUTHS,
+  appAuth,
+  appField,
   appSecrets,
   clearList,
   differs,
@@ -15,11 +18,14 @@ import {
   secretState,
   slugify,
   uniqueId,
+  withAuth,
+  type AppAuth,
+  type SecretRef,
 } from "../../core/config";
 import type { App, Config, Issue } from "../../core/types";
-import { AppGuide, PermissionNote, type CheckState } from "./AppGuide";
+import { AppGuide, PermissionNote, type CheckState, type LinkState } from "./AppGuide";
 
-const APP_FIELDS = /^(id|name|url|username|password|token|tls_name|fingerprint|interval)$/;
+const APP_FIELDS = /^(id|name|url|api_key|username|password|token|tls_name|fingerprint|interval)$/;
 
 const URL_PLACEHOLDER: Record<App["type"], string> = {
   qbittorrent: "http://192.168.77.10:8080",
@@ -42,6 +48,8 @@ export function AppEditor({
   onDone,
   check,
   onCheck,
+  link,
+  onLink,
 }: {
   initial: App;
   /** Position in `config.apps`; the length for a new connection. */
@@ -50,6 +58,9 @@ export function AppEditor({
   check?: CheckState;
   /** Runs `app_check` on the saved connection with this ID. */
   onCheck: (id: string) => void;
+  link?: LinkState;
+  /** Runs `plex_link` on the saved connection with this ID. */
+  onLink: (id: string) => void;
 }) {
   const { config, data, savedSecrets, saveConfig, t } = useApp();
   const [draft, setDraft] = useState<App>(initial);
@@ -57,9 +68,12 @@ export function AppEditor({
   const [clear, setClear] = useState<Set<string>>(() => new Set());
   const [issues, setIssues] = useState<Issue[]>([]);
   const [saving, setSaving] = useState(false);
-  const [checkAnchor, setCheckAnchor] = useState<HTMLElement | null>(null);
+  // "Save first" before a check or a link of unsaved changes.
+  const [pending, setPending] = useState<{ anchor: HTMLElement; then: (id: string) => void } | null>(null);
+  const initialAuth = appAuth(initial, savedSecrets);
+  const [auth, setAuth] = useState<AppAuth>(initialAuth);
   const isNew = initial.$orig === undefined;
-  const dirty = isNew || differs(draft, initial) || clear.size > 0;
+  const dirty = isNew || differs(draft, initial) || clear.size > 0 || auth !== initialAuth;
 
   const map = useMemo(() => issuesUnder(issues, `apps.${index}`), [issues, index]);
   const others = issues.filter((i) => {
@@ -67,8 +81,7 @@ export function AppEditor({
     return !(i.path.startsWith(head) && APP_FIELDS.test(i.path.slice(head.length)));
   });
   const err = (f: string) => fieldIssues(map, f);
-  const [ref] = appSecrets(draft);
-  const secret = secretState(ref, savedSecrets, clear);
+  const refs = appSecrets(draft);
   const set = (patch: Partial<App>) => setDraft((d) => ({ ...d, ...patch }) as App);
   const taken = (config?.apps ?? []).filter((_, i) => i !== index).map((a) => a.id);
   const defaultInterval = data?.defaults.app_interval[draft.type] ?? 600;
@@ -78,24 +91,80 @@ export function AppEditor({
     id: useIssueTexts(err("id")),
     url: useIssueTexts(err("url")),
     username: useIssueTexts(err("username")),
-    secret: useIssueTexts(err(ref.field)),
+    api_key: useIssueTexts(err("api_key")),
+    password: useIssueTexts(err("password")),
+    token: useIssueTexts(err("token")),
     tls_name: useIssueTexts(err("tls_name")),
     fingerprint: useIssueTexts(err("fingerprint")),
     interval: useIssueTexts(err("interval")),
   };
 
-  async function save(next: App = draft): Promise<boolean> {
+  const secretSaved = (field: string) => {
+    const ref = refs.find((r) => r.field === field);
+    return ref !== undefined && secretState(ref, savedSecrets, clear) === "saved";
+  };
+  // A new plex.tv sign-in is linked right after saving.
+  const linked = !isNew && secretSaved("device_key");
+  const linkOnSave = auth === "plex_tv" && !linked;
+
+  /**
+   * Fields the chosen method needs. The backend reads an empty one as
+   * another method, so they are checked here. A plex.tv link is made after
+   * saving and needs nothing.
+   */
+  function missing(next: App): Issue[] {
+    const at = `apps.${index}`;
+    const need = (field: string): Issue[] => [{ path: `${at}.${field}`, code: "required" }];
+    if (next.type === "qbittorrent") {
+      if (auth === "api_key" && !next.api_key && !secretSaved("api_key")) return need("api_key");
+      if (auth === "login" && !next.username) return need("username");
+    }
+    if (next.type === "plex" && auth === "token" && !next.token && !secretSaved("token")) return need("token");
+    return [];
+  }
+
+  async function save(base: App = draft): Promise<boolean> {
     if (!config) return false;
+    const local = missing(base);
+    if (local.length > 0) {
+      setIssues(local);
+      return false;
+    }
+    const [next, drop] = withAuth(base, auth, clear);
     setSaving(true);
     const apps = [...config.apps];
     if (isNew) apps.push(next);
     else apps[index] = next;
     const rules = isNew ? config.rules : renameApp(config, initial.id, next.id);
-    const out = await saveConfig({ ...config, apps, rules }, clearList(clear, savedSecrets));
+    const out = await saveConfig({ ...config, apps, rules }, clearList(drop, savedSecrets));
     setSaving(false);
     if (out && !out.saved) setIssues(out.issues);
     if (out?.saved) onDone();
     return out?.saved === true;
+  }
+
+  function secretField(ref: SecretRef, label: string, errors: string[], description?: string) {
+    return (
+      <SecretField
+        label={label}
+        value={appField(draft, ref.field)}
+        state={secretState(ref, savedSecrets, clear)}
+        errors={errors}
+        description={description}
+        onChange={(v) => set({ [ref.field]: v } as Partial<App>)}
+        onClear={() => {
+          set({ [ref.field]: "" } as Partial<App>);
+          setClear((c) => new Set([...c, ref.path]));
+        }}
+        onUndoClear={() =>
+          setClear((c) => {
+            const next = new Set(c);
+            next.delete(ref.path);
+            return next;
+          })
+        }
+      />
+    );
   }
 
   const plain = /^http:\/\//i.test(draft.url.trim());
@@ -141,36 +210,33 @@ export function AppEditor({
           onChange={(interval) => set({ interval })}
         />
 
-        {draft.type !== "plex" && (
+        {draft.type !== "downloadstation" && (
+          <SelectField<AppAuth>
+            label={t("conn.auth")}
+            value={auth}
+            items={Object.fromEntries(APP_AUTHS[draft.type].map((m) => [m, t(`conn.auth.${m}`)])) as Record<AppAuth, string>}
+            onChange={(next) => {
+              setAuth(next);
+              setIssues([]);
+            }}
+          />
+        )}
+        {draft.type === "qbittorrent" && auth === "api_key" &&
+          secretField(refs[0], t("conn.qb.apiKey"), e.api_key, t("conn.qb.apiKeyDesc"))}
+        {(draft.type === "downloadstation" || (draft.type === "qbittorrent" && auth === "login")) && (
           <TextField
             label={t("conn.username")}
             value={draft.username}
             errors={e.username}
             mono
-            placeholder={draft.type === "qbittorrent" ? t("conn.qb.usernamePlaceholder") : undefined}
             description={draft.type === "downloadstation" ? t("conn.ds.usernameDesc") : undefined}
             onChange={(username) => set({ username: username.trim() })}
           />
         )}
-        <SecretField
-          label={draft.type === "plex" ? t("conn.plex.token") : t("conn.password")}
-          value={draft.type === "plex" ? draft.token : draft.password}
-          state={secret}
-          errors={e.secret}
-          description={draft.type === "plex" ? t("conn.plex.tokenDesc") : undefined}
-          onChange={(v) => set({ [ref.field]: v } as Partial<App>)}
-          onClear={() => {
-            set({ [ref.field]: "" } as Partial<App>);
-            setClear((c) => new Set([...c, ref.path]));
-          }}
-          onUndoClear={() =>
-            setClear((c) => {
-              const next = new Set(c);
-              next.delete(ref.path);
-              return next;
-            })
-          }
-        />
+        {(draft.type === "downloadstation" || auth === "login") &&
+          secretField(refs[refs.length - 1], t("conn.password"), e.password)}
+        {draft.type === "plex" && auth === "token" &&
+          secretField(refs[0], t("conn.plex.token"), e.token, t("conn.plex.tokenDesc"))}
         {draft.type === "downloadstation" && (
           <>
             <TextField
@@ -195,7 +261,7 @@ export function AppEditor({
         )}
       </div>
 
-      {draft.type === "qbittorrent" && !draft.username && (
+      {draft.type === "qbittorrent" && auth === "whitelist" && (
         <Banner variant="alert" title={t("conn.qb.whitelistTitle")} description={t("conn.qb.whitelistDesc")} />
       )}
       {draft.type === "downloadstation" && plain && (
@@ -205,10 +271,17 @@ export function AppEditor({
         <p className="text-xs text-kumo-subtle">{t("conn.ds.tlsEither")}</p>
       )}
 
-      <PermissionNote type={draft.type} />
+      <PermissionNote type={draft.type} auth={auth} />
       <AppGuide
         app={draft}
+        auth={auth}
         check={isNew ? undefined : check}
+        link={link}
+        linked={auth === "plex_tv" && linked}
+        onLink={(anchor) => {
+          if (dirty) setPending({ anchor, then: onLink });
+          else onLink(draft.id);
+        }}
         trusting={saving}
         onTrust={(fingerprint) => {
           const next = { ...draft, fingerprint } as App;
@@ -235,30 +308,39 @@ export function AppEditor({
             loading={check?.running}
             disabled={saving || check?.running}
             onClick={(ev) => {
-              if (dirty) setCheckAnchor(ev.currentTarget);
+              if (dirty) setPending({ anchor: ev.currentTarget, then: onCheck });
               else onCheck(draft.id);
             }}
           >
             {t("apps.check")}
           </Button>
-          <Button variant="primary" loading={saving} disabled={saving || !dirty} onClick={() => void save()}>
-            {t("common.save")}
+          <Button
+            variant="primary"
+            loading={saving}
+            disabled={saving || !dirty}
+            onClick={() => {
+              const id = draft.id;
+              void save().then((ok) => ok && linkOnSave && onLink(id));
+            }}
+          >
+            {linkOnSave ? t("apps.saveAndLink") : t("common.save")}
           </Button>
         </div>
       </div>
       <ConfirmDialog
-        open={checkAnchor !== null}
-        anchor={checkAnchor}
+        open={pending !== null}
+        anchor={pending?.anchor ?? null}
         onOpenChange={(o) => {
-          if (!o) setCheckAnchor(null);
+          if (!o) setPending(null);
         }}
-        title={t("apps.saveFirst")}
-        description={t("apps.saveFirstDesc")}
-        confirmLabel={t("apps.saveAndCheck")}
+        title={t(pending?.then === onLink ? "apps.saveFirstLink" : "apps.saveFirst")}
+        description={t(pending?.then === onLink ? "apps.saveFirstLinkDesc" : "apps.saveFirstDesc")}
+        confirmLabel={t(pending?.then === onLink ? "apps.saveAndLink" : "apps.saveAndCheck")}
         onConfirm={async () => {
-          setCheckAnchor(null);
+          const then = pending?.then;
+          setPending(null);
           const id = draft.id;
-          if (await save()) onCheck(id);
+          if ((await save()) && then) then(id);
         }}
       />
     </div>

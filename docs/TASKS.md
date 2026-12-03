@@ -110,3 +110,13 @@ v1 = 一期「闭环」（PLAN §1）。状态：`[ ]` 未开始、`[~]` 进行�
 - [x] T10.1 对账：按连接的间隔，在动作队列里执行；监听类先连 TCP；不一致时跑 `drift` 事件
 - [x] T10.2 文档：README、CHANGELOG、`docs/dev/ui-rpc.md`、softcenter-design 的引导模式
 - [x] T10.3 发布 v0.2.0，装到个人路由器；下游设置和迁移由用户按引导操作后再做
+
+## M9 令牌接入
+
+用令牌代替账号密码和白名单：qBittorrent 用 API 密钥，Plex 关联 plex.tv。Download Station 没有令牌接口，继续用专用账号。
+
+- [x] T11.1 qBittorrent：`api_key` 字段，`Authorization: Bearer` 访问，不登录；`api_key` 和 `bad_key` 检查代码
+- [x] T11.2 Plex：`device_key` 字段；Ed25519 设备密钥、PIN 关联、令牌续期、从 plex.tv resources 取服务器令牌；令牌只在内存；PMS 401 时重取一次
+- [x] T11.3 RPC `plex_link`；异步结果文件可以写带 `data` 的 `running` 进度
+- [x] T11.4 页面：认证方式选择、关联面板、按认证方式的权限说明和撤销步骤
+- [ ] T11.5 发布，装到个人路由器；qBittorrent 换成 API 密钥、Plex 关联后检查连接

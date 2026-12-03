@@ -10,22 +10,25 @@ import { useApp } from "../app/context";
 import { Ago } from "../components/Bits";
 import { ConfirmDialog } from "../components/ConfirmDialog";
 import { SectionCard } from "../components/SectionCard";
-import { newApp, ruleFromApp } from "../core/config";
+import { appAuth, newApp, ruleFromApp } from "../core/config";
 import { formatTime } from "../core/format";
 import { translateOr } from "../i18n";
-import { APP_TYPES, type App, type AppCheck, type AppType } from "../core/types";
+import { RpcError } from "../core/rpc";
+import { APP_TYPES, type App, type AppCheck, type AppType, type PlexPin } from "../core/types";
 import { AppEditor } from "./apps/AppEditor";
-import { AppGuide, PermissionNote, type CheckState } from "./apps/AppGuide";
+import { AppGuide, PermissionNote, permKey, type CheckState, type LinkState } from "./apps/AppGuide";
 
 type Mode = "guide" | "edit";
 
 export function AppsPage() {
-  const { config, data, status, lang, overlays, call, saveConfig, openNewRule, notify, t, tError } = useApp();
+  const { config, data, status, lang, overlays, savedSecrets, call, reload, saveConfig, openNewRule, notify, t, tError } =
+    useApp();
   const [addType, setAddType] = useState<AppType>("qbittorrent");
   const [newDraft, setNewDraft] = useState<App | null>(null);
   // Open cards by connection ID.
   const [modes, setModes] = useState<Record<string, Mode>>({});
   const [checks, setChecks] = useState<Record<string, CheckState>>({});
+  const [links, setLinks] = useState<Record<string, LinkState>>({});
   const [trusting, setTrusting] = useState<string | null>(null);
   const [deleteTarget, setDeleteTarget] = useState<{ app: App; anchor: HTMLElement } | null>(null);
 
@@ -50,6 +53,40 @@ export function AppsPage() {
       if (result.resumed) notify({ title: t("apps.check.resumed"), variant: "success" });
     } catch (err) {
       setChecks((c) => ({ ...c, [id]: { running: false, error: tError(err) } }));
+    }
+  }
+
+  /** Links a Plex connection to the owner's account through plex.tv, then checks it. */
+  async function runLink(id: string) {
+    const stop = new AbortController();
+    const update = (next: LinkState | null) =>
+      setLinks((l) => {
+        const out = { ...l };
+        if (next) out[id] = next;
+        else delete out[id];
+        return out;
+      });
+    const cancel = () => {
+      stop.abort();
+      update(null);
+    };
+    setModes((m) => (m[id] ? m : { ...m, [id]: "guide" }));
+    update({ running: true, cancel });
+    try {
+      // The code lives 15 minutes; the router gives up when it expires.
+      await call("plex_link", { app: id }, {
+        async: true,
+        timeoutMs: 31 * 60_000,
+        signal: stop.signal,
+        onProgress: (pin) => update({ running: true, pin: pin as PlexPin, cancel }),
+      });
+      update(null);
+      notify({ title: t("apps.link.done"), variant: "success" });
+      await reload();
+      void runCheck(id);
+    } catch (err) {
+      if (err instanceof RpcError && err.code === "aborted") return;
+      update({ running: false, error: tError(err) });
     }
   }
 
@@ -102,7 +139,10 @@ export function AppsPage() {
               const mode = modes[app.id];
               const live = status?.apps?.find((s) => s.id === app.id);
               const check = checks[app.id];
+              const link = links[app.id];
               const used = users(app.id);
+              // A link in progress shows its step before the device key is saved.
+              const auth = link ? "plex_tv" : appAuth(app, savedSecrets);
               return (
                 <li key={app.$key} className="grid gap-3 rounded-lg border border-kumo-line p-3 @md:p-4">
                   <div className="flex flex-wrap items-center justify-between gap-2">
@@ -186,14 +226,20 @@ export function AppsPage() {
                       onDone={() => setMode(app.id, null)}
                       check={check}
                       onCheck={(id) => void runCheck(id)}
+                      link={link}
+                      onLink={(id) => void runLink(id)}
                     />
                   )}
                   {mode === "guide" && (
                     <div className="grid gap-4 border-t border-kumo-line pt-4">
-                      <PermissionNote type={app.type} />
+                      <PermissionNote type={app.type} auth={auth} />
                       <AppGuide
                         app={app}
+                        auth={auth}
                         check={check}
+                        link={link}
+                        linked={savedSecrets.has(`apps/${app.id}/device_key`)}
+                        onLink={() => void runLink(app.id)}
                         trusting={trusting === app.id}
                         onTrust={(spki) => void trust(app, spki)}
                       />
@@ -221,6 +267,7 @@ export function AppsPage() {
                   index={config.apps.length}
                   onDone={() => setNewDraft(null)}
                   onCheck={(id) => void runCheck(id)}
+                  onLink={(id) => void runLink(id)}
                 />
               </li>
             )}
@@ -250,7 +297,7 @@ export function AppsPage() {
         {deleteTarget && (
           <div className="grid gap-1 text-xs text-kumo-subtle">
             <span className="font-medium text-kumo-strong">{t("apps.revokeTitle")}</span>
-            <span>{t(`apps.perm.${deleteTarget.app.type}.revoke`)}</span>
+            <span>{t(permKey(deleteTarget.app.type, appAuth(deleteTarget.app, savedSecrets), "revoke"))}</span>
           </div>
         )}
       </ConfirmDialog>
