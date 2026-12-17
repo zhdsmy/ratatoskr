@@ -2,13 +2,55 @@
 # Prints THIRD_PARTY_NOTICES.md: the Rust crates compiled into ratatoskrctl
 # and the npm packages bundled into the page, with version, license and
 # source, read from Cargo.lock (via cargo tree) and web/package-lock.json.
+# Fails, printing nothing, when a tool is missing or a list comes out empty.
 set -eu
 
 ROOT="$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)"
 cd "$ROOT"
 
+fail() {
+	printf 'notices: %s\n' "$*" >&2
+	exit 1
+}
+
+work="$(mktemp -d)"
+trap 'rm -rf "${work}"' EXIT
+
+type cargo >/dev/null 2>&1 || fail "cargo not found"
+[ -f web/package-lock.json ] || fail "web/package-lock.json not found"
+type jq >/dev/null 2>&1 || fail "jq not found"
+
 version="$(tr -d ' \t\r\n' <plugin/ratatoskr/version)"
 rust="$(sed -n 's/^channel = "\(.*\)"$/\1/p' rust-toolchain.toml)"
+[ -n "${version}" ] || fail "plugin/ratatoskr/version is empty"
+[ -n "${rust}" ] || fail "no Rust channel in rust-toolchain.toml"
+
+if ! cargo tree --locked -e normal,no-proc-macro --target aarch64-unknown-linux-musl -p ratatoskrctl \
+	--prefix none -f '{p}|{l}|{r}' >"${work}/tree" 2>"${work}/tree.err"; then
+	cat "${work}/tree.err" >&2
+	fail "cargo tree failed"
+fi
+sed 's/ (\*)$//' "${work}/tree" |
+	awk -F'|' '
+		$1 ~ /\(/ { next }                       # workspace crates carry a path
+		{ split($1, p, " v"); key = p[1] " " p[2]
+		  if (!(key in seen)) { seen[key] = 1; printf "| %s | %s | %s | %s |\n", p[1], p[2], $2, $3 } }' |
+	LC_ALL=C sort >"${work}/crates"
+[ -s "${work}/crates" ] || fail "cargo tree listed no crates"
+if grep -q '^| [^|]* | [^|]* |  |' "${work}/crates"; then
+	fail "a crate has no license: $(grep '^| [^|]* | [^|]* |  |' "${work}/crates" | head -n 1)"
+fi
+
+if ! jq -r '.packages | to_entries[]
+		| select(.key | startswith("node_modules/"))
+		| select(.value.dev != true)
+		| "| \(.key | sub("^.*node_modules/"; "")) | \(.value.version) | \(.value.license // "see package") |"' \
+	web/package-lock.json >"${work}/npm.raw" 2>"${work}/npm.err"; then
+	cat "${work}/npm.err" >&2
+	fail "jq could not read web/package-lock.json"
+fi
+LC_ALL=C sort -u "${work}/npm.raw" >"${work}/npm"
+[ -s "${work}/npm" ] || fail "web/package-lock.json lists no bundled package"
 
 cat <<EOF
 # Third-party notices
@@ -25,14 +67,7 @@ ${rust} (standard library: MIT OR Apache-2.0) and linked with musl libc (MIT).
 | Crate | Version | License | Repository |
 |---|---|---|---|
 EOF
-cargo tree --locked -e normal,no-proc-macro --target aarch64-unknown-linux-musl -p ratatoskrctl \
-	--prefix none -f '{p}|{l}|{r}' 2>/dev/null |
-	sed 's/ (\*)$//' |
-	awk -F'|' '
-		$1 ~ /\(/ { next }                       # workspace crates carry a path
-		{ split($1, p, " v"); key = p[1] " " p[2]
-		  if (!(key in seen)) { seen[key] = 1; printf "| %s | %s | %s | %s |\n", p[1], p[2], $2, $3 } }' |
-	LC_ALL=C sort
+cat "${work}/crates"
 
 cat <<'EOF'
 
@@ -41,10 +76,4 @@ cat <<'EOF'
 | Package | Version | License |
 |---|---|---|
 EOF
-if [ -f web/package-lock.json ]; then
-	jq -r '.packages | to_entries[]
-		| select(.key | startswith("node_modules/"))
-		| select(.value.dev != true)
-		| "| \(.key | sub("^.*node_modules/"; "")) | \(.value.version) | \(.value.license // "see package") |"' \
-		web/package-lock.json | LC_ALL=C sort -u
-fi
+cat "${work}/npm"

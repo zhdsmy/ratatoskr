@@ -10,7 +10,10 @@ import { hasKey, t as translate } from "../../i18n";
 import { appAuth, type AppAuth } from "../../core/config";
 import type { App, AppCheck, AppCheckItem, AppType, CheckStatus, PlexPin } from "../../core/types";
 
+/** One `app_check` of a saved connection, bound to that connection as it was then. */
 export interface CheckState {
+  seq: number;
+  snapshot: string;
   running: boolean;
   result?: AppCheck;
   error?: string;
@@ -19,6 +22,7 @@ export interface CheckState {
 
 /** A running or failed `plex_link`. */
 export interface LinkState {
+  seq: number;
   running: boolean;
   /** The code to enter at plex.tv, once the router has it. */
   pin?: PlexPin;

@@ -7,4 +7,4 @@ pub mod probe;
 
 pub use codec::{BindingResponse, ChangeRequest, DecodeError};
 pub use net::Bind;
-pub use probe::{Proto, Round, TcpProber, UdpProber};
+pub use probe::{Budget, Proto, Round, TcpProber, UdpProber, UdpReply};

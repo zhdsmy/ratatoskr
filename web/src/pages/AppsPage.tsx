@@ -1,28 +1,43 @@
 // The Apps tab (PLAN §4.6): connections to qBittorrent, Plex and Download
 // Station, with a setup guide, a read-only check and "create rule".
-import { useState } from "react";
+import { useRef, useState } from "react";
 import { Badge } from "@cloudflare/kumo/components/badge";
 import { Banner } from "@cloudflare/kumo/components/banner";
 import { Button } from "@cloudflare/kumo/components/button";
-import { Empty } from "@cloudflare/kumo/components/empty";
 import { Select } from "@cloudflare/kumo/components/select";
 import { useApp } from "../app/context";
-import { Ago } from "../components/Bits";
+import { Ago, EmptyState } from "../components/Bits";
 import { ConfirmDialog } from "../components/ConfirmDialog";
+import { IssueList } from "../components/Fields";
 import { SectionCard } from "../components/SectionCard";
-import { appAuth, newApp, ruleFromApp } from "../core/config";
+import { appAuth, appRefs, newApp, ruleFromApp, stripMeta } from "../core/config";
 import { formatTime } from "../core/format";
 import { translateOr } from "../i18n";
 import { RpcError } from "../core/rpc";
-import { APP_TYPES, type App, type AppCheck, type AppType, type PlexPin } from "../core/types";
+import { APP_TYPES, type App, type AppCheck, type AppType, type Issue, type LoadData, type PlexLinkReply, type PlexPin } from "../core/types";
 import { AppEditor } from "./apps/AppEditor";
 import { AppGuide, PermissionNote, permKey, type CheckState, type LinkState } from "./apps/AppGuide";
+import { ReloadedNote } from "./RulesPage";
 
 type Mode = "guide" | "edit";
 
 export function AppsPage() {
-  const { config, data, status, lang, overlays, savedSecrets, call, reload, saveConfig, openNewRule, notify, t, tError } =
-    useApp();
+  const {
+    config,
+    data,
+    savedSecrets,
+    status,
+    lang,
+    overlays,
+    call,
+    reload,
+    saveConfig,
+    openNewRule,
+    confirmDiscard,
+    notify,
+    t,
+    tError,
+  } = useApp();
   const [addType, setAddType] = useState<AppType>("qbittorrent");
   const [newDraft, setNewDraft] = useState<App | null>(null);
   // Open cards by connection ID.
@@ -30,37 +45,63 @@ export function AppsPage() {
   const [checks, setChecks] = useState<Record<string, CheckState>>({});
   const [links, setLinks] = useState<Record<string, LinkState>>({});
   const [trusting, setTrusting] = useState<string | null>(null);
-  const [deleteTarget, setDeleteTarget] = useState<{ app: App; anchor: HTMLElement } | null>(null);
+  const [deleteTarget, setDeleteTarget] = useState<{ app: App; anchor: HTMLElement; issues?: Issue[] } | null>(null);
+  const [deleting, setDeleting] = useState(false);
+  const seq = useRef(0);
 
   if (!config) return null;
   const now = status?.now ?? Math.floor(Date.now() / 1000);
-  const setMode = (id: string, mode: Mode | null) =>
+  /**
+   * What a check or a link is bound to: the saved connection, its sign-in, and
+   * the config version. After a save or a link, pass the data just read back:
+   * this render's `data` is the old one.
+   */
+  const snapshotOf = (id: string, d: LoadData | null = data) => {
+    const app = d?.config.apps.find((a) => a.id === id);
+    if (!d || !app) return "";
+    return `${d.config_version}|${appAuth(app, new Set(d.secrets))}|${JSON.stringify(stripMeta(app))}`;
+  };
+  /** The check of connection `id`, only while the connection is still as it was checked. */
+  const checkOf = (id: string): CheckState | undefined => {
+    const check = checks[id];
+    return check && (check.running || check.snapshot === snapshotOf(id)) ? check : undefined;
+  };
+  const setMode = (app: App, mode: Mode | null) => {
+    const id = app.id;
+    // Leaving an editor with unsaved changes asks first.
+    if (modes[id] === "edit" && !confirmDiscard([`app:${app.$key ?? app.id}`])) return;
     setModes((m) => {
       const next = { ...m };
       if (mode) next[id] = mode;
       else delete next[id];
       return next;
     });
-  const users = (id: string) =>
-    config.rules.filter((r) => r.steps.some((a) => a.type === "app" && a.app === id));
+  };
+  const users = (id: string) => appRefs(config, id);
 
-  async function runCheck(id: string) {
+  async function runCheck(id: string, d: LoadData | null = data) {
+    const mine = ++seq.current;
+    const snapshot = snapshotOf(id, d);
     setModes((m) => (m[id] ? m : { ...m, [id]: "guide" }));
-    setChecks((c) => ({ ...c, [id]: { ...c[id], running: true } }));
+    setChecks((c) => ({ ...c, [id]: { ...c[id], seq: mine, snapshot, running: true } }));
+    const done = (next: CheckState) => setChecks((c) => (c[id]?.seq === mine ? { ...c, [id]: next } : c));
     try {
       const result = await call<AppCheck>("app_check", { app: id }, { async: true, timeoutMs: 90_000 });
-      setChecks((c) => ({ ...c, [id]: { running: false, result, time: Math.floor(Date.now() / 1000) } }));
+      done({ seq: mine, snapshot, running: false, result, time: Math.floor(Date.now() / 1000) });
       if (result.resumed) notify({ title: t("apps.check.resumed"), variant: "success" });
     } catch (err) {
-      setChecks((c) => ({ ...c, [id]: { running: false, error: tError(err) } }));
+      done({ seq: mine, snapshot, running: false, error: tError(err) });
     }
   }
 
   /** Links a Plex connection to the owner's account through plex.tv, then checks it. */
   async function runLink(id: string) {
+    const mine = ++seq.current;
     const stop = new AbortController();
+    // Only the newest link of a connection may change what the page shows.
     const update = (next: LinkState | null) =>
       setLinks((l) => {
+        if (l[id] && l[id].seq !== mine) return l;
         const out = { ...l };
         if (next) out[id] = next;
         else delete out[id];
@@ -71,33 +112,55 @@ export function AppsPage() {
       update(null);
     };
     setModes((m) => (m[id] ? m : { ...m, [id]: "guide" }));
-    update({ running: true, cancel });
+    setLinks((l) => ({ ...l, [id]: { seq: mine, running: true, cancel } }));
     try {
       // The code lives 15 minutes; the router gives up when it expires.
-      await call("plex_link", { app: id }, {
+      const reply = await call<PlexLinkReply>("plex_link", { app: id }, {
         async: true,
         timeoutMs: 31 * 60_000,
         signal: stop.signal,
-        onProgress: (pin) => update({ running: true, pin: pin as PlexPin, cancel }),
+        onProgress: (pin) => update({ seq: mine, running: true, pin: pin as PlexPin, cancel }),
       });
       update(null);
-      notify({ title: t("apps.link.done"), variant: "success" });
-      await reload();
-      void runCheck(id);
+      const reloaded = reply.reloaded;
+      notify({
+        title: t("apps.link.done"),
+        variant: reloaded === undefined || reloaded === true ? "success" : "warning",
+        description: reloaded === undefined || reloaded === true ? undefined : <ReloadedNote reloaded={reloaded} />,
+      });
+      const loaded = await reload();
+      // A newer link or check of this connection owns the result now.
+      if (loaded && seq.current === mine) void runCheck(id, loaded);
     } catch (err) {
       if (err instanceof RpcError && err.code === "aborted") return;
-      update({ running: false, error: tError(err) });
+      update({ seq: mine, running: false, error: tError(err) });
     }
   }
 
-  async function trust(app: App, fingerprint: string) {
+  /** Saves `spki` as the pinned key of the saved connection the check ran on. */
+  async function trust(id: string, spki: string) {
     if (!config) return;
-    setTrusting(app.id);
-    const apps = config.apps.map((a) => (a.$key === app.$key ? ({ ...a, fingerprint } as App) : a));
-    const out = await saveConfig({ ...config, apps }, []);
+    const check = checkOf(id);
+    const app = config.apps.find((a) => a.id === id);
+    if (!app || !check || check.running || check.snapshot !== snapshotOf(id)) {
+      notify({ title: t("apps.trust.stale"), variant: "error" });
+      return;
+    }
+    setTrusting(id);
+    const apps = config.apps.map((a) => (a.$key === app.$key ? ({ ...a, fingerprint: spki } as App) : a));
+    const out = await saveConfig({ ...config, apps }, [], config);
     setTrusting(null);
-    if (out && !out.saved) notify({ title: t("save.failed", { n: out.issues.length }), variant: "error" });
-    if (out?.saved) void runCheck(app.id);
+    if (out && !out.saved && !out.reason) notify({ title: t("save.failed", { n: out.issues.length }), variant: "error" });
+    if (out?.saved && out.data) void runCheck(id, out.data);
+  }
+
+  async function remove(target: { app: App; anchor: HTMLElement }) {
+    if (!config) return;
+    setDeleting(true);
+    const out = await saveConfig({ ...config, apps: config.apps.filter((a) => a.$key !== target.app.$key) }, [], config);
+    setDeleting(false);
+    if (out && !out.saved && !out.reason) setDeleteTarget({ ...target, issues: out.issues });
+    else setDeleteTarget(null);
   }
 
   return (
@@ -108,7 +171,6 @@ export function AppsPage() {
         action={
           <div className="flex flex-wrap items-center gap-2">
             <Select<AppType>
-              size="sm"
               aria-label={t("apps.type")}
               items={Object.fromEntries(APP_TYPES.map((a) => [a, translateOr(lang, "apps.type", a)])) as Record<AppType, string>}
               value={addType}
@@ -119,7 +181,6 @@ export function AppsPage() {
               }}
             />
             <Button
-              size="sm"
               variant="secondary"
               disabled={newDraft !== null}
               onClick={() =>
@@ -132,28 +193,33 @@ export function AppsPage() {
         }
       >
         {config.apps.length === 0 && !newDraft ? (
-          <Empty size="sm" title={t("apps.empty")} description={t("apps.emptyDesc")} />
+          <EmptyState title={t("apps.empty")} description={t("apps.emptyDesc")} />
         ) : (
           <ul className="grid gap-3">
             {config.apps.map((app, i) => {
               const mode = modes[app.id];
               const live = status?.apps?.find((s) => s.id === app.id);
-              const check = checks[app.id];
+              const check = checkOf(app.id);
               const link = links[app.id];
               const used = users(app.id);
               // A link in progress shows its step before the device key is saved.
               const auth = link ? "plex_tv" : appAuth(app, savedSecrets);
+              const name = app.name || app.id;
+              const typeLabel = translateOr(lang, "apps.type", app.type);
               return (
                 <li key={app.$key} className="grid gap-3 rounded-lg border border-kumo-line p-3 @md:p-4">
-                  <div className="flex flex-wrap items-center justify-between gap-2">
+                  {/* Actions keep one place: their own row, or a fixed column on a wide page. */}
+                  <div className="grid gap-3 @3xl:grid-cols-[minmax(0,1fr)_auto] @3xl:items-start">
                     <div className="grid min-w-0 gap-0.5">
                       <span className="flex flex-wrap items-center gap-2">
-                        <span data-raw-value="true" className="truncate font-medium text-kumo-strong">
-                          {app.name || app.id}
+                        <span data-raw-value="true" className="min-w-0 font-medium break-words text-kumo-strong">
+                          {name}
                         </span>
-                        <Badge variant="outline" className="border-kumo-line">
-                          {translateOr(lang, "apps.type", app.type)}
-                        </Badge>
+                        {name.toLowerCase() !== typeLabel.toLowerCase() && (
+                          <Badge variant="outline" className="border-kumo-line">
+                            {typeLabel}
+                          </Badge>
+                        )}
                         {live?.paused && <Badge variant="warning">{t("apps.paused")}</Badge>}
                         {live && !live.paused && live.checked > 0 && (
                           <Badge variant={live.error ? "error" : "success"}>
@@ -161,28 +227,35 @@ export function AppsPage() {
                           </Badge>
                         )}
                       </span>
-                      <span className="text-xs text-kumo-subtle">
+                      <span className="flex flex-wrap gap-x-3 gap-y-0.5 text-xs text-kumo-subtle">
                         <span data-raw-value="true" className="font-mono">{app.id}</span>
-                        {" · "}
-                        <span data-raw-value="true" className="font-mono">{app.url}</span>
-                        {" · "}
-                        {app.interval > 0
-                          ? t("apps.every", { n: Math.max(1, Math.round(app.interval / 60)) })
-                          : t("apps.reconcileOff")}
-                        {" · "}
-                        {used.length > 0
-                          ? t("apps.usedBy", { name: used.map((r) => r.name || r.id).join(", ") })
-                          : t("apps.unused")}
+                        <span data-raw-value="true" className="min-w-0 font-mono break-all">{app.url}</span>
+                        <span>
+                          {app.interval > 0
+                            ? t("apps.every", { n: Math.max(1, Math.round(app.interval / 60)) })
+                            : t("apps.reconcileOff")}
+                        </span>
+                        <span className="min-w-0 break-words">
+                          {used.length > 0
+                            ? t("apps.usedBy", { name: [...new Set(used.map((r) => r.ruleName))].join(", ") })
+                            : t("apps.unused")}
+                        </span>
                       </span>
                       {live && live.checked > 0 && (
                         <span className="text-xs text-kumo-subtle">
                           {t("apps.lastCheck")} <Ago secs={live.checked} now={now} />
                           {" · "}
                           {live.port !== null ? t("apps.check.port", { port: live.port }) : t("apps.check.noPort")}
+                          {live.source && <> · {translateOr(lang, "apps.source", live.source)}</>}
+                        </span>
+                      )}
+                      {live && (live.tcp_checked ?? 0) > 0 && live.tcp_ok !== null && live.tcp_ok !== undefined && (
+                        <span className="text-xs text-kumo-subtle">
+                          {t(live.tcp_ok ? "apps.tcpOk" : "apps.tcpBad")} <Ago secs={live.tcp_checked ?? 0} now={now} />
                         </span>
                       )}
                     </div>
-                    <div className="flex flex-wrap items-center gap-2">
+                    <div className="flex flex-wrap items-center gap-2 @3xl:justify-end">
                       <Button
                         size="sm"
                         variant="secondary"
@@ -199,7 +272,7 @@ export function AppsPage() {
                         size="sm"
                         variant="secondary"
                         aria-expanded={mode === "edit"}
-                        onClick={() => setMode(app.id, mode === "edit" ? null : "edit")}
+                        onClick={() => setMode(app, mode === "edit" ? null : "edit")}
                       >
                         {mode === "edit" ? t("common.collapse") : t("common.edit")}
                       </Button>
@@ -223,9 +296,17 @@ export function AppsPage() {
                     <AppEditor
                       initial={app}
                       index={i}
-                      onDone={() => setMode(app.id, null)}
+                      onDone={() =>
+                        setModes((m) => {
+                          const next = { ...m };
+                          delete next[app.id];
+                          return next;
+                        })
+                      }
                       check={check}
-                      onCheck={(id) => void runCheck(id)}
+                      onCheck={(id, d) => void runCheck(id, d)}
+                      onTrust={(spki) => void trust(app.id, spki)}
+                      trusting={trusting === app.id}
                       link={link}
                       onLink={(id) => void runLink(id)}
                     />
@@ -241,10 +322,10 @@ export function AppsPage() {
                         linked={savedSecrets.has(`apps/${app.id}/device_key`)}
                         onLink={() => void runLink(app.id)}
                         trusting={trusting === app.id}
-                        onTrust={(spki) => void trust(app, spki)}
+                        onTrust={(spki) => void trust(app.id, spki)}
                       />
                       <div className="flex justify-end">
-                        <Button size="sm" variant="secondary" onClick={() => setMode(app.id, null)}>
+                        <Button size="sm" variant="secondary" onClick={() => setMode(app, null)}>
                           {t("common.collapse")}
                         </Button>
                       </div>
@@ -266,7 +347,9 @@ export function AppsPage() {
                   initial={newDraft}
                   index={config.apps.length}
                   onDone={() => setNewDraft(null)}
-                  onCheck={(id) => void runCheck(id)}
+                  onCheck={(id, d) => void runCheck(id, d)}
+                  onTrust={() => undefined}
+                  trusting={false}
                   onLink={(id) => void runLink(id)}
                 />
               </li>
@@ -281,19 +364,31 @@ export function AppsPage() {
           if (!o) setDeleteTarget(null);
         }}
         title={t("apps.deleteConfirm", { name: deleteTarget?.app.name || deleteTarget?.app.id || "" })}
-        description={
-          deleteTarget && users(deleteTarget.app.id).length > 0
-            ? t("apps.deleteUsed", { n: users(deleteTarget.app.id).length })
-            : t("apps.deleteConfirmDesc")
-        }
+        description={t("apps.deleteConfirmDesc")}
         confirmLabel={t("common.delete")}
         confirmVariant="destructive"
+        confirmDisabled={deleteTarget !== null && users(deleteTarget.app.id).length > 0}
+        confirmLoading={deleting}
         onConfirm={() => {
-          const target = deleteTarget;
-          setDeleteTarget(null);
-          if (target) void saveConfig({ ...config, apps: config.apps.filter((a) => a.$key !== target.app.$key) }, []);
+          if (deleteTarget) void remove(deleteTarget);
         }}
       >
+        {deleteTarget && users(deleteTarget.app.id).length > 0 && (
+          <div className="grid gap-1 text-xs">
+            <span className="text-kumo-danger">{t("apps.deleteUsed", { n: users(deleteTarget.app.id).length })}</span>
+            <ul className="grid max-h-40 gap-0.5 overflow-y-auto text-kumo-danger">
+              {users(deleteTarget.app.id).map((r) => (
+                <li key={`${r.rule}/${r.step}`}>
+                  <span data-raw-value="true">{r.ruleName}</span>
+                  {" · "}
+                  <span data-raw-value="true" className="font-mono">{r.step}</span>
+                  {r.state !== "enabled" && <> · {t(`ref.state.${r.state}`)}</>}
+                </li>
+              ))}
+            </ul>
+          </div>
+        )}
+        {deleteTarget?.issues && deleteTarget.issues.length > 0 && <IssueList issues={deleteTarget.issues} />}
         {deleteTarget && (
           <div className="grid gap-1 text-xs text-kumo-subtle">
             <span className="font-medium text-kumo-strong">{t("apps.revokeTitle")}</span>

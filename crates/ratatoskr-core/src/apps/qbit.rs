@@ -1,11 +1,11 @@
 //! qBittorrent WebUI API v2: `listen_port` in the preferences. Auth is an
 //! API key (5.2 and later), a login, or the WebUI's IP whitelist.
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
-use super::{Check, Class, Failure, Session, base, offline, status_failure};
+use super::{Check, Class, Failure, Session, base, left, offline, status_failure};
 use crate::actions::{Http, Req};
 use crate::config::AppKind;
 use crate::template::encode;
@@ -16,7 +16,8 @@ pub(super) struct Qbit<'a> {
     /// `Authorization: Bearer <key>`: no login, no session cookie.
     key: Option<String>,
     cookie: Option<String>,
-    timeout: Duration,
+    /// Login, reads, the write and logout share one deadline.
+    deadline: Instant,
 }
 
 pub(super) fn open<'a>(http: &'a Http, kind: &AppKind, timeout: Duration) -> Result<Qbit<'a>, Failure> {
@@ -35,7 +36,7 @@ pub(super) fn open<'a>(http: &'a Http, kind: &AppKind, timeout: Duration) -> Res
         base: base(url).to_owned(),
         key: (!api_key.is_empty()).then(|| api_key.clone()),
         cookie: None,
-        timeout,
+        deadline: Instant::now() + timeout,
     };
     if q.key.is_none() && !username.is_empty() {
         q.login(username, password)?;
@@ -65,7 +66,7 @@ impl Qbit<'_> {
             "Content-Type".to_owned(),
             "application/x-www-form-urlencoded".to_owned(),
         ));
-        let mut req = Req::new("POST", &url, self.timeout).headers(headers);
+        let mut req = Req::new("POST", &url, left(self.deadline)?).headers(headers);
         req.body = Some(form);
         self.http.send(&req).map_err(offline)
     }
@@ -93,7 +94,7 @@ impl Qbit<'_> {
         let url = format!("{}/api/v2/app/preferences", self.base);
         let r = self
             .http
-            .send(&Req::new("GET", &url, self.timeout).headers(self.headers()))
+            .send(&Req::new("GET", &url, left(self.deadline)?).headers(self.headers()))
             .map_err(offline)?;
         match r.status {
             200 => serde_json::from_str(&r.body).map_err(|_| Failure::from("设置不是 JSON")),
@@ -180,11 +181,21 @@ pub(super) fn check(http: &Http, kind: &AppKind, timeout: Duration, c: &mut Chec
         }
         Err(f) => c.fail("port", &f),
     }
-    for (key, field) in [("random_port", "random_port"), ("upnp", "upnp")] {
-        if prefs[field].as_bool() == Some(true) {
-            c.push(key, "warn", "on");
-        } else {
-            c.ok(key, "ok");
+    flags(&prefs, c);
+}
+
+/// Random port and UPnP fight the synced port. A version that does not
+/// report them gets a warning: they may be on.
+fn flags(prefs: &Value, c: &mut Check) {
+    for key in ["random_port", "upnp"] {
+        match prefs[key].as_bool() {
+            Some(true) => {
+                c.push(key, "warn", "on");
+            }
+            Some(false) => c.ok(key, "ok"),
+            None => {
+                c.push(key, "warn", "unknown");
+            }
         }
     }
 }
@@ -192,6 +203,17 @@ pub(super) fn check(http: &Http, kind: &AppKind, timeout: Duration, c: &mut Chec
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn missing_flags_are_unknown() {
+        let mut c = Check::default();
+        flags(&json!({"random_port": false, "upnp": "yes"}), &mut c);
+        let got: Vec<(&str, &str, &str)> = c.items.iter().map(|i| (i.key, i.status, i.code)).collect();
+        assert_eq!(got, [("random_port", "ok", "ok"), ("upnp", "warn", "unknown")]);
+        let mut c = Check::default();
+        flags(&json!({}), &mut c);
+        assert!(c.items.iter().all(|i| i.code == "unknown"));
+    }
 
     #[test]
     fn reads_listen_port() {

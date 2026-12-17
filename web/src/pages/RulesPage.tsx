@@ -1,34 +1,24 @@
-import { useCallback, useEffect, useId, useRef, useState } from "react";
+import { useEffect, useId, useRef, useState } from "react";
 import { Badge } from "@cloudflare/kumo/components/badge";
 import { Banner } from "@cloudflare/kumo/components/banner";
 import { Button } from "@cloudflare/kumo/components/button";
-import { Empty } from "@cloudflare/kumo/components/empty";
+import { Checkbox } from "@cloudflare/kumo/components/checkbox";
+import { EmptyState } from "../components/Bits";
 import { Input } from "@cloudflare/kumo/components/input";
 import { Switch } from "@cloudflare/kumo/components/switch";
 import { Tabs } from "@cloudflare/kumo/components/tabs";
 import { useApp } from "../app/context";
-import { useMotion } from "../app/motion";
+import { CHECKBOX_RING } from "../components/checkbox";
 import { ConfirmDialog } from "../components/ConfirmDialog";
-import { FlowDiagram, type Replay } from "../components/FlowDiagram";
-import { Field, TextAreaField, TextField } from "../components/Fields";
+import { Field, IssueList, TextAreaField, TextField } from "../components/Fields";
 import { SectionCard } from "../components/SectionCard";
+import { useRunText } from "../components/RunSummary";
 import { newRule } from "../core/config";
-import { canReplay, replayCursor, replayDurations } from "../core/flow";
-import { formatTime } from "../core/format";
-import { translateOr } from "../i18n";
-import type { EventRecord, LuckyImportReply, Rule, RuleStatus } from "../core/types";
+import { RpcError } from "../core/rpc";
+import { runSummary, SEVERITY_VARIANT } from "../core/format";
+import type { Issue, LuckyImportReply, Rule } from "../core/types";
 import { RuleEditor } from "./rules/RuleEditor";
-
-function dnatSummary(rule: Rule, t: ReturnType<typeof useApp>["t"]): string {
-  switch (rule.dnat.mode) {
-    case "none":
-      return t("rules.dnatNone");
-    case "fixed":
-      return `→ ${rule.dnat.host}:${rule.dnat.port}`;
-    case "follow":
-      return t("rules.dnatFollow", { host: rule.dnat.host });
-  }
-}
+import { RuleRunPanel } from "./rules/RuleRunPanel";
 
 function LuckyImport({ onClose }: { onClose: () => void }) {
   const { call, reload, notify, t, tError } = useApp();
@@ -36,6 +26,8 @@ function LuckyImport({ onClose }: { onClose: () => void }) {
   const [url, setUrl] = useState("");
   const [token, setToken] = useState("");
   const [json, setJson] = useState("");
+  // Lucky callback scripts may hold tokens: they stay behind unless asked for.
+  const [scripts, setScripts] = useState(false);
   const [running, setRunning] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [result, setResult] = useState<LuckyImportReply | null>(null);
@@ -47,10 +39,12 @@ function LuckyImport({ onClose }: { onClose: () => void }) {
     setError(null);
     setResult(null);
     try {
-      const input = source === "api" ? { url: url.trim(), token } : { json };
+      const input = { ...(source === "api" ? { url: url.trim(), token } : { json }), include_scripts: scripts };
       const reply = await call<LuckyImportReply>("import_lucky", input, { async: true, timeoutMs: 120_000 });
       setResult(reply);
+      // The export and the token may hold secrets: drop them once used.
       setToken("");
+      setJson("");
       if (reply.imported.length > 0) {
         notify({ title: t("lucky.imported", { n: reply.imported.length }), variant: "success" });
         await reload();
@@ -132,10 +126,43 @@ function LuckyImport({ onClose }: { onClose: () => void }) {
           </div>
         </div>
       )}
+      <div className="grid gap-1">
+        <Checkbox
+          className={CHECKBOX_RING}
+          label={t("lucky.scripts")}
+          checked={scripts}
+          onCheckedChange={(on) => setScripts(on === true)}
+        />
+        <p className={`text-xs ${scripts ? "text-kumo-warning" : "text-kumo-subtle"}`}>{t("lucky.scriptsDesc")}</p>
+      </div>
       <Banner variant="secondary" size="sm" title={t("lucky.note")} />
       {error && <Banner variant="error" role="alert" size="sm" title={error} />}
       {result && (
         <div className="grid gap-3 rounded-lg border border-kumo-line bg-kumo-recessed p-3 text-sm">
+          {result.found !== undefined && (
+            <span className="text-xs text-kumo-subtle">
+              {t("lucky.found", { n: result.found })}
+              {(result.over_limit ?? 0) > 0 && <> {t("lucky.overLimit", { n: result.over_limit ?? 0 })}</>}
+            </span>
+          )}
+          <ReloadedNote reloaded={result.reloaded} />
+          {(result.review ?? []).length > 0 && (
+            <Banner
+              variant="alert"
+              size="sm"
+              title={t("lucky.reviewTitle", { n: result.review?.length ?? 0 })}
+              description={t("lucky.reviewDesc")}
+            />
+          )}
+          {(result.scripts_skipped ?? []).length > 0 && (
+            <div className="grid gap-1">
+              <span className="font-medium text-kumo-strong">{t("lucky.scriptsSkipped", { n: result.scripts_skipped?.length ?? 0 })}</span>
+              <span className="text-xs text-kumo-subtle">{t("lucky.scriptsSkippedDesc")}</span>
+              <span data-raw-value="true" className="font-mono text-xs text-kumo-default">
+                {result.scripts_skipped?.map((s) => s.rule).join(" · ")}
+              </span>
+            </div>
+          )}
           <div className="grid gap-1">
             <span className="font-medium text-kumo-strong">{t("lucky.importedTitle", { n: result.imported.length })}</span>
             {result.imported.length > 0 ? (
@@ -154,7 +181,7 @@ function LuckyImport({ onClose }: { onClose: () => void }) {
                   <li key={i}>
                     <span data-raw-value="true" className="text-kumo-default">{s.name}</span>
                     {" · "}
-                    <span data-raw-value="true" className="text-kumo-subtle">{s.reason}</span>
+                    <span data-raw-value="true" lang="zh-CN" className="text-kumo-subtle">{s.reason}</span>
                   </li>
                 ))}
               </ul>
@@ -171,137 +198,160 @@ function LuckyImport({ onClose }: { onClose: () => void }) {
   );
 }
 
-// The time of the last event each rule's flow has shown on this page. A
-// newer one replays once (PLAN §4.8 "回放").
-const shown = new Map<string, number>();
-
-/** Plays `event` step by step until it ends or is stopped. */
-function useReplay() {
-  const [replay, setReplay] = useState<Replay | null>(null);
-  const frame = useRef(0);
-  const stop = useCallback(() => {
-    cancelAnimationFrame(frame.current);
-    setReplay(null);
-  }, []);
-  const play = useCallback((event: EventRecord) => {
-    cancelAnimationFrame(frame.current);
-    const durations = replayDurations(event.steps);
-    let elapsed = 0;
-    let last = performance.now();
-    const tick = (now: number) => {
-      // A hidden page gets no frames; capping the gap resumes where it paused.
-      elapsed += Math.min(Math.max(now - last, 0), 100);
-      last = now;
-      const cursor = replayCursor(durations, elapsed);
-      if (cursor === null) {
-        setReplay(null);
-        return;
-      }
-      setReplay((r) => (r?.event === event && r.cursor === cursor ? r : { event, cursor }));
-      frame.current = requestAnimationFrame(tick);
-    };
-    setReplay({ event, cursor: -1 });
-    frame.current = requestAnimationFrame(tick);
-  }, []);
-  useEffect(() => () => cancelAnimationFrame(frame.current), []);
-  return { replay, play, stop };
-}
-
-/** The read-only flow of a saved rule with the results of its last event. */
-function RuleFlow({ rule, live }: { rule: Rule; live: RuleStatus | null }) {
-  const { lang, tab, t } = useApp();
-  const motion = useMotion();
-  const { replay, play, stop } = useReplay();
-  const ev = live?.last_event ?? null;
-
-  // While the rules tab shows this flow, a newer event replays once.
-  useEffect(() => {
-    if (!ev || tab !== "rules") return;
-    const before = shown.get(rule.id);
-    shown.set(rule.id, ev.time);
-    if (before !== undefined && ev.time > before && motion.active && canReplay(ev)) play(ev);
-    // The event's time identifies it; the status object changes every poll.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [rule.id, ev?.time, tab]);
-
-  const total = replay?.event.steps.length ?? 0;
+/** `reloaded` of an import or a link: whether the daemon picked the change up. */
+export function ReloadedNote({ reloaded }: { reloaded?: LuckyImportReply["reloaded"] }) {
+  const { t, tError } = useApp();
+  if (reloaded === undefined || reloaded === true) return null;
+  if (reloaded === false) return <span className="text-xs text-kumo-subtle">{t("save.doneNotRunning")}</span>;
   return (
-    <div className="grid gap-3 border-t border-kumo-line pt-3">
-      <div className="flex flex-wrap items-center justify-between gap-2">
-        <span className="flex flex-wrap items-center gap-x-2 text-xs text-kumo-subtle">
-          <span aria-live="polite">
-            {replay
-              ? t("flow.replayTitle", { time: formatTime(replay.event.time), event: translateOr(lang, "event", replay.event.kind) })
-              : live?.busy
-                ? t("flow.running")
-                : ev
-                  ? t("flow.last", { event: translateOr(lang, "event", ev.kind), time: formatTime(ev.time) })
-                  : t("flow.never")}
-          </span>
-          {replay && replay.cursor >= 0 && total > 0 && (
-            <span>{t("flow.replayStep", { n: Math.min(replay.cursor + 1, total), total })}</span>
-          )}
+    <Banner
+      variant="alert"
+      size="sm"
+      title={t("save.reloadFailed")}
+      description={
+        <span data-raw-value="true" lang="zh-CN">
+          {reloaded.error || tError(new RpcError(reloaded.code ?? "unknown"))}
         </span>
-        <span className="flex flex-wrap items-center gap-3">
-          {replay ? (
-            <Button size="sm" variant="secondary" onClick={stop}>
-              {t("flow.stop")}
-            </Button>
-          ) : (
-            canReplay(ev) && (
-              <Button size="sm" variant="secondary" onClick={() => play(ev)}>
-                {t("flow.replay")}
-              </Button>
-            )
-          )}
-          {motion.reduced ? (
-            <span className="text-xs text-kumo-subtle">{t("flow.motionReduced")}</span>
-          ) : (
-            <Switch size="sm" label={t("flow.motion")} checked={motion.on} onCheckedChange={motion.set} />
-          )}
-        </span>
-      </div>
-      <FlowDiagram rule={rule} live={live} event={ev} replay={replay} />
-    </div>
+      }
+    />
   );
 }
 
+function dnatSummary(rule: Rule, t: ReturnType<typeof useApp>["t"]): string {
+  switch (rule.dnat.mode) {
+    case "none":
+      return t("rules.dnatNone");
+    case "fixed":
+      return `→ ${rule.dnat.host}:${rule.dnat.port}`;
+    case "follow":
+      return t("rules.dnatFollow", { host: rule.dnat.host });
+  }
+}
+
+/** The rule list's hint when the live run needs a look: failed, waiting for review, or skipped. */
+function RowHint({ ruleId }: { ruleId: string }) {
+  const { running, status } = useApp();
+  const { badge, mapping } = useRunText();
+  const live = status?.rules.find((r) => r.id === ruleId) ?? null;
+  const sum = runSummary({ running }, live, live?.last_event ?? null);
+  if (!sum.active || (sum.severity !== "error" && sum.severity !== "warn")) return null;
+  const run = sum.linkage.severity === "error" || sum.linkage.severity === "warn" || sum.notice?.severity === "error" || sum.notice?.severity === "warn";
+  if (run) {
+    const b = badge(sum);
+    return <Badge variant={SEVERITY_VARIANT[b.severity]}>{b.text}</Badge>;
+  }
+  return <Badge variant={SEVERITY_VARIANT[sum.mapping.severity]}>{mapping(sum)}</Badge>;
+}
+
 export function RulesPage() {
-  const { config, status, editRequest, saveConfig, notify, t } = useApp();
-  const [flows, setFlows] = useState<Set<string>>(() => new Set());
-  const [editing, setEditing] = useState<Rule | null>(null);
+  const { config, status, editRequest, runRequest, saveConfig, confirmDiscard, notify, t } = useApp();
+  // Open run records by rule ID; they survive saves, follow renames and go with deletes.
+  const [expanded, setExpanded] = useState<Set<string>>(() => new Set());
+  const [editing, setEditing] = useState<{ rule: Rule; issues?: Issue[] } | null>(null);
   const [showImport, setShowImport] = useState(false);
-  const [deleteTarget, setDeleteTarget] = useState<{ rule: Rule; anchor: HTMLElement } | null>(null);
+  const [deleteTarget, setDeleteTarget] = useState<{ rule: Rule; anchor: HTMLElement; issues?: Issue[] } | null>(null);
   const [toggling, setToggling] = useState<string | null>(null);
+  const triggers = useRef(new Map<string, HTMLButtonElement>());
+  const headings = useRef(new Map<string, HTMLHeadingElement>());
+  const [focusRun, setFocusRun] = useState<{ id: string; seq: number } | null>(null);
+  const [focusTrigger, setFocusTrigger] = useState<string | null>(null);
+  const panelBase = useId();
 
   useEffect(() => {
     if (!editRequest || !config) return;
     const rule = editRequest.draft ?? config.rules.find((r) => r.id === editRequest.id);
-    if (rule) setEditing(rule);
+    if (!rule) return;
+    // Replacing an editor with unsaved changes asks first.
+    if (editing && editing.rule.$key !== rule.$key && !confirmDiscard(["rule-editor"])) return;
+    setEditing({ rule });
     // Only a new request opens the editor, not every config reload.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [editRequest?.seq]);
 
+  // "View record" from the overview or the editor: open that rule's record and focus its heading.
+  function showRecord(id: string, seq: number) {
+    setEditing(null);
+    setExpanded((e) => new Set(e).add(id));
+    setFocusRun({ id, seq });
+  }
+  useEffect(() => {
+    if (!runRequest || !config) return;
+    if (!config.rules.some((r) => r.id === runRequest.id)) return;
+    if (editing && !confirmDiscard(["rule-editor"])) return;
+    showRecord(runRequest.id, runRequest.seq);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [runRequest?.seq]);
+  useEffect(() => {
+    if (!focusRun || editing) return;
+    headings.current.get(focusRun.id)?.focus();
+    setFocusRun(null);
+  }, [focusRun, editing]);
+  useEffect(() => {
+    if (focusTrigger === null) return;
+    triggers.current.get(focusTrigger)?.focus();
+    setFocusTrigger(null);
+  }, [focusTrigger]);
+
+  // Drop records of rules that no longer exist.
+  useEffect(() => {
+    if (!config) return;
+    setExpanded((e) => {
+      const ids = new Set(config.rules.map((r) => r.id));
+      const next = new Set([...e].filter((id) => ids.has(id)));
+      return next.size === e.size ? e : next;
+    });
+  }, [config]);
+
   if (!config) return null;
   if (editing) {
-    return <RuleEditor key={editing.$key} initial={editing} onClose={() => setEditing(null)} />;
+    return (
+      <RuleEditor
+        key={editing.rule.$key}
+        initial={editing.rule}
+        initialIssues={editing.issues}
+        onClose={() => setEditing(null)}
+        onRenamed={(from, to) =>
+          setExpanded((e) => {
+            if (!e.has(from)) return e;
+            const next = new Set(e);
+            next.delete(from);
+            next.add(to);
+            return next;
+          })
+        }
+        onShowRecord={(id) => showRecord(id, Date.now())}
+      />
+    );
   }
 
   async function toggle(rule: Rule, enabled: boolean) {
     if (!config) return;
     setToggling(rule.id);
     const rules = config.rules.map((r) => (r.id === rule.id ? { ...r, enabled } : r));
-    const out = await saveConfig({ ...config, rules }, []);
-    if (out && !out.saved) {
+    const out = await saveConfig({ ...config, rules }, [], config);
+    if (out && !out.saved && !out.reason) {
       notify({ title: t("save.failed", { n: out.issues.length }), variant: "error" });
-      setEditing({ ...rule, enabled });
+      // Open the editor with the issues, so each shows by its field.
+      setEditing({ rule: { ...rule, enabled }, issues: out.issues });
     }
     setToggling(null);
   }
 
-  async function remove(rule: Rule) {
+  async function remove(target: { rule: Rule; anchor: HTMLElement }) {
     if (!config) return;
-    await saveConfig({ ...config, rules: config.rules.filter((r) => r.id !== rule.id) }, []);
+    const out = await saveConfig({ ...config, rules: config.rules.filter((r) => r.id !== target.rule.id) }, [], config);
+    if (out?.saved) {
+      setDeleteTarget(null);
+      setExpanded((e) => {
+        const next = new Set(e);
+        next.delete(target.rule.id);
+        return next;
+      });
+    } else if (out && !out.reason) {
+      setDeleteTarget({ ...target, issues: out.issues });
+    } else {
+      setDeleteTarget(null);
+    }
   }
 
   return (
@@ -317,67 +367,74 @@ export function RulesPage() {
                 {t("lucky.open")}
               </Button>
             )}
-            <Button variant="primary" onClick={() => setEditing(newRule(config))}>
+            <Button variant="primary" onClick={() => setEditing({ rule: newRule(config) })}>
               {t("rules.new")}
             </Button>
           </>
         }
       >
         {config.rules.length === 0 ? (
-          <Empty size="sm" title={t("rules.empty")} description={t("rules.emptyDesc")} />
+          <EmptyState title={t("rules.empty")} description={t("rules.emptyDesc")} />
         ) : (
           <ul className="grid gap-3">
-            {config.rules.map((rule) => {
+            {config.rules.map((rule, index) => {
               const review = rule.steps.some((a) => a.review);
               const key = rule.$key ?? rule.id;
-              const flowOpen = flows.has(key);
+              const open = expanded.has(rule.id);
+              const panelId = `${panelBase}-run-${index}`;
+              const name = rule.name || rule.id;
               return (
                 <li key={key} className="grid gap-3 rounded-lg border border-kumo-line p-3 @md:p-4">
                   <div className="flex flex-wrap items-center justify-between gap-3">
                     {/* The minimum width wraps the buttons on a narrow page instead of squeezing the name. */}
                     <div className="flex min-w-[min(100%,15rem)] flex-1 items-center gap-3">
                       <Switch
-                        aria-label={t("rules.enableN", { name: rule.name || rule.id })}
+                        aria-label={t("rules.enableN", { name })}
                         checked={rule.enabled}
                         disabled={toggling !== null}
                         onCheckedChange={(v) => void toggle(rule, v)}
                       />
                       <div className="grid min-w-0 gap-0.5">
                         <span className="flex flex-wrap items-center gap-2">
-                          <span data-raw-value="true" className="truncate font-medium text-kumo-strong">
-                            {rule.name || rule.id}
+                          <span data-raw-value="true" className="min-w-0 font-medium break-words text-kumo-strong">
+                            {name}
                           </span>
                           <Badge variant={rule.enabled ? "success" : "secondary"}>
                             {rule.enabled ? t("common.enabled") : t("common.disabled")}
                           </Badge>
                           {review && <Badge variant="warning">{t("step.review.badge")}</Badge>}
+                          {rule.enabled && <RowHint ruleId={rule.id} />}
                         </span>
-                        <span className="text-xs text-kumo-subtle">
-                          {t("overview.ruleMeta", { proto: rule.proto.toUpperCase(), port: rule.local_port })}
-                          {" · "}
-                          <span data-raw-value="true">{dnatSummary(rule, t)}</span>
-                          {" · "}
-                          {t("rules.stepCount", { n: rule.steps.length })}
+                        {/* Groups wrap as a whole, so a separator never ends a line. */}
+                        <span className="flex flex-wrap gap-x-3 gap-y-0.5 text-xs text-kumo-subtle">
+                          <span>{t("overview.ruleMeta", { proto: rule.proto.toUpperCase(), port: rule.local_port })}</span>
+                          <span data-raw-value="true" className="min-w-0 break-words">{dnatSummary(rule, t)}</span>
                         </span>
                       </div>
                     </div>
                     <div className="flex flex-wrap items-center gap-2">
                       <Button
+                        ref={(el) => {
+                          if (el) triggers.current.set(rule.id, el);
+                          else triggers.current.delete(rule.id);
+                        }}
                         size="sm"
                         variant="secondary"
-                        aria-expanded={flowOpen}
-                        onClick={() =>
-                          setFlows((f) => {
-                            const next = new Set(f);
-                            if (flowOpen) next.delete(key);
-                            else next.add(key);
+                        aria-expanded={open}
+                        aria-controls={open ? panelId : undefined}
+                        onClick={() => {
+                          setExpanded((e) => {
+                            const next = new Set(e);
+                            if (open) next.delete(rule.id);
+                            else next.add(rule.id);
                             return next;
-                          })
-                        }
+                          });
+                          if (open) setFocusTrigger(rule.id);
+                        }}
                       >
-                        {t("rules.flow")}
+                        {t("rules.record")}
                       </Button>
-                      <Button size="sm" variant="secondary" onClick={() => setEditing(rule)}>
+                      <Button size="sm" variant="secondary" onClick={() => setEditing({ rule })}>
                         {t("common.edit")}
                       </Button>
                       <Button
@@ -389,7 +446,18 @@ export function RulesPage() {
                       </Button>
                     </div>
                   </div>
-                  {flowOpen && <RuleFlow rule={rule} live={status?.rules.find((r) => r.id === rule.id) ?? null} />}
+                  {open && (
+                    <RuleRunPanel
+                      id={panelId}
+                      ruleId={rule.id}
+                      name={name}
+                      live={status?.rules.find((r) => r.id === rule.id) ?? null}
+                      headingRef={(el) => {
+                        if (el) headings.current.set(rule.id, el);
+                        else headings.current.delete(rule.id);
+                      }}
+                    />
+                  )}
                 </li>
               );
             })}
@@ -407,11 +475,11 @@ export function RulesPage() {
         confirmLabel={t("common.delete")}
         confirmVariant="destructive"
         onConfirm={() => {
-          const target = deleteTarget;
-          setDeleteTarget(null);
-          if (target) void remove(target.rule);
+          if (deleteTarget) void remove(deleteTarget);
         }}
-      />
+      >
+        {deleteTarget?.issues && deleteTarget.issues.length > 0 && <IssueList issues={deleteTarget.issues} />}
+      </ConfirmDialog>
     </div>
   );
 }

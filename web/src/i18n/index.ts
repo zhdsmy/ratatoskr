@@ -28,6 +28,8 @@ export function translateError(lang: UiLang, code: string, detail?: string): str
   if (code === "http_error" && detail) return t(lang, "err.http_error", { detail });
   const key = `err.${code}`;
   if (hasKey(key)) return t(lang, key);
+  // A backend code without its own text carries a Chinese explanation.
+  if (detail) return detail;
   return t(lang, "err.unknown", { code });
 }
 

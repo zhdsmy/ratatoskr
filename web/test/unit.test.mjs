@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import { test } from "node:test";
+import { createPreviewServer, forUi, mergeSecrets, scrub, secretSlots, validate as previewValidate } from "../preview/server.mjs";
 import {
   RpcError,
   createClient,
@@ -8,10 +10,15 @@ import {
   readEnvelope,
   rpcParam,
 } from "../src/core/rpc.ts";
-import { REPLAY_HOLD_MS, REPLAY_LEAD_MS, canReplay, replayCursor, replayDurations } from "../src/core/flow.ts";
 import {
   annotate,
   appAuth,
+  appRefs,
+  carryKeys,
+  channelImpact,
+  channelRefs,
+  freshList,
+  hasInvalidNumber,
   appSecrets,
   isLanIpv4,
   ruleFromApp,
@@ -20,12 +27,20 @@ import {
   channelSecrets,
   clearList,
   differs,
+  dnatForApp,
+  endpoint,
   fieldIssues,
+  headerRows,
+  KEEPALIVE_PORT,
+  splitHostPort,
+  STUN_PORT,
+  unmarkedWebhook,
   issuesUnder,
   lines,
   moveStep,
   newRule,
   newStep,
+  receiverChanges,
   renameChannel,
   restartedRules,
   secretState,
@@ -37,7 +52,20 @@ import {
   withAuth,
   withCustomType,
 } from "../src/core/config.ts";
-import { headerState, splitAddr } from "../src/core/format.ts";
+import {
+  eventKey,
+  headerState,
+  isStatus,
+  loadGate,
+  newerEvent,
+  newerSnapshot,
+  olderEvents,
+  runSummary,
+  shownAddress,
+  splitAddr,
+  statusWarnings,
+} from "../src/core/format.ts";
+import { translateError } from "../src/i18n/index.ts";
 
 // ---- rpc -------------------------------------------------------------------
 
@@ -50,25 +78,41 @@ test("postMeansLogin detects the login page and -403", () => {
 });
 
 test("rpcParam and newRid follow the bridge format", () => {
-  const rid = newRid(() => 0.5);
-  assert.match(rid, /^[a-z0-9]{12}$/);
+  const rid = newRid((out) => out.fill(7));
+  assert.equal(rid, "hhhhhhhhhhhh");
   assert.equal(rpcParam(rid, "load", false, "zh-CN"), `rpc:${rid}:load:s:zh`);
   assert.equal(rpcParam(rid, "doctor", true, "en"), `rpc:${rid}:doctor:a:en`);
+  // Bytes 252-255 would favour the first letters, so they are dropped.
+  let n = 0;
+  assert.equal(newRid((out) => out.fill(n++ === 0 ? 255 : 36)), "aaaaaaaaaaaa");
+  assert.match(newRid(), /^[a-z0-9]{12}$/);
 });
 
 test("readEnvelope waits, returns data, and maps errors", () => {
-  assert.deepEqual(readEnvelope({ v: 1, rid: "a", state: "running" }, "a"), { state: "wait" });
-  assert.deepEqual(readEnvelope({ v: 1, rid: "b", state: "done", data: 1 }, "a"), { state: "wait" });
-  assert.deepEqual(readEnvelope({ v: 1, rid: "a", state: "done", data: { x: 1 } }, "a"), { state: "done", data: { x: 1 } });
-  assert.deepEqual(readEnvelope({ v: 1, rid: "a", state: "done" }, "a"), { state: "done", data: null });
+  const env = (extra) => ({ v: 1, rid: "a", target: "load", ...extra });
+  assert.deepEqual(readEnvelope(env({ state: "running" }), "a", "load"), { state: "wait" });
+  assert.deepEqual(readEnvelope(env({ state: "done", data: { x: 1 } }), "a", "load"), { state: "done", data: { x: 1 } });
+  assert.deepEqual(readEnvelope(env({ state: "done" }), "a", "load"), { state: "done", data: null });
+  // Not ours: another rid, another target, another version, or no version.
+  assert.deepEqual(readEnvelope(env({ rid: "b", state: "done", data: 1 }), "a", "load"), { state: "wait" });
+  assert.deepEqual(readEnvelope(env({ target: "save", state: "done", data: 1 }), "a", "load"), { state: "wait" });
+  assert.deepEqual(readEnvelope(env({ v: 2, state: "done", data: 1 }), "a", "load"), { state: "wait" });
+  assert.deepEqual(readEnvelope({ rid: "a", target: "load", state: "done", data: 1 }, "a", "load"), { state: "wait" });
+  assert.deepEqual(readEnvelope(null, "a", "load"), { state: "wait" });
   assert.throws(
-    () => readEnvelope({ rid: "a", state: "error", error: { message: "守护进程未运行" } }, "a"),
+    () => readEnvelope(env({ state: "error", error: { message: "守护进程未运行" } }), "a", "load"),
     (e) => e instanceof RpcError && e.code === "backend" && e.message === "守护进程未运行",
   );
   assert.throws(
-    () => readEnvelope({ rid: "a", state: "error", error: { code: "bridge_crashed" } }, "a"),
+    () => readEnvelope(env({ state: "error", error: { code: "bridge_crashed" } }), "a", "load"),
     (e) => e instanceof RpcError && e.code === "bridge_crashed",
   );
+});
+
+test("translateError uses the code, else the backend's explanation", () => {
+  assert.equal(translateError("en", "bridge_maintenance"), "Install or uninstall in progress. Try later");
+  assert.equal(translateError("zh-CN", "daemon", "守护进程报错"), "守护进程报错");
+  assert.equal(translateError("en", "nope"), "Unknown error (nope)");
 });
 
 function fakeTransport(script) {
@@ -97,8 +141,10 @@ test("createClient uploads input, posts the param and polls until done", async (
     get(name, n) {
       rid = /ratatoskr_rpc_([a-z0-9]{12})\.json/.exec(name)[1];
       if (n === 1) return { kind: "missing" };
-      if (n === 2) return { kind: "json", value: { v: 1, rid, state: "running" } };
-      return { kind: "json", value: { v: 1, rid, state: "done", data: { ok: true } } };
+      if (n === 2) return { kind: "json", value: { v: 1, rid, target: "doctor", state: "running" } };
+      // A stale envelope of another target is not this call's result.
+      if (n === 3) return { kind: "json", value: { v: 1, rid, target: "load", state: "done", data: "no" } };
+      return { kind: "json", value: { v: 1, rid, target: "doctor", state: "done", data: { ok: true } } };
     },
   });
   const client = createClient(transport, { pollMs: 1, syncPollMs: 1 });
@@ -116,9 +162,10 @@ test("createClient reports progress of a running call", async () => {
   const { transport } = fakeTransport({
     get(name, n) {
       const rid = /_([a-z0-9]{12})\.json/.exec(name)[1];
-      if (n === 1) return { kind: "json", value: { v: 1, rid, state: "running" } };
-      if (n < 4) return { kind: "json", value: { v: 1, rid, state: "running", data: { code: `C${n}` } } };
-      return { kind: "json", value: { v: 1, rid, state: "done", data: { linked: true } } };
+      const target = "plex_link";
+      if (n === 1) return { kind: "json", value: { v: 1, rid, target, state: "running" } };
+      if (n < 4) return { kind: "json", value: { v: 1, rid, target, state: "running", data: { code: `C${n}` } } };
+      return { kind: "json", value: { v: 1, rid, target, state: "done", data: { linked: true } } };
     },
   });
   const seen = [];
@@ -138,9 +185,32 @@ test("createClient stops polling when aborted", async () => {
   await assert.rejects(pending, (e) => e.code === "aborted");
 });
 
+test("an aborted call sends nothing and the transport sees the signal", async () => {
+  const { transport, log } = fakeTransport({ get: () => ({ kind: "missing" }) });
+  const stop = new AbortController();
+  stop.abort();
+  await assert.rejects(createClient(transport).call("save", { a: 1 }, { signal: stop.signal }), (e) => e.code === "aborted");
+  assert.deepEqual([log.uploads.length, log.posts.length, log.gets], [0, 0, 0]);
+
+  let seen = null;
+  const hung = {
+    upload: (_name, _body, _ms, signal) => {
+      seen = signal;
+      return new Promise(() => {});
+    },
+    post: async () => false,
+    get: async () => ({ kind: "missing" }),
+  };
+  const later = new AbortController();
+  const pending = createClient(hung).call("save", { a: 1 }, { signal: later.signal });
+  setTimeout(() => later.abort(), 10);
+  await assert.rejects(pending, (e) => e.code === "aborted");
+  assert.equal(seen?.aborted, true, "the upload is cancelled too");
+});
+
 test("createClient skips the upload without input", async () => {
   const { transport, log } = fakeTransport({
-    get: (name) => ({ kind: "json", value: { state: "done", rid: /_([a-z0-9]{12})\.json/.exec(name)[1], data: 5 } }),
+    get: (name) => ({ kind: "json", value: { v: 1, target: "status", state: "done", rid: /_([a-z0-9]{12})\.json/.exec(name)[1], data: 5 } }),
   });
   assert.equal(await createClient(transport, { syncPollMs: 1 }).call("status"), 5);
   assert.equal(log.uploads.length, 0);
@@ -169,7 +239,7 @@ test("createClient times out while a read hangs or answers too late", async () =
   const late = fakeTransport({
     get: (name) =>
       new Promise((resolve) =>
-        setTimeout(() => resolve({ kind: "json", value: { state: "done", rid: /_([a-z0-9]{12})\.json/.exec(name)[1], data: 1 } }), 100),
+        setTimeout(() => resolve({ kind: "json", value: { v: 1, target: "load", state: "done", rid: /_([a-z0-9]{12})\.json/.exec(name)[1], data: 1 } }), 100),
       ),
   });
   await assert.rejects(createClient(late.transport).call("load", undefined, { timeoutMs: 20 }), (e) => e.code === "timeout");
@@ -306,6 +376,11 @@ test("restartedRules predicts which saved sessions a save restarts", () => {
   const own = withRule(0, { stun_servers: ["stun.example.net:3478"] });
   assert.deepEqual(ids(own), [], "its own list, equal to the shared one");
   assert.deepEqual(ids({ ...before, rules: [...before.rules, { ...before.rules[0], id: "new" }] }), [], "new rules");
+  // Clearing a manual WAN falls back to the detected one, not the old override.
+  const manual = { ...before, general: { ...before.general, wan_interface: "eth9" } };
+  const cleared = { ...manual, general: { ...manual.general, wan_interface: "" } };
+  assert.deepEqual(restartedRules(manual, cleared, "ppp0").map((r) => r.id), ["qb"]);
+  assert.deepEqual(restartedRules({ ...manual, general: { ...manual.general, wan_interface: "ppp0" } }, cleared, "ppp0"), []);
 });
 
 test("annotate and stripMeta round-trip the saved shape", () => {
@@ -315,6 +390,92 @@ test("annotate and stripMeta round-trip the saved shape", () => {
   assert.equal(annotated.channels[1].headers[0].$orig, "Authorization");
   assert.deepEqual(stripMeta(annotated), cfg);
   assert.equal(differs(annotated, cfg), false);
+  // Keys come from IDs, so a reload keeps rows (and their open state) in place.
+  const again = annotate(cfg);
+  assert.equal(again.rules[0].$key, annotated.rules[0].$key);
+  assert.equal(again.rules[0].steps[0].$key, "rule:qb/step:gist");
+  assert.equal(again.channels[1].headers[1].$key, annotated.channels[1].headers[1].$key);
+  // An editor adopting a reloaded copy keeps its own keys.
+  const draft = [{ ...annotated.apps[0], $key: "k1" }];
+  assert.equal(carryKeys(again.apps, draft)[0].$key, "k1");
+  assert.equal(carryKeys(again.apps, draft)[1].$key, "app:plex");
+});
+
+test("freshList names every entity that must not inherit a secret", () => {
+  const saved = annotate(sampleConfig());
+  assert.deepEqual(freshList(saved, saved), []);
+  const next = structuredClone(saved);
+  next.channels[0] = { ...next.channels[0], id: "phone" }; // renamed
+  next.apps = next.apps.filter((a) => a.id !== "plex");
+  next.apps.push({ ...saved.apps[0], id: "plex", $orig: undefined }); // a new connection reusing a deleted ID
+  next.rules[0].steps.push({ ...newStep("http", "sync", []), id: "hook" }); // new step
+  assert.deepEqual(freshList(saved, next), ["apps/plex", "channels/phone", "rules/qb/steps/hook"]);
+  // A changed type at the same path is fresh too.
+  const typed = structuredClone(saved);
+  typed.channels[1] = { ...saved.channels[0], id: "hook", $orig: "hook" };
+  assert.deepEqual(freshList(saved, typed), ["channels/hook"]);
+  // A renamed rule covers its steps.
+  const rule = structuredClone(saved);
+  rule.rules[0] = { ...rule.rules[0], id: "qb2" };
+  assert.deepEqual(freshList(saved, rule), ["rules/qb2"]);
+});
+
+test("hasInvalidNumber finds a number field holding bad text", () => {
+  assert.equal(hasInvalidNumber(sampleConfig()), false);
+  const cfg = sampleConfig();
+  cfg.rules[0].local_port = Number.NaN;
+  assert.equal(hasInvalidNumber(cfg), true);
+});
+
+test("channel references cover explicit, inherited and alert uses", () => {
+  const cfg = sampleConfig();
+  cfg.rules[0].steps.push({ ...newStep("notify", "notify", []), id: "n1", channel: "" });
+  cfg.rules[0].steps.push({ ...newStep("notify", "notify", []), id: "n2", channel: "hook", enabled: false });
+  cfg.rules.push({ ...cfg.rules[0], id: "r2", name: "", alerts: { mode: "global", channels: [] }, steps: [] });
+  const kinds = (id) => channelRefs(cfg, id).map((r) => `${r.rule}/${r.step ?? "-"}:${r.kind}:${r.state}`);
+  assert.deepEqual(kinds("bark"), ["qb/n1:inherited:enabled", "qb/-:alerts:enabled", "r2/-:alertsDefault:enabled"]);
+  assert.deepEqual(kinds("hook"), ["qb/n2:explicit:disabled", "qb/-:alerts:enabled"]);
+  // Deleting the last default leaves the inherited step and default alerts without a
+  // channel; custom alerts that name it block too, however many channels they list.
+  assert.deepEqual(channelImpact(cfg, "bark", true).blocking.map((r) => r.kind), ["inherited", "alerts", "alertsDefault"]);
+  assert.deepEqual(channelImpact(cfg, "hook", true).blocking.map((r) => r.kind), ["explicit", "alerts"]);
+  assert.deepEqual(channelImpact(cfg, "hook", false).blocking, []);
+  // Removing the last default (without deleting the channel) strands only inherited steps.
+  assert.deepEqual(channelImpact(cfg, "bark", false).blocking.map((r) => r.kind), ["inherited"]);
+  cfg.rules[0].steps.push({ ...newStep("app", "sync", [], "qb"), id: "sync" });
+  assert.deepEqual(appRefs(cfg, "qb").map((r) => `${r.rule}/${r.step}`), ["qb/sync"]);
+});
+
+test("receiverChanges lists the notify steps and alerts that reach fewer channels", () => {
+  const before = sampleConfig();
+  before.notify.channels = ["bark", "hook"];
+  before.rules[0].alerts = { mode: "global", channels: [] };
+  before.rules[0].steps.push({ ...newStep("notify", "notify", []), id: "n1", channel: "" });
+  before.rules[0].steps.push({ ...newStep("notify", "notify", []), id: "n2", channel: "hook" });
+  const narrowed = structuredClone(before);
+  narrowed.notify.channels = ["bark"];
+  const changes = (after) => receiverChanges(before, after).map((c) => `${c.step ?? "alerts"}:-${c.lost.join(",")}:${c.left.join(",") || "none"}`);
+  assert.deepEqual(changes(narrowed), ["alerts:-hook:bark", "n1:-hook:bark"]);
+  // No defaults left: the inherited step and the default alerts reach nothing.
+  const none = structuredClone(before);
+  none.notify.channels = [];
+  assert.deepEqual(changes(none), ["alerts:-bark,hook:none", "n1:-bark,hook:none"]);
+  // A new rule or step has nothing to lose.
+  const added = structuredClone(none);
+  added.rules[0].steps.push({ ...newStep("notify", "notify", []), id: "n3", channel: "" });
+  assert.equal(changes(added).length, 2);
+  assert.deepEqual(changes(structuredClone(before)), []);
+});
+
+test("dnatForApp takes the app's mode and LAN host", () => {
+  const cfg = sampleConfig();
+  const keep = { mode: "none", host: "192.168.77.99", port: 0 };
+  // Listening apps follow the public port on their own host.
+  assert.deepEqual(dnatForApp(cfg.apps[0], keep), { mode: "follow", host: "192.168.77.10", port: 0 });
+  // Plex publishes a fixed port: the one in its URL.
+  assert.deepEqual(dnatForApp(cfg.apps[1], keep), { mode: "fixed", host: "192.168.77.20", port: 32400 });
+  // A host name is no DNAT target: the rule's host stays.
+  assert.deepEqual(dnatForApp(cfg.apps[2], keep), { mode: "follow", host: "192.168.77.99", port: 0 });
 });
 
 test("secret paths follow ui-rpc §4 and detect renames", () => {
@@ -386,7 +547,8 @@ test("a connection's sign-in comes from what it stores and saving one drops the 
   const [network, dropPlex] = withAuth({ ...plex, token: "t" }, "network", none);
   assert.deepEqual([network.token, network.device_key], ["", ""]);
   assert.deepEqual([...dropPlex].sort(), ["apps/plex/device_key", "apps/plex/token"]);
-  assert.deepEqual([...withAuth(plex, "plex_tv", none)[1]], ["apps/plex/token"]);
+  // A manual token stays until plex.tv links the device: a failed link leaves a working connection.
+  assert.deepEqual([...withAuth(plex, "plex_tv", none)[1]], []);
   assert.deepEqual([...withAuth(ds, "login", none)[1]], []);
 });
 
@@ -445,19 +607,361 @@ test("headerState and splitAddr", () => {
   assert.deepEqual(splitAddr("203.0.113.5:41001"), { ip: "203.0.113.5", port: "41001" });
 });
 
-test("a replay shows each step at least half a second and fits long runs", () => {
-  const step = (ms, stage = "sync") => ({ id: "s", name: "", type: "http", stage, status: "ok", message: "", attempts: 1, ms });
-  assert.deepEqual(replayDurations([step(0), step(1200), step(40)]), [500, 1200, 500]);
-  // 15 s recorded: scaled to 6 s in total, the short steps still get their half second.
-  assert.deepEqual(replayDurations([step(15000), step(0)]), [6000, 500]);
-  const d = [500, 1200];
-  assert.equal(replayCursor(d, 0), -1);
-  assert.equal(replayCursor(d, REPLAY_LEAD_MS), 0);
-  assert.equal(replayCursor(d, REPLAY_LEAD_MS + 500), 1);
-  assert.equal(replayCursor(d, REPLAY_LEAD_MS + 1700), 2, "holds the finished replay");
-  assert.equal(replayCursor(d, REPLAY_LEAD_MS + 1700 + REPLAY_HOLD_MS), null);
-  assert.equal(canReplay(null), false);
-  assert.equal(canReplay({ time: 1, kind: "mapped", addr: null, old: null, ok: true, steps: [step(1)], finished: 1 }), true);
-  // Events from before 0.4.0 have no stages.
-  assert.equal(canReplay({ time: 1, kind: "mapped", addr: null, old: null, ok: true, steps: [step(1, "")], finished: 1 }), false);
+// ---- status and run summary -------------------------------------------------
+
+const ADDR = "203.0.113.5:41001";
+const stepResult = (patch) => ({ id: "s", name: "", type: "http", stage: "sync", status: "ok", message: "", attempts: 1, ms: 5, ...patch });
+const eventOf = (patch) => ({ seq: 1, rev: 0, time: 10, kind: "mapped", addr: ADDR, old: null, ok: true, steps: [], finished: 11, notice: "", ...patch });
+const ruleStatus = (patch) => ({
+  id: "qb", enabled: true, phase: "mapped", mapped: ADDR, current: ADDR, since: 1, error: "", dnat: null, target_ok: null,
+  history: [ADDR], busy: false, last_event: null, ...patch,
+});
+const statusOf = (rules, patch) => ({
+  version: "0", commit: "", pid: 1, started: 1, now: 2, clock: true, wan: "ppp0",
+  fw: { ok: true, message: "", checked: 1, forwards: 0, forward_dnat: true }, rules, ...patch,
+});
+
+test("runSummary reads mapping, linkage and notices from the event alone", () => {
+  const dnat = stepResult({ id: "dnat", type: "dnat", stage: "dnat", status: "skipped", reason: "not_required" });
+  const ok = eventOf({ steps: [stepResult({}), dnat] });
+  const sum = runSummary({ running: true }, ruleStatus({ last_event: ok }), ok);
+  assert.deepEqual([sum.mapping.code, sum.linkage.code, sum.notice, sum.severity], ["mapped", "ok", null, "ok"]);
+
+  const failed = eventOf({ ok: false, steps: [stepResult({ status: "failed", class: "offline" }), stepResult({ id: "b", status: "failed" }), dnat] });
+  const bad = runSummary({ running: true }, ruleStatus({}), failed).linkage;
+  assert.deepEqual([bad.code, bad.first.id, bad.more, bad.severity], ["failed", "s", 1, "error"]);
+  // A failure for an address the session no longer holds is history, not an alarm.
+  const stale = runSummary({ running: true }, ruleStatus({ current: "203.0.113.5:41002" }), failed);
+  assert.deepEqual([stale.linkage.code, stale.severity], ["staleFailed", "ok"]);
+  // Disabled rules and a stopped service raise nothing.
+  assert.equal(runSummary({ running: true }, ruleStatus({ enabled: false }), failed).severity, "neutral");
+  assert.equal(runSummary({ running: false }, ruleStatus({}), failed).severity, "neutral");
+
+  const review = eventOf({ steps: [stepResult({ status: "skipped", reason: "review" })] });
+  assert.equal(runSummary({ running: true }, ruleStatus({}), review).linkage.code, "review");
+  assert.equal(runSummary({ running: true }, ruleStatus({ busy: true }), ok).linkage.code, "running");
+  assert.equal(runSummary({ running: true }, ruleStatus({ trigger: "blocked:persist" }), ok).linkage.code, "blocked");
+  assert.equal(runSummary({ running: true }, ruleStatus({ phase: "failing", down_since: 5 }), ok).mapping.code, "down");
+
+  const delivery = (state) => ({ kind: "failure", state, merged: [], channels: [] });
+  const notice = (list, steps = []) => runSummary({ running: true }, ruleStatus({}), eventOf({ steps, notice_delivery: list })).notice;
+  assert.equal(notice([delivery("queued"), delivery("delivered")]).code, "queued");
+  // A failure stays visible while another notice is still queued.
+  assert.deepEqual([notice([delivery("queued"), delivery("failed")]).code, notice([delivery("queued"), delivery("failed")]).severity], ["partial", "warn"]);
+  // A notify step waiting for review is a warning, not silence.
+  const pending = stepResult({ id: "n", type: "notify", stage: "notify", status: "skipped", reason: "review" });
+  assert.deepEqual([notice([], [pending]).code, notice([], [pending]).severity], ["review", "warn"]);
+  assert.equal(notice([delivery("failed")]).code, "failed");
+  assert.equal(notice([delivery("failed"), delivery("merged")]).code, "partial");
+  assert.equal(notice([delivery("skipped")]).code, "skipped");
+  assert.equal(notice([], [stepResult({ type: "notify", stage: "notify" })]).code, "delivered");
+  assert.equal(runSummary({ running: true }, null, eventOf({ notice: "已通知" })).notice.code, "legacy");
+});
+
+test("statusWarnings and shownAddress", () => {
+  const failed = eventOf({ ok: false, steps: [stepResult({ status: "failed" })] });
+  assert.deepEqual(statusWarnings(statusOf([ruleStatus({ last_event: failed })])), ["linkage:qb"]);
+  assert.deepEqual(statusWarnings(statusOf([ruleStatus({ enabled: false, phase: "failing", last_event: failed })])), []);
+  assert.deepEqual(statusWarnings(statusOf([], { persist: { ok: false, message: "x", degraded: "" } })), ["persist"]);
+  assert.deepEqual(statusWarnings(statusOf([], { persist: { ok: true, message: "", degraded: "bad" } })), ["degraded"]);
+  assert.deepEqual(shownAddress(ruleStatus({})), { addr: ADDR, current: true });
+  assert.deepEqual(shownAddress(ruleStatus({ phase: "failing", current: null, last_mapped: ADDR })), { addr: ADDR, current: false });
+  assert.equal(shownAddress(ruleStatus({ current: null, mapped: null, history: [] })), null);
+});
+
+test("status snapshots: shape, order and event keys", () => {
+  assert.equal(isStatus(statusOf([ruleStatus({})])), true);
+  assert.equal(isStatus({ now: 1 }), false);
+  assert.equal(isStatus(statusOf([{ id: 1 }])), false);
+  const a = statusOf([], { boot_id: "x", snapshot_seq: 5, started: 100 });
+  assert.equal(newerSnapshot(null, a, "x"), true);
+  assert.equal(newerSnapshot(null, a, null), false, "no daemon start confirmed yet");
+  assert.equal(newerSnapshot(a, { ...a, snapshot_seq: 4 }, "x"), false, "an older snapshot of the same daemon");
+  assert.equal(newerSnapshot(a, { ...a, snapshot_seq: 6 }, "x"), true);
+  // Only the start the status call confirmed counts, whatever `started` says.
+  const restart = { ...a, boot_id: "y", snapshot_seq: 1 };
+  assert.equal(newerSnapshot(a, restart, "y"), true, "a restart in the same second");
+  assert.equal(newerSnapshot(a, { ...restart, started: 40 }, "y"), true, "a restart after the clock went back");
+  assert.equal(newerSnapshot(restart, { ...a, snapshot_seq: 9, started: 200 }, "y"), false, "a late file of the old daemon");
+  assert.equal(newerSnapshot(a, restart, "x"), false, "a start the status call did not confirm");
+  assert.notEqual(eventKey(eventOf({})), eventKey(eventOf({ rev: 1 })), "a receipt revision is an update");
+  assert.equal(eventKey(null), "");
+});
+
+test("only the newest config load counts", () => {
+  const gate = loadGate();
+  // A is delayed, B starts and fails, then A arrives.
+  const a = gate.begin();
+  const b = gate.begin();
+  assert.equal(gate.current(b), true, "B reports its failure");
+  assert.equal(gate.current(a), false, "A is stale: it can neither show its copy nor lift the write lock");
+  // A write makes every load before it stale, the newest too.
+  const c = gate.begin();
+  gate.write();
+  assert.equal(gate.current(c), false);
+  assert.equal(gate.current(gate.begin()), true);
+});
+
+test("run history: newest event and older runs by seq", () => {
+  const ev = (seq, rev = 0, patch = {}) => eventOf({ seq, rev, ...patch });
+  assert.equal(newerEvent(ev(3), ev(4)).seq, 4);
+  assert.equal(newerEvent(ev(4, 1), ev(4)).rev, 1, "a receipt update of the same run");
+  assert.equal(newerEvent(ev(4), ev(4, 2)).rev, 2);
+  assert.equal(newerEvent(null, ev(2)).seq, 2);
+  const legacy = eventOf({ seq: undefined, rev: undefined, time: 9 });
+  assert.equal(newerEvent(legacy, ev(5)), legacy, "without seqs the status wins");
+  // The latest run is left out wherever it sits; legacy rows only at the head.
+  assert.deepEqual(olderEvents([ev(5), ev(4), ev(3)], ev(4)).map((e) => e.seq), [5, 3]);
+  assert.deepEqual(olderEvents([ev(5), ev(4)], null).map((e) => e.seq), [5, 4]);
+  const head = eventOf({ seq: undefined, time: 9, finished: 10 });
+  const same = eventOf({ seq: undefined, time: 9, finished: 10 });
+  assert.equal(olderEvents([head, same], head).length, 1);
+});
+
+// ---- Round 3 contracts ---------------------------------------------------------
+
+test("endpoint names one server per host and port, as net.rs does", () => {
+  for (const s of ["stun.example.com", "STUN.example.com.:3478", "stun.example.com:03478", " stun.example.com "]) {
+    assert.equal(endpoint(s, STUN_PORT), "stun.example.com:3478", s);
+  }
+  assert.equal(endpoint("www.example.com", KEEPALIVE_PORT), "www.example.com:80");
+  assert.equal(endpoint("www.example.com:80", KEEPALIVE_PORT), "www.example.com:80");
+  assert.notEqual(endpoint("www.example.com:3478", KEEPALIVE_PORT), endpoint("www.example.com", KEEPALIVE_PORT));
+  assert.notEqual(endpoint("stun.example.com:19302", STUN_PORT), endpoint("stun.example.com", STUN_PORT));
+  for (const bad of ["", ":3478", "host:", "host:0", "host:65536", "host:x", "[::1]:3478", "a:b:3478", "."]) {
+    assert.equal(endpoint(bad, STUN_PORT), null, bad);
+  }
+  assert.deepEqual(splitHostPort("stun.example.com:19302", STUN_PORT), ["stun.example.com", 19302]);
+  assert.deepEqual(splitHostPort("stun.example.com", STUN_PORT), ["stun.example.com", 3478]);
+});
+
+test("the preview refuses duplicate endpoints with each list's default port", () => {
+  const cfg = sampleConfig();
+  cfg.general.stun_servers = ["stun.example.com", "STUN.example.com.:3478", "stun.example.com:19302"];
+  cfg.general.keepalive_hosts = ["www.example.com", "www.example.com:80", "www.example.com:3478"];
+  cfg.rules[0].keepalive_hosts = ["www.example.org:80", "WWW.EXAMPLE.ORG", "bad host"];
+  const issues = previewValidate(cfg).filter((i) => /servers|hosts/.test(i.path));
+  assert.deepEqual(issues, [
+    { path: "general.stun_servers.1", code: "duplicate_server" },
+    { path: "general.keepalive_hosts.1", code: "duplicate_server" },
+    { path: "rules.0.keepalive_hosts.1", code: "duplicate_server" },
+    { path: "rules.0.keepalive_hosts.2", code: "invalid_server" },
+  ]);
+});
+
+/** Sets a value at a dotted path; an index one past the end appends. */
+function setAt(root, path, value) {
+  const keys = path.split(".");
+  const last = keys.pop();
+  const parent = keys.reduce((o, k) => o[k], root);
+  if (Array.isArray(parent) && Number(last) === parent.length) parent.push(value);
+  else parent[last] = value;
+}
+
+test("preview secret binding matches the shared vector (config.rs shared_secret_binding_vector)", () => {
+  const vector = JSON.parse(readFileSync(new URL("../../tests/vectors/secret-binding.json", import.meta.url), "utf8"));
+  assert.ok(vector.cases.length >= 20);
+  for (const c of vector.cases) {
+    const page = forUi(vector.base);
+    for (const [path, value] of c.set ?? []) setAt(page, path, structuredClone(value));
+    const issues = mergeSecrets(page, vector.base, { clear: c.clear ?? [], fresh: c.fresh ?? [], keep: c.keep ?? [], renamed: c.renamed ?? [] })
+      .map((i) => [i.path, i.code])
+      .sort((a, b) => (a.join() < b.join() ? -1 : 1));
+    assert.deepEqual(issues, c.issues, c.name);
+    const values = new Map(secretSlots(page).map(([path, obj, key]) => [path, obj[key]]));
+    assert.deepEqual([...values].filter(([, v]) => v === "").map(([p]) => p).sort(), c.empty, c.name);
+    for (const [path, want] of Object.entries(c.values ?? {})) assert.equal(values.get(path), want, `${c.name}: ${path}`);
+    if (c.script !== undefined) assert.equal(page.rules[0].steps.find((a) => a.type === "script").script, c.script, c.name);
+  }
+});
+
+test("headerRows says which secret header rows keep, and which are new", () => {
+  const saved = new Set(["channels/hook/headers/Authorization", "rules/qb/steps/h/headers/Cookie", "rules/qb/steps/h/headers/X-Key"]);
+  const base = sampleConfig();
+  base.rules[0].steps.push({
+    id: "h", name: "", type: "http", enabled: true, stage: "sync", stop_on_failure: false, retries: 2, timeout: 20, review: false,
+    method: "POST", url: "http://192.168.77.10:8080/api", body: "", expect: "",
+    headers: [{ name: "Cookie", value: "", secret: true }, { name: "X-Key", value: "", secret: true }],
+  });
+  const loaded = annotate(base);
+  const all = ["channels/hook/headers/Authorization", "rules/qb/steps/h/headers/Cookie", "rules/qb/steps/h/headers/X-Key"];
+  assert.deepEqual(headerRows(loaded, saved, []), { keep: all, fresh: [], renamed: [] });
+  // Reorder: the rows keep their names.
+  const moved = structuredClone(loaded);
+  moved.rules[0].steps[1].headers.reverse();
+  assert.deepEqual(headerRows(moved, saved, []), { keep: all, fresh: [], renamed: [] });
+  // Deleted and made again under the same name (HTTP step and Webhook channel).
+  for (const [owner, rows, path] of [
+    [(c) => c.rules[0].steps[1], 0, "rules/qb/steps/h/headers/Cookie"],
+    [(c) => c.channels[1], 0, "channels/hook/headers/Authorization"],
+  ]) {
+    const again = structuredClone(loaded);
+    const row = owner(again).headers.splice(rows, 1)[0];
+    owner(again).headers.push({ name: row.name, value: "", secret: true });
+    assert.deepEqual(headerRows(again, saved, []), { keep: all.filter((p) => p !== path), fresh: [path], renamed: [] }, path);
+  }
+  for (const pick of [(c) => c.rules[0].steps[1], (c) => c.channels[1]]) {
+    for (const move of ["remove", "insert", "reorder"]) {
+      const cfg = structuredClone(loaded);
+      const headers = pick(cfg).headers;
+      const original = headers[0];
+      headers.unshift({ name: "a", secret: false, value: "a" });
+      if (move === "remove") headers.shift();
+      if (move === "reorder") headers.reverse();
+      original.name = "Renamed";
+      const intent = headerRows(cfg, saved, []);
+      assert.equal(intent.renamed.length, 1);
+      assert.match(intent.renamed[0], /headers\/Renamed$/);
+      assert.deepEqual(headerRows(cfg, saved, intent.renamed).renamed, []);
+      original.value = "new";
+      assert.deepEqual(headerRows(cfg, saved, []).renamed, []);
+    }
+  }
+  const renamed = structuredClone(loaded);
+  renamed.channels[1].headers[0].name = "X-Auth";
+  renamed.rules[0].steps[1].headers[0].name = "X-Session";
+  assert.deepEqual(headerRows(renamed, saved, []), { keep: ["rules/qb/steps/h/headers/X-Key"], fresh: [], renamed: ["channels/hook/headers/X-Auth", "rules/qb/steps/h/headers/X-Session"] });
+  // Cleared or typed again: not kept.
+  const cleared = structuredClone(loaded);
+  cleared.rules[0].steps[1].headers[1].value = "new";
+  assert.deepEqual(headerRows(cleared, saved, ["rules/qb/steps/h/headers/Cookie"]).keep, ["channels/hook/headers/Authorization"]);
+  // A renamed step or channel is fresh as a whole (freshList), so its rows keep nothing.
+  const step = structuredClone(loaded);
+  step.rules[0].steps[1].id = "h2";
+  assert.deepEqual(headerRows(step, saved, []).keep, ["channels/hook/headers/Authorization"]);
+});
+
+test("a custom Webhook body without {{is_test}} is warned about before a test", () => {
+  const hook = { ...sampleConfig().channels[1], body: '{"text":"{{addr}}"}' };
+  assert.equal(unmarkedWebhook(hook), true);
+  assert.equal(unmarkedWebhook({ ...hook, body: '{"test":{{ is_test }}}' }), false);
+  assert.equal(unmarkedWebhook({ ...hook, body: "" }), false, "the built-in body marks tests");
+  for (const body of ["   ", "\n\t"]) assert.equal(unmarkedWebhook({ ...hook, body }), false);
+  assert.equal(unmarkedWebhook(sampleConfig().channels[0]), false);
+});
+
+test("a mixed notice keeps its badge and counts every kind", () => {
+  const delivery = (state) => ({ kind: "failure", state, merged: [], channels: [] });
+  const review = stepResult({ id: "n", type: "notify", stage: "notify", status: "skipped", reason: "review" });
+  const notice = (list, steps = []) => runSummary({ running: true }, ruleStatus({}), eventOf({ steps, notice_delivery: list })).notice;
+  const mixed = { delivered: 1, failed: 1, queued: 0, review: 0 };
+  const group = { ...delivery("partial"), channels: [{ id: "a", state: "delivered" }, { id: "b", state: "failed" }] };
+  const inline = { ...review, status: "failed", reason: "partial", params: { sent: ["a"], failed: [{ id: "b" }] } };
+  for (const result of [notice([group]), notice([], [inline]), notice([{ ...delivery("merged"), merged: ["a"] }], [inline])]) {
+    assert.deepEqual([result.code, result.counts], ["partial", mixed]);
+  }
+  assert.deepEqual(notice([], [{ ...inline, status: "pending", params: { sent: ["a"], pending: ["b"] } },review]).counts,
+    { delivered: 1, failed: 0, queued: 1, review: 1 });
+  assert.deepEqual(notice([group], [inline]).counts, { ...mixed, delivered: 2, failed: 2 });
+  const fq = notice([delivery("failed"), delivery("queued")]);
+  assert.deepEqual([fq.code, fq.counts], ["partial", { delivered: 0, failed: 1, queued: 1, review: 0 }]);
+  const fd = notice([delivery("failed"), delivery("delivered")]);
+  assert.deepEqual([fd.code, fd.counts], ["partial", { delivered: 1, failed: 1, queued: 0, review: 0 }]);
+  const fqr = notice([delivery("failed"), delivery("queued")], [review]);
+  assert.deepEqual([fqr.code, fqr.severity, fqr.counts], ["partial", "warn", { delivered: 0, failed: 1, queued: 1, review: 1 }]);
+  // A notify step recorded before sending counts as queued.
+  const sending = stepResult({ id: "n", type: "notify", stage: "notify", status: "pending", reason: "sending" });
+  assert.deepEqual(notice([], [sending]).counts, { delivered: 0, failed: 0, queued: 1, review: 0 });
+});
+
+// ---- preview targets (the same contracts as rpc.rs) -------------------------------
+
+function preview(options = {}) {
+  const runs = [];
+  const server = createPreviewServer({ asyncStepMs: 1, onRun: (target, input) => runs.push([target, input]), ...options });
+  return { server, runs, call: server.call };
+}
+const HEADER = "rules/qb/steps/qb-port/headers/Cookie";
+
+test("preview tests run only the config version the page confirmed", () => {
+  const { server, runs, call } = preview();
+  const v1 = call("load").config_version;
+  for (const [target, arg, flag] of [["test_step", { rule: "qb", step: "qb-port" }, "tested"], ["test_channel", { channel: "bark" }, "sent"]]) {
+    assert.deepEqual(call(target, arg), { [flag]: false, conflict: true, code: "version_required", config_version: v1 }, target);
+    assert.deepEqual(call(target, { ...arg, config_version: "0-0000000000000000" }), { [flag]: false, conflict: true, code: "config_conflict", config_version: v1 });
+    assert.equal(runs.length, 0, `${target}: nothing ran`);
+  }
+  assert.equal(call("test_step", { rule: "qb", step: "qb-port", config_version: v1 }).status, "ok");
+  assert.deepEqual(call("test_channel", { channel: "bark", config_version: v1 }), { sent: true, message: "Bark 已接受" });
+  assert.deepEqual(runs.map(([t]) => t), ["test_step", "test_channel"]);
+  // Another save makes the confirmed version stale.
+  const page = call("load");
+  assert.equal(call("save", { config: page.config, keep: [HEADER], base_version: v1 }).saved, true);
+  assert.equal(call("test_channel", { channel: "bark", config_version: v1 }).code, "config_conflict");
+  assert.equal(runs.length, 2);
+  server.emit("close");
+});
+
+test("preview save keeps a secret header only when the page says so", () => {
+  const { server, call } = preview();
+  const page = call("load");
+  assert.deepEqual(page.secrets.filter((p) => p.includes("/headers/")), [HEADER]);
+  const refused = call("save", { config: page.config, base_version: page.config_version });
+  assert.deepEqual(refused.issues, [{ path: "rules.0.steps.0.headers.0.value", code: "secret_ambiguous" }]);
+  const fresh = call("save", { config: page.config, fresh: [HEADER], base_version: page.config_version });
+  assert.equal(fresh.saved, true);
+  assert.deepEqual(call("load").secrets.filter((p) => p.includes("/headers/")), [], "a fresh row starts empty");
+  server.emit("close");
+});
+
+test("preview keeps every script off load; inspect_step reads it on request", () => {
+  const { server, call } = preview();
+  call("import_lucky", { json: "{}", include_scripts: true });
+  const path = "rules/lucky-nas/steps/lucky-script/script";
+  const read = () => call("inspect_step", { rule: "lucky-nas", step: "lucky-script" });
+  let page = call("load");
+  assert.doesNotMatch(JSON.stringify(page), /preview-hook-token/);
+  assert.deepEqual(page.scripts.filter((x) => x.path === path).map((x) => [x.size > 0, x.review]), [[true, true]]);
+  assert.deepEqual(page.redacted, [path]);
+  assert.match(read().script, /preview-hook-token/);
+  // Approved: the text stays off load, still readable, and kept by a blank save.
+  const step = page.config.rules.find((r) => r.id === "lucky-nas").steps[0];
+  Object.assign(step, { review: false, enabled: true });
+  assert.equal(call("save", { config: page.config, keep: [HEADER], base_version: page.config_version }).saved, true);
+  page = call("load");
+  assert.doesNotMatch(JSON.stringify(page), /preview-hook-token/);
+  assert.deepEqual(page.scripts.filter((x) => x.path === path).map((x) => x.review), [false]);
+  assert.deepEqual(page.redacted, [path]);
+  assert.match(read().script, /preview-hook-token/);
+  // An unrelated save keeps it too.
+  page.config.rules[0].note = "unrelated";
+  assert.equal(call("save", { config: page.config, keep: [HEADER], base_version: page.config_version }).saved, true);
+  assert.match(read().script, /preview-hook-token/);
+  // inspect_step masks the stored secrets a script repeats.
+  const withSecret = call("load");
+  withSecret.config.rules.find((r) => r.id === "lucky-nas").steps[0].script = "curl -H 'Authorization: Bearer preview-gist-token' https://example.com\n";
+  assert.equal(call("save", { config: withSecret.config, keep: [HEADER], base_version: withSecret.config_version }).saved, true);
+  assert.equal(read().script, "curl -H 'Authorization: Bearer ***' https://example.com\n");
+  server.emit("close");
+});
+
+test("preview fixtures: a possible match warns, a shadowing rule fails the follow forward", () => {
+  const warn = preview({ warning: true });
+  const fw = warn.call("status").status.fw;
+  assert.equal(fw.ok, true);
+  assert.equal(fw.forwards, 2);
+  assert.match(fw.warnings[0], /^PREROUTING 前面的规则可能先处理 ppp0 的流量：-A PREROUTING -s 10\.0\.0\.0\/8 /);
+  warn.server.emit("close");
+
+  const shadow = preview({ shadowed: true });
+  const st = shadow.call("status").status;
+  assert.equal(st.fw.ok, false);
+  assert.match(st.fw.message, /^转发被拦截：PREROUTING 前面的规则拦下了 ppp0 tcp \d+ 的流量：/);
+  assert.equal(st.fw.forwards, 1);
+  assert.match(st.fw.message, /ppp0 tcp 41001 .*--dport 41001 -j RETURN$/);
+  const ev = st.rules.find((r) => r.id === "qb").last_event;
+  assert.notEqual(ev.addr.split(":")[1], "41001");
+  const dnat = ev.steps.find((s) => s.type === "dnat");
+  assert.equal(dnat.message, st.fw.message);
+  assert.deepEqual([ev.ok, dnat.status, dnat.reason], [false, "failed", "shadowed"]);
+  assert.deepEqual(ev.steps.filter((s) => s.type === "notify").map((s) => s.reason), ["prior_failed"]);
+  // The fixed rule is not touched by the shadowing rule.
+  assert.equal(st.rules.find((r) => r.id === "plex").last_event.steps.find((s) => s.type === "dnat").status, "ok");
+  shadow.server.emit("close");
+});
+
+test("script inspection masks short secrets longest first in UTF-8", () => {
+  const cfg = sampleConfig();
+  cfg.channels[1].headers = ["abc", "abcXYZ", "字", "!", "é"].map((value, i) => ({ secret: true, name: `X-${i}`, value }));
+  assert.equal(scrub("abcXYZ abc 字 ! é", cfg), "*** *** *** *** ***");
 });

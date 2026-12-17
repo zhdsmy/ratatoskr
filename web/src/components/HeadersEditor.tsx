@@ -43,6 +43,7 @@ function HeaderRow({
           className="w-full font-mono"
           value={header.name}
           variant={nameErrors.length ? "error" : "default"}
+          aria-invalid={nameErrors.length > 0 || undefined}
           autoComplete="off"
           spellCheck={false}
           onChange={(e) => onChange({ ...header, name: e.target.value })}
@@ -71,6 +72,7 @@ function HeaderRow({
           className="col-span-2 w-full font-mono @md:col-span-1"
           value={header.value}
           variant={valueErrors.length ? "error" : "default"}
+          aria-invalid={valueErrors.length > 0 || undefined}
           autoComplete="off"
           spellCheck={false}
           onChange={(e) => onChange({ ...header, value: e.target.value })}

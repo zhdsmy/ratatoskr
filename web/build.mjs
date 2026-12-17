@@ -1,11 +1,12 @@
 // Adapted from bifrost (MIT).
 import { createHash } from "node:crypto";
 import { mkdir, readFile, readdir, unlink, writeFile } from "node:fs/promises";
-import { relative, resolve } from "node:path";
+import { dirname, relative, resolve } from "node:path";
 import { gzipSync } from "node:zlib";
 import { build, transform } from "esbuild";
 import postcss from "postcss";
 import tailwind from "@tailwindcss/postcss";
+import { buildTrimmed } from "./scripts/icon-weights.mjs";
 
 const JS_LIMIT = 850_000;
 const CSS_LIMIT = 160_000;
@@ -13,8 +14,47 @@ const PLACEHOLDER = "__RATATOSKR_ASSETS__";
 
 process.chdir(import.meta.dirname);
 
-const script = await build({
+// The dictionaries ship as "|"-joined strings: the keys once, then the
+// Chinese and the English values in key order. src/i18n/*.ts stay keyed
+// objects for type checks and tests; the shipped dictionaries are the same.
+const { zhCN } = await import("./src/i18n/zh-CN.ts");
+const { en } = await import("./src/i18n/en.ts");
+const i18nKeys = Object.keys(zhCN);
+const enValues = i18nKeys.map((key) => {
+  if (typeof en[key] !== "string") throw new Error(`en.ts lacks ${key}`);
+  return en[key];
+});
+function joined(list) {
+  const bad = list.find((text) => text.includes("|"));
+  if (bad !== undefined) throw new Error(`i18n text must not contain "|": ${bad}`);
+  return `${JSON.stringify(list.join("|"))}.split("|")`;
+}
+const sharedKeys = {
+  name: "shared-keys",
+  setup(b) {
+    b.onLoad({ filter: /[\\/]src[\\/]i18n[\\/]zh-CN\.ts$/ }, () => ({
+      loader: "js",
+      contents: [
+        `const keys = ${joined(i18nKeys)};`,
+        `const values = ${joined(i18nKeys.map((key) => zhCN[key]))};`,
+        "export const zhCN = Object.fromEntries(keys.map((key, i) => [key, values[i]]));",
+      ].join("\n"),
+    }));
+    b.onLoad({ filter: /[\\/]src[\\/]i18n[\\/]en\.ts$/ }, (args) => ({
+      loader: "js",
+      resolveDir: dirname(args.path),
+      contents: [
+        'import { zhCN } from "./zh-CN.ts";',
+        `const values = ${joined(enValues)};`,
+        "export const en = Object.fromEntries(Object.keys(zhCN).map((key, i) => [key, values[i]]));",
+      ].join("\n"),
+    }));
+  },
+};
+
+const options = {
   entryPoints: ["src/main.tsx"],
+  plugins: [sharedKeys],
   bundle: true,
   preserveSymlinks: true,
   minify: true,
@@ -27,10 +67,14 @@ const script = await build({
   loader: { ".svg": "dataurl" },
   metafile: true,
   write: false,
-});
+};
+
+// Trimmed Phosphor weights: scripts/icon-weights.mjs.
+const script = await buildTrimmed(build, options);
 
 // Restrict Tailwind's scanner to the Kumo modules that actually ship.
 const shippedModules = Object.values(script.metafile.outputs)[0].inputs;
+
 const sources = Object.entries(shippedModules)
   .filter(([path, item]) => path.startsWith("node_modules/@cloudflare/kumo/") && item.bytesInOutput > 0)
   .map(([path]) => `@source "${relative("src", path)}";`);

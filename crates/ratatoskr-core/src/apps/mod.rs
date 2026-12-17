@@ -11,7 +11,7 @@ mod plex;
 pub mod plextv;
 mod qbit;
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde::Serialize;
 use serde_json::{Map, Value};
@@ -113,6 +113,7 @@ pub struct Item {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub struct Check {
     pub items: Vec<Item>,
+    /// The port the app's API reported; `None` when it was not read.
     pub port: Option<u16>,
     pub resumed: bool,
 }
@@ -139,20 +140,34 @@ impl Check {
         }
     }
 
-    /// Did authentication pass (so a paused connection may resume)?
+    /// Did authentication pass (so a paused connection may resume)? Not
+    /// when a later call failed: authentication, the connection or its
+    /// certificate may then be wrong after all.
     #[must_use]
     pub fn auth_ok(&self) -> bool {
-        self.items.iter().any(|i| i.key == "auth" && i.status == "ok")
+        let auth = || self.items.iter().filter(|i| i.key == "auth");
+        let before = ["reach", "tls", "auth"];
+        auth().any(|i| i.status == "ok") && !self.items.iter().any(|i| before.contains(&i.key) && i.status == "fail")
     }
 
-    /// Records a failure as the item it belongs to.
+    /// Records a failure as the item it belongs to; an item already
+    /// recorded for that key turns into the failure.
     fn fail(&mut self, key: &'static str, f: &Failure) {
         let code = match (f.code, key) {
             ("", "reach") => reach_code(&f.message),
             ("", _) => "error",
             (code, _) => code,
         };
-        let params = self.push(key, "fail", code);
+        let params = match self.items.iter().position(|i| i.key == key) {
+            Some(i) => {
+                let item = &mut self.items[i];
+                item.status = "fail";
+                item.code = code;
+                item.params.clear();
+                &mut item.params
+            }
+            None => self.push(key, "fail", code),
+        };
         params.insert("message".into(), Value::from(f.message.clone()));
         if let Some((name, value)) = &f.param {
             params.insert((*name).into(), value.clone());
@@ -160,24 +175,34 @@ impl Check {
     }
 
     /// Records a failure where it belongs: unreachable, TLS, auth or
-    /// permission; the remaining `keys` are skipped.
+    /// permission; the remaining `keys` are skipped. A failure of a step
+    /// that already passed (the connection, the certificate or auth after
+    /// login) turns that item; any other failure outside `keys` lands on
+    /// the first of them.
     fn fail_at(&mut self, f: &Failure, keys: &[&'static str]) {
-        let key = match (f.class, f.code) {
-            (_, "untrusted" | "pin_mismatch") => "tls",
-            (_, "plextv_offline") => "auth",
-            (Class::Offline, _) => "reach",
-            (Class::Auth, _) => "auth",
-            (_, "not_admin" | "forbidden") => "permission",
-            _ => "reach",
+        // A failure that names its item may turn one recorded earlier (a
+        // login that passed, then a TLS or auth failure after it); any
+        // other stays within `keys`.
+        let named = match (f.class, f.code) {
+            (_, "untrusted" | "pin_mismatch") => Some("tls"),
+            (_, "plextv_offline") => Some("auth"),
+            (Class::Offline, _) => Some("reach"),
+            (Class::Auth, _) => Some("auth"),
+            (_, "not_admin" | "forbidden") => Some("permission"),
+            _ => None,
         };
-        let pos = keys.iter().position(|k| *k == key).unwrap_or(0);
-        for k in &keys[..pos] {
+        let key = named
+            .filter(|k| keys.contains(k) || self.items.iter().any(|i| i.key == *k))
+            .or_else(|| keys.first().copied())
+            .unwrap_or("reach");
+        let pos = keys.iter().position(|k| *k == key);
+        for k in &keys[..pos.unwrap_or(0)] {
             if !self.items.iter().any(|i| i.key == *k) {
                 self.ok(k, if *k == "tls" { "public" } else { "ok" });
             }
         }
         self.fail(key, f);
-        self.skip(&keys[pos + 1..]);
+        self.skip(&keys[pos.map_or(0, |p| p + 1)..]);
     }
 }
 
@@ -187,16 +212,25 @@ trait Session {
     fn write(&mut self, port: u16) -> Result<(), Failure>;
 }
 
-/// Sets the app's port to `port`: read, write if different, read back.
+/// Sets the app's port to `port`: read, write if different, read back,
+/// every call within `timeout` in all. `still` is asked between the read
+/// and the write: a run that went stale writes nothing.
 ///
 /// # Errors
 /// A classified failure; the message never holds credentials or session IDs.
-pub fn sync(http: &Http, app: &App, port: u16, timeout: Duration) -> Result<String, Failure> {
+pub fn sync(
+    http: &Http,
+    app: &App,
+    port: u16,
+    timeout: Duration,
+    still: &dyn Fn() -> Result<(), Failure>,
+) -> Result<String, Failure> {
     let mut s = open(http, &app.kind, timeout)?;
     let before = s.read()?;
     if before == port {
         return Ok(format!("端口已是 {port}"));
     }
+    still()?;
     s.write(port)?;
     let after = s.read()?;
     if after == port {
@@ -237,6 +271,19 @@ fn open<'a>(http: &'a Http, kind: &'a AppKind, timeout: Duration) -> Result<Box<
 /// A transport error from [`Http::send`]: the app is unreachable.
 fn offline(e: String) -> Failure {
     Failure::new(Class::Offline, format!("无法连接：{e}"))
+}
+
+/// The time left until `deadline`, for the next call of one attempt.
+///
+/// # Errors
+/// None is left.
+fn left(deadline: Instant) -> Result<Duration, Failure> {
+    let left = deadline.saturating_duration_since(Instant::now());
+    if left.is_zero() {
+        Err(Failure::new(Class::Offline, "超出步骤时限").code("timeout"))
+    } else {
+        Ok(left)
+    }
 }
 
 /// Classifies an HTTP status that is not success.
@@ -349,7 +396,7 @@ mod tests {
             "id": "qb", "type": "qbittorrent", "url": format!("{url}/"),
             "username": "admin", "password": "p&ss"
         }));
-        let got = sync(&Http::new(), &a, 40001, Duration::from_secs(5));
+        let got = sync(&Http::new(), &a, 40001, Duration::from_secs(5), &|| Ok(()));
         let seen = h.join().unwrap();
         assert_eq!(got, Ok("端口 1000 → 40001，已回读确认".into()));
         assert!(seen[4].starts_with("POST /api/v2/auth/logout"), "{}", seen[4]);
@@ -381,7 +428,7 @@ mod tests {
             "id": "qb", "type": "qbittorrent", "url": url,
             "api_key": "qbt_abcdefghijklmnopqrstuvwxyz12", "username": "admin", "password": "unused"
         }));
-        let got = sync(&Http::new(), &a, 40001, Duration::from_secs(5));
+        let got = sync(&Http::new(), &a, 40001, Duration::from_secs(5), &|| Ok(()));
         let seen = h.join().unwrap();
         assert_eq!(got, Ok("端口 1000 → 40001，已回读确认".into()));
         for req in &seen {
@@ -392,6 +439,115 @@ mod tests {
             );
             assert!(!lower.contains("cookie:") && !req.contains("unused"), "{req}");
         }
+    }
+
+    #[test]
+    fn a_failure_after_login_turns_the_item_it_belongs_to() {
+        let logged_in = || {
+            let mut c = Check::default();
+            c.ok("reach", "ok");
+            c.ok("tls", "public");
+            c.ok("auth", "login");
+            c
+        };
+        for (f, key) in [
+            (Failure::from("证书不同").code("pin_mismatch"), "tls"),
+            (Failure::from("不受信任").code("untrusted"), "tls"),
+            (Failure::new(Class::Offline, "连接中断"), "reach"),
+        ] {
+            let mut c = logged_in();
+            c.fail_at(&f, &["permission", "port"]);
+            let failed: Vec<&str> = c.items.iter().filter(|i| i.status == "fail").map(|i| i.key).collect();
+            assert_eq!(failed, [key], "{f:?}");
+            assert!(!c.auth_ok(), "{f:?}: no resume");
+            assert!(
+                c.items
+                    .iter()
+                    .filter(|i| i.key == "permission")
+                    .all(|i| i.status == "skip")
+            );
+        }
+    }
+
+    #[test]
+    fn a_sync_that_goes_stale_writes_nothing() {
+        let (url, h) = serve(
+            1,
+            Box::new(|line, _| match line.split(' ').nth(1).unwrap_or_default() {
+                "/api/v2/app/preferences" => (200, "", "{\"listen_port\":1000}".into()),
+                other => panic!("unexpected {other}"),
+            }),
+        );
+        let a = app(serde_json::json!({"id": "qb", "type": "qbittorrent", "url": url}));
+        let stale = || Err(crate::actions::stale_failure());
+        let got = sync(&Http::new(), &a, 40001, Duration::from_secs(5), &stale);
+        assert_eq!(got.unwrap_err().code, "stale");
+        assert_eq!(h.join().unwrap().len(), 1, "only the read");
+    }
+
+    #[test]
+    fn one_deadline_covers_every_call_of_a_sync() {
+        // Each reply takes 400 ms; a 1 s attempt cannot do read, write and
+        // read back (1.2 s), though each call alone would fit.
+        let mut port = 1000;
+        let (url, h) = serve(
+            2,
+            Box::new(move |line, _| {
+                std::thread::sleep(Duration::from_millis(400));
+                match line.split(' ').nth(1).unwrap_or_default() {
+                    "/api/v2/app/preferences" => (200, "", format!("{{\"listen_port\":{port}}}")),
+                    _ => {
+                        port = 40001;
+                        (200, "", String::new())
+                    }
+                }
+            }),
+        );
+        let a = app(serde_json::json!({"id": "qb", "type": "qbittorrent", "url": url}));
+        let start = Instant::now();
+        let got = sync(&Http::new(), &a, 40001, Duration::from_secs(1), &|| Ok(()));
+        assert!(got.is_err(), "{got:?}");
+        assert!(start.elapsed() < Duration::from_millis(1500), "{:?}", start.elapsed());
+        drop(h);
+    }
+
+    #[test]
+    fn an_auth_failure_after_login_is_not_a_passed_auth() {
+        // DSM: the login passed, then the session was refused.
+        let mut c = Check::default();
+        c.ok("reach", "ok");
+        c.ok("tls", "public");
+        c.ok("auth", "login");
+        assert!(c.auth_ok());
+        c.fail_at(&Failure::new(Class::Auth, "DSM 会话无效"), &["permission", "port"]);
+        assert!(!c.auth_ok());
+        let got: Vec<(&str, &str)> = c.items.iter().map(|i| (i.key, i.status)).collect();
+        assert_eq!(
+            got,
+            [
+                ("reach", "ok"),
+                ("tls", "ok"),
+                ("auth", "fail"),
+                ("permission", "skip"),
+                ("port", "skip")
+            ]
+        );
+        // Any other failure stays within the keys it was given.
+        let mut c = Check::default();
+        c.ok("reach", "ok");
+        c.ok("auth", "login");
+        c.fail_at(&Failure::from("HTTP 400"), &["permission", "port"]);
+        let got: Vec<(&str, &str)> = c.items.iter().map(|i| (i.key, i.status)).collect();
+        assert_eq!(
+            got,
+            [
+                ("reach", "ok"),
+                ("auth", "ok"),
+                ("permission", "fail"),
+                ("port", "skip")
+            ]
+        );
+        assert!(c.auth_ok());
     }
 
     #[test]
@@ -444,7 +600,7 @@ mod tests {
         let http = Http::new();
         assert_eq!(read(&http, &a, Duration::from_secs(5)), Ok(32400));
         // Written, then the read-back finds manual mode off.
-        let err = sync(&http, &a, 41002, Duration::from_secs(5)).unwrap_err();
+        let err = sync(&http, &a, 41002, Duration::from_secs(5), &|| Ok(())).unwrap_err();
         assert_eq!((err.class, err.code), (Class::Setup, "off"));
         let c = check(&http, &a, Duration::from_secs(5));
         let seen = h.join().unwrap();

@@ -6,7 +6,7 @@
 
 use std::net::SocketAddrV4;
 
-use crate::actions::{Event, Message, Outcome, event_json};
+use crate::actions::{Carried, Event, Message, Outcome, event_json};
 use crate::config::{Config, Rule, Template};
 use crate::state::{EventRecord, RuleState};
 use crate::template::{self, Context, Vars};
@@ -104,15 +104,36 @@ pub enum Decision {
     Skip(&'static str),
 }
 
-/// Has a failure of this rule been notified and not yet recovered?
+/// Has a failure of this rule gone out (accepted by a channel, or still on
+/// its way to one) and not yet recovered?
 #[must_use]
 pub fn failure_notified(rs: Option<&RuleState>) -> bool {
-    rs.is_some_and(|s| !s.notified.is_empty())
+    rs.and_then(|s| s.failure.as_ref())
+        .is_some_and(|f| f.recovered.is_none() && f.channels.values().any(|s| s == "delivered" || s == "pending"))
+}
+
+/// The failed steps of an event as a dedup key part: `stage:type:id` each,
+/// the DNAT stage as `!dnat` (no user step can have that ID), sorted.
+fn failure_ids(failed: &[&crate::state::StepResult]) -> String {
+    let mut ids: Vec<String> = failed
+        .iter()
+        .map(|a| {
+            if a.kind == "dnat" {
+                "!dnat".to_owned()
+            } else {
+                format!("{}:{}:{}", a.stage, a.kind, a.id)
+            }
+        })
+        .collect();
+    ids.sort_unstable();
+    ids.join(",")
 }
 
 /// Decides the system notification for `rec`: the failure, or the recovery
 /// (`Success`) after a failure notification. `rs` is the rule state before
-/// `rec` is recorded. Returns the decision and the new dedupe key.
+/// `rec` is recorded. Returns the decision and the failure's dedup key.
+/// Which channels a repeat of the same failure still goes to is the
+/// daemon's call: those that neither accepted it nor have it on its way.
 #[must_use]
 pub fn for_event(cfg: &Config, rule: &Rule, rs: Option<&RuleState>, rec: &EventRecord) -> (Decision, Option<String>) {
     if rec.kind == "test" {
@@ -130,18 +151,13 @@ pub fn for_event(cfg: &Config, rule: &Rule, rs: Option<&RuleState>, rec: &EventR
         return (Decision::None, None);
     }
     let failed: Vec<&crate::state::StepResult> = rec.steps.iter().filter(|a| a.status == "failed").collect();
-    let mut ids: Vec<&str> = failed.iter().map(|a| a.id.as_str()).collect();
-    ids.sort_unstable();
     let addr = rec.addr.map(|a| a.to_string()).unwrap_or_default();
-    let key = format!("failure|{addr}|{}", ids.join(","));
+    let key = format!("failure|{addr}|{}", failure_ids(&failed));
     let previous_failed = rs
         .and_then(|s| s.events.first())
         .is_some_and(|e| !e.ok && e.addr == rec.addr);
     if rec.kind != "resync" && !failed.is_empty() && failed.iter().all(|a| a.class == "offline") && !previous_failed {
         return (Decision::Skip("下游暂时无法连接：自动重试仍失败才通知"), None);
-    }
-    if rec.kind != "resync" && rs.is_some_and(|s| s.notified == key) {
-        return (Decision::Skip("同一失败已通知过"), None);
     }
     (Decision::Send(Kind::Failure), Some(key))
 }
@@ -157,6 +173,10 @@ pub struct Extra<'a> {
     pub error: &'a str,
     /// The pipeline's result.
     pub outcome: Option<&'a Outcome>,
+    /// For a message rendered per channel (see [`vars_for`]): the channels
+    /// that took the failure notification (they read [`RECOVERED`]) and
+    /// the channels that took the `down` (they read `{{down_for}}`).
+    pub per_channel: Option<(&'a [String], &'a [String])>,
 }
 
 /// Template variables for a notification.
@@ -170,7 +190,8 @@ pub fn vars(ev: &Event, rule: &Rule, x: &Extra<'_>) -> Vars {
     }
     v.set("headline", x.headline.to_owned())
         .set("note", rule.note.clone())
-        .set("error", x.error.to_owned());
+        .set("error", x.error.to_owned())
+        .set("is_test", if ev.kind == "test" { "true" } else { "" });
     if x.down_for > 0 {
         v.set("down_for", duration_text(x.down_for));
     }
@@ -179,6 +200,28 @@ pub fn vars(ev: &Event, rule: &Rule, x: &Extra<'_>) -> Vars {
             .set("result", o.lines.join("\n"));
     }
     v
+}
+
+/// [`vars`] for one channel of a notify step: the recovery headline only
+/// for a channel that took the failure notification, the outage only for
+/// one that took the `down`. Others read the event's own headline.
+#[must_use]
+pub fn vars_for(ev: &Event, rule: &Rule, x: &Extra<'_>, channel: &str) -> Vars {
+    let Some((recovered, down)) = x.per_channel else {
+        return vars(ev, rule, x);
+    };
+    let normal = headline(&ev.kind);
+    let has = |list: &[String]| list.iter().any(|c| c == channel);
+    let own = Extra {
+        headline: if x.headline == RECOVERED && !has(recovered) {
+            normal
+        } else {
+            x.headline
+        },
+        down_for: if has(down) { x.down_for } else { 0 },
+        ..*x
+    };
+    vars(ev, rule, &own)
 }
 
 /// Renders the message for `kind` with the configured or built-in template.
@@ -200,8 +243,10 @@ pub fn message_with(cfg: &Config, kind: Kind, ev: &Event, vars: Vars, own: (&str
             .unwrap_or(builtin)
             .to_owned()
     };
-    let title = template::render(&pick(title, &t.title, dt), &vars, Context::Notify);
-    let body = template::render(&pick(body, &t.body, db), &vars, Context::Notify);
+    let (title, title_used) = template::render_tracked(&pick(title, &t.title, dt), &vars, Context::Notify);
+    let (body, body_used) = template::render_tracked(&pick(body, &t.body, db), &vars, Context::Notify);
+    let used: Vec<&str> = title_used.into_iter().chain(body_used).collect();
+    let carried = Carried::of(&used, &vars);
     let mut data = event_json(ev, kind != Kind::Failure && kind != Kind::Down);
     data["notice"] = kind.as_str().into();
     if ev.addr.ip().is_unspecified() {
@@ -214,6 +259,7 @@ pub fn message_with(cfg: &Config, kind: Kind, ev: &Event, vars: Vars, own: (&str
         body,
         data,
         vars,
+        carried,
     }
 }
 
@@ -279,17 +325,25 @@ mod tests {
         let c = cfg();
         let (d, key) = for_event(&c, &c.rules[0], None, &rec(true, "", "changed"));
         assert_eq!((d, key.as_deref()), (Decision::None, Some("")));
-        let rs = RuleState {
-            notified: "failure|x|sync".into(),
+        let mut rs = RuleState {
+            failure: Some(crate::state::Incident {
+                key: "failure|x|sync".into(),
+                channels: [("a".to_owned(), "failed".to_owned())].into(),
+                ..crate::state::Incident::default()
+            }),
             ..RuleState::default()
         };
-        assert!(failure_notified(Some(&rs)));
+        assert!(!failure_notified(Some(&rs)), "nobody has it");
+        if let Some(f) = rs.failure.as_mut() {
+            f.channels.insert("b".into(), "pending".into());
+        }
+        assert!(failure_notified(Some(&rs)), "on its way counts");
         let (d, key) = for_event(&c, &c.rules[0], Some(&rs), &rec(true, "", "retry"));
         assert_eq!((d, key.as_deref()), (Decision::Send(Kind::Success), Some("")));
     }
 
     #[test]
-    fn offline_failure_waits_for_the_retry_and_each_failure_is_sent_once() {
+    fn offline_failure_waits_for_the_retry() {
         let c = cfg();
         let rule = &c.rules[0];
         let first = rec(false, "offline", "changed");
@@ -299,9 +353,7 @@ mod tests {
         rs.events.insert(0, first);
         let (d, key) = for_event(&c, rule, Some(&rs), &rec(false, "offline", "retry"));
         assert_eq!(d, Decision::Send(Kind::Failure));
-        rs.notified = key.unwrap();
-        let (d, _) = for_event(&c, rule, Some(&rs), &rec(false, "offline", "retry"));
-        assert_eq!(d, Decision::Skip("同一失败已通知过"));
+        assert!(key.is_some_and(|k| k.starts_with("failure|")));
         // A manual resync always reports.
         let (d, _) = for_event(&c, rule, Some(&rs), &rec(false, "offline", "resync"));
         assert_eq!(d, Decision::Send(Kind::Failure));
@@ -347,5 +399,54 @@ mod tests {
             ("{{port}}", ""),
         );
         assert_eq!(m.title, "40001");
+    }
+
+    #[test]
+    fn failure_keys_tell_stages_and_dnat_apart() {
+        let step = |id: &str, stage: &str, kind: &str| crate::state::StepResult {
+            id: id.into(),
+            stage: stage.into(),
+            kind: kind.into(),
+            status: "failed".into(),
+            ..crate::state::StepResult::default()
+        };
+        let user = step("dnat", "sync", "script");
+        let system = step("dnat", "dnat", "dnat");
+        assert_eq!(failure_ids(&[&user]), "sync:script:dnat");
+        assert_eq!(failure_ids(&[&system]), "!dnat");
+        let moved = step("dnat", "publish", "script");
+        assert_ne!(
+            failure_ids(&[&user]),
+            failure_ids(&[&moved]),
+            "a step moved to another stage is another failure"
+        );
+        let retyped = step("dnat", "sync", "http");
+        assert_ne!(failure_ids(&[&user]), failure_ids(&[&retyped]), "another type");
+    }
+
+    #[test]
+    fn only_the_channels_that_took_the_failure_read_the_recovery() {
+        let c = cfg();
+        let rule = &c.rules[0];
+        let ev = bare_event(rule, "changed", Some("203.0.113.5:40001".parse().unwrap()));
+        let (took_failure, took_down) = (vec!["a".to_owned(), "b".to_owned()], vec!["a".to_owned()]);
+        let x = Extra {
+            headline: RECOVERED,
+            down_for: 300,
+            per_channel: Some((&took_failure, &took_down)),
+            ..Extra::default()
+        };
+        let a = vars_for(&ev, rule, &x, "a");
+        assert_eq!(
+            (a.get("headline"), a.get("down_for")),
+            (Some(RECOVERED), Some("5 分钟"))
+        );
+        let b = vars_for(&ev, rule, &x, "b");
+        assert_eq!((b.get("headline"), b.get("down_for")), (Some(RECOVERED), None));
+        let c3 = vars_for(&ev, rule, &x, "c");
+        assert_eq!(
+            (c3.get("headline"), c3.get("down_for")),
+            (Some(headline("changed")), None)
+        );
     }
 }

@@ -1,5 +1,5 @@
 // Form building blocks shared by the editors: label + control + help + issues.
-import { useEffect, useId, useState, type ReactNode } from "react";
+import { useEffect, useId, useRef, useState, type ReactNode } from "react";
 import { Button } from "@cloudflare/kumo/components/button";
 import { Input, InputArea } from "@cloudflare/kumo/components/input";
 import { Select } from "@cloudflare/kumo/components/select";
@@ -12,11 +12,42 @@ import type { TemplateVars } from "../core/types";
 /** Issues for one field as `[itemIndex|null, code]`, translated. */
 export function useIssueTexts(list: Array<[number | null, string]>): string[] {
   const { lang, t } = useApp();
-  return list.map(([index, code]) =>
-    index === null
-      ? translateIssue(lang, code)
-      : t("issue.atLine", { line: index + 1, text: translateIssue(lang, code) }),
-  );
+  return list.map(([index, entry]) => {
+    // Template issues carry their line as `code#line` (see issuesUnder).
+    const [code, line] = entry.split("#");
+    const n = line ? Number(line) : index === null ? null : index + 1;
+    return n === null ? translateIssue(lang, code) : t("issue.atLine", { line: n, text: translateIssue(lang, code) });
+  });
+}
+
+/**
+ * Focus for a failed save: call the returned function after the issues are
+ * set and their sections opened. Once that render is done, the first invalid
+ * control inside the ref'd element gets focus, else its first error summary.
+ */
+export function useErrorFocus() {
+  const ref = useRef<HTMLDivElement>(null);
+  const [tick, setTick] = useState(0);
+  useEffect(() => {
+    const root = tick > 0 ? ref.current : null;
+    const el = root?.querySelector<HTMLElement>('[aria-invalid="true"]') ?? root?.querySelector<HTMLElement>('[role="alert"]');
+    if (!el) return;
+    if (!el.matches("input, textarea, button, [tabindex]")) el.tabIndex = -1;
+    el.focus();
+  }, [tick]);
+  return [ref, () => setTick((n) => n + 1)] as const;
+}
+
+/**
+ * The IDs a field's help and errors get, and the props that tie them to the
+ * control: screen readers read both when the control gains focus.
+ */
+export function describedBy(id: string, description: unknown, errors?: string[]) {
+  const ids = [description ? `${id}-desc` : "", errors && errors.length > 0 ? `${id}-err` : ""].filter(Boolean);
+  return {
+    "aria-describedby": ids.length > 0 ? ids.join(" ") : undefined,
+    "aria-invalid": errors && errors.length > 0 ? true : undefined,
+  } as const;
 }
 
 export function Field({
@@ -24,6 +55,7 @@ export function Field({
   htmlFor,
   description,
   errors,
+  action,
   children,
   className,
 }: {
@@ -31,18 +63,34 @@ export function Field({
   htmlFor?: string;
   description?: ReactNode;
   errors?: string[];
+  /** A control next to the label (e.g. "Restore defaults"), outside the label element. */
+  action?: ReactNode;
   children: ReactNode;
   className?: string;
 }) {
+  const labelEl = (
+    <label htmlFor={htmlFor} className="text-sm font-medium text-kumo-strong">
+      {label}
+    </label>
+  );
   return (
     <div className={`grid min-w-0 content-start gap-1.5 ${className ?? ""}`}>
-      <label htmlFor={htmlFor} className="text-sm font-medium text-kumo-strong">
-        {label}
-      </label>
+      {action ? (
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          {labelEl}
+          {action}
+        </div>
+      ) : (
+        labelEl
+      )}
       {children}
-      {description && <div className="text-xs text-kumo-subtle">{description}</div>}
+      {description && (
+        <div id={htmlFor ? `${htmlFor}-desc` : undefined} className="text-xs text-kumo-subtle">
+          {description}
+        </div>
+      )}
       {errors && errors.length > 0 && (
-        <ul role="alert" className="grid gap-0.5 text-xs text-kumo-danger">
+        <ul id={htmlFor ? `${htmlFor}-err` : undefined} role="alert" className="grid gap-0.5 text-xs text-kumo-danger">
           {errors.map((e, i) => (
             <li key={i}>{e}</li>
           ))}
@@ -88,13 +136,25 @@ export function TextField({
         variant={errors && errors.length > 0 ? "error" : "default"}
         autoComplete="off"
         spellCheck={false}
+        {...describedBy(id, description, errors)}
         onChange={(e) => onChange(e.target.value)}
       />
     </Field>
   );
 }
 
-/** An integer input; keeps what the user types until it parses. */
+/** Is `text` a whole decimal number within `[min, max]`? */
+export function parseWhole(text: string, min: number, max: number): number | null {
+  if (!/^\d{1,10}$/.test(text.trim())) return null;
+  const n = Number(text.trim());
+  return n >= min && n <= max ? n : null;
+}
+
+/**
+ * An integer input. It keeps exactly what the user types: a value that is not
+ * a whole number in range shows an error and reaches the draft as NaN, which
+ * the save refuses, instead of becoming another valid number.
+ */
 export function NumberField({
   label,
   value,
@@ -104,6 +164,8 @@ export function NumberField({
   placeholder,
   disabled,
   className,
+  min = 0,
+  max = 4_294_967_295,
 }: {
   label: string;
   value: number;
@@ -113,14 +175,19 @@ export function NumberField({
   placeholder?: string;
   disabled?: boolean;
   className?: string;
+  min?: number;
+  max?: number;
 }) {
+  const { t } = useApp();
   const id = useId();
-  const [text, setText] = useState(String(value));
+  const [text, setText] = useState(Number.isFinite(value) ? String(value) : "");
   useEffect(() => {
-    setText((prev) => (Number(prev) === value && prev.trim() !== "" ? prev : String(value)));
+    setText((prev) => (Number.isNaN(value) || (prev.trim() !== "" && Number(prev) === value) ? prev : String(value)));
   }, [value]);
+  const bad = parseWhole(text, min, max) === null;
+  const all = [...(bad ? [t("field.wholeRange", { min, max })] : []), ...(errors ?? [])];
   return (
-    <Field label={label} htmlFor={id} description={description} errors={errors} className={className}>
+    <Field label={label} htmlFor={id} description={description} errors={all} className={className}>
       <Input
         id={id}
         className="w-full tabular-nums"
@@ -128,12 +195,13 @@ export function NumberField({
         placeholder={placeholder}
         disabled={disabled}
         inputMode="numeric"
-        variant={errors && errors.length > 0 ? "error" : "default"}
+        variant={all.length > 0 ? "error" : "default"}
         autoComplete="off"
+        {...describedBy(id, description, all)}
         onChange={(e) => {
-          const next = e.target.value.replace(/[^0-9]/g, "");
-          setText(next);
-          onChange(next === "" ? 0 : Math.min(Number(next), 4_294_967_295));
+          setText(e.target.value);
+          const n = parseWhole(e.target.value, min, max);
+          onChange(n === null ? Number.NaN : n);
         }}
       />
     </Field>
@@ -168,7 +236,7 @@ export function TextAreaField({
     <Field label={label} htmlFor={id} description={description} errors={errors} className={className}>
       <InputArea
         id={id}
-        className={`w-full ${mono ? "font-mono text-sm" : ""}`}
+        className={`w-full leading-relaxed ${mono ? "font-mono text-sm" : ""}`}
         value={value}
         rows={rows}
         placeholder={placeholder}
@@ -176,6 +244,7 @@ export function TextAreaField({
         variant={errors && errors.length > 0 ? "error" : "default"}
         spellCheck={false}
         autoComplete="off"
+        {...describedBy(id, description, errors)}
         onChange={(e) => onChange(e.target.value)}
       />
     </Field>
@@ -210,20 +279,10 @@ export function ListField({
     setText((prev) => (lines(prev).join("\n") === value.join("\n") ? prev : value.join("\n")));
   }, [value]);
   return (
-    <Field
-      label={
-        <span className="flex flex-wrap items-center justify-between gap-2">
-          <span>{label}</span>
-          {action}
-        </span>
-      }
-      htmlFor={id}
-      description={description}
-      errors={errors}
-    >
+    <Field label={label} action={action} htmlFor={id} description={description} errors={errors}>
       <InputArea
         id={id}
-        className="w-full font-mono text-sm"
+        className="w-full font-mono text-sm leading-relaxed"
         value={text}
         rows={rows}
         placeholder={placeholder}
@@ -231,6 +290,7 @@ export function ListField({
         variant={errors && errors.length > 0 ? "error" : "default"}
         spellCheck={false}
         autoComplete="off"
+        {...describedBy(id, description, errors)}
         onChange={(e) => {
           setText(e.target.value);
           onChange(lines(e.target.value));
@@ -272,6 +332,7 @@ export function SelectField<T extends string>({
         container={overlays}
         disabled={disabled}
         className="w-full"
+        {...describedBy(id, description, errors)}
         onValueChange={(next) => {
           if (next !== null && next !== undefined) onChange(next as T);
         }}
@@ -293,13 +354,20 @@ export function SwitchRow({
   disabled?: boolean;
   onChange: (checked: boolean) => void;
 }) {
+  const id = useId();
   return (
     <div className="flex flex-wrap items-center justify-between gap-3">
       <div className="grid min-w-0 flex-1 gap-0.5">
         <span className="text-sm font-medium text-kumo-strong">{label}</span>
-        {description && <span className="text-xs text-kumo-subtle">{description}</span>}
+        {description && <span id={`${id}-desc`} className="text-xs text-kumo-subtle">{description}</span>}
       </div>
-      <Switch aria-label={label} checked={checked} disabled={disabled} onCheckedChange={onChange} />
+      <Switch
+        aria-label={label}
+        aria-describedby={description ? `${id}-desc` : undefined}
+        checked={checked}
+        disabled={disabled}
+        onCheckedChange={onChange}
+      />
     </div>
   );
 }
@@ -362,6 +430,7 @@ export function SecretField({
           variant={errors && errors.length > 0 ? "error" : "default"}
           autoComplete="off"
           spellCheck={false}
+          {...describedBy(id, note || description, errors)}
           onChange={(e) => onChange(e.target.value)}
         />
         {state === "saved" && (
@@ -384,10 +453,10 @@ export function TemplateHelp({ ctx }: { ctx: keyof TemplateVars }) {
   const vars = data?.template_vars[ctx] ?? [];
   if (vars.length === 0) return null;
   return (
-    <span className="flex flex-wrap items-baseline gap-x-1.5 gap-y-0.5">
+    <span className="mt-1 flex flex-wrap items-baseline gap-x-1.5 gap-y-1.5">
       <span>{t(`tpl.ctx.${ctx}`)}</span>
       {vars.map((v) => (
-        <code key={v} data-raw-value="true" className="rounded bg-kumo-recessed px-1 font-mono text-kumo-default">
+        <code key={v} data-raw-value="true" className="rounded bg-kumo-recessed px-1 py-0.5 font-mono text-kumo-default">
           {`{{${v}}}`}
         </code>
       ))}
@@ -396,16 +465,16 @@ export function TemplateHelp({ ctx }: { ctx: keyof TemplateVars }) {
 }
 
 /** Issues that no field shows: listed by the save button with their path. */
-export function IssueList({ issues }: { issues: Array<{ path: string; code: string }> }) {
-  const { lang } = useApp();
+export function IssueList({ issues }: { issues: Array<{ path: string; code: string; line?: number }> }) {
+  const { lang, t } = useApp();
   if (issues.length === 0) return null;
   return (
     <ul role="alert" className="grid gap-0.5 text-xs text-kumo-danger">
       {issues.map((i) => (
-        <li key={i.path + i.code}>
-          <code data-raw-value="true" className="font-mono">{i.path}</code>
+        <li key={i.path + i.code + (i.line ?? "")}>
+          <code data-raw-value="true" className="font-mono break-all">{i.path}</code>
           {" · "}
-          {translateIssue(lang, i.code)}
+          {i.line ? t("issue.atLine", { line: i.line, text: translateIssue(lang, i.code) }) : translateIssue(lang, i.code)}
         </li>
       ))}
     </ul>

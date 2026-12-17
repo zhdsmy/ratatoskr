@@ -26,10 +26,10 @@ DNAT → publish → notify.
 - **Follow the public port**: the DNAT target port can follow the public
   port. The sync stage (for example, changing a downstream app's listen
   port) runs first; the forward switches only when all of it succeeds.
-- **Flow diagram**: the rule editor and the rule list draw each rule's
-  stages with the results of its last run. The rule list replays the last
-  run, once by itself when a new event arrives while the page is open.
-  Motion can be turned off and follows the system's reduced-motion setting.
+- **Run record**: the overview and the rule list show each rule's full
+  public address, its forward target and the outcome of its last run, with
+  the reason when it failed. A rule's run record lists every step result and
+  notification receipt; older runs load on request.
 
 The page is available in Chinese and English, in dark and light appearance,
 with diagnostics (NAT type, port conflicts, firewall chain checks), logs and
@@ -89,8 +89,10 @@ access.
 ## Command line
 
 The plugin installs `/koolshare/bin/ratatoskrctl`; `ratatoskrctl help` lists
-every command (`status`, `probe`, `resync`, `doctor`, `nat-check`, `logs`,
-`import-lucky`, …). Messages on the router are in Chinese.
+every command (`status`, `ping`, `probe`, `resync`, `doctor`, `nat-check`,
+`logs`, `import-lucky`, …). `ping` tells scripts whether the daemon runs:
+exit 0 running, 3 not running, 4 starting or stopping, 1 cannot tell.
+Messages on the router are in Chinese.
 
 ## Development
 

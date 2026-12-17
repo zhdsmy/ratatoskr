@@ -9,6 +9,7 @@ pub mod daemon;
 pub mod diag;
 pub mod fw;
 pub mod log;
+pub mod maint;
 pub mod notice;
 pub mod paths;
 pub mod pipeline;
@@ -18,6 +19,7 @@ pub mod state;
 pub mod template;
 pub mod time;
 pub mod tlsx;
+pub mod url;
 
 /// Version of this build.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

@@ -6,7 +6,9 @@
 #   packaging/build.sh [--bin <ratatoskrctl>] [--web-dist <dir>] [--out <dir>]
 #
 # Without --bin it runs scripts/build-ratatoskrctl.sh; without --web-dist it
-# runs `npm ci && npm run build` in web/.
+# runs `npm ci && npm run build` in web/. The binary must pass
+# scripts/check-binary.sh, and the page assets must match their hashed
+# names and stay inside the JS and CSS budgets of web/build.mjs.
 set -eu
 
 ROOT="$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)"
@@ -14,6 +16,8 @@ CALLER="$(pwd)"
 cd "$ROOT"
 
 MAX_PACKAGE=3000000
+MAX_JS=850000
+MAX_CSS=160000
 
 fail() {
 	printf 'package: %s\n' "$*" >&2
@@ -49,15 +53,13 @@ if [ -z "${SOURCE_DATE_EPOCH:-}" ]; then
 fi
 export SOURCE_DATE_EPOCH
 
+. "${ROOT}/scripts/target-dir.sh"
 if [ -z "${bin}" ]; then
 	sh scripts/build-ratatoskrctl.sh
-	bin="${ROOT}/${CARGO_TARGET_DIR:-target}/aarch64-unknown-linux-musl/release/ratatoskrctl"
+	bin="${RATATOSKRCTL}"
 fi
 [ -s "${bin}" ] || fail "${bin} not found"
-case "$(file -b "${bin}")" in
-*"ARM aarch64"*"statically linked"* | *"ARM aarch64"*"static-pie linked"*) ;;
-*) fail "${bin} is not a static ARM aarch64 executable" ;;
-esac
+sh scripts/check-binary.sh "${bin}" || fail "${bin} failed its checks"
 
 if [ -z "${web}" ]; then
 	(cd web && npm ci --no-audit --no-fund --ignore-scripts && npm run build)
@@ -67,7 +69,24 @@ fi
 js="$(sed -n 's@.*src="/res/\(ratatoskr-app\.[0-9a-f]\{20\}\.js\)".*@\1@p' "${web}/Module_ratatoskr.asp" | head -n 1)"
 [ -n "${js}" ] || fail "Module_ratatoskr.asp names no hashed script"
 css="${js%.js}.css"
-[ -s "${web}/res/${js}" ] && [ -s "${web}/res/${css}" ] || fail "web assets ${js} / ${css} missing"
+if [ ! -s "${web}/res/${js}" ] || [ ! -s "${web}/res/${css}" ]; then
+	fail "web assets ${js} / ${css} missing"
+fi
+# web/build.mjs names the pair after the sha256 of the script, then the
+# styles: a stale or edited asset does not match its name.
+sha256() {
+	if type sha256sum >/dev/null 2>&1; then
+		sha256sum | cut -d' ' -f1
+	else
+		shasum -a 256 | cut -d' ' -f1
+	fi
+}
+rev="$(cat "${web}/res/${js}" "${web}/res/${css}" | sha256 | cut -c1-20)"
+[ "ratatoskr-app.${rev}.js" = "${js}" ] || fail "${js} does not match its content (revision ${rev})"
+js_size="$(wc -c <"${web}/res/${js}" | tr -d ' ')"
+css_size="$(wc -c <"${web}/res/${css}" | tr -d ' ')"
+[ "${js_size}" -le "${MAX_JS}" ] || fail "${js} is ${js_size} bytes, over ${MAX_JS}"
+[ "${css_size}" -le "${MAX_CSS}" ] || fail "${css} is ${css_size} bytes, over ${MAX_CSS}"
 [ -s plugin/ratatoskr/res/icon-ratatoskr.png ] || fail "plugin/ratatoskr/res/icon-ratatoskr.png missing"
 
 stage="$(mktemp -d)"
@@ -123,7 +142,9 @@ for req in .valid version install.sh uninstall.sh LICENSE NOTICE.md THIRD_PARTY_
 done
 tar -xzf "${tarball}" -C "${check}"
 grep -Fq '__RATATOSKR_ASSETS__' "${check}/ratatoskr/webs/Module_ratatoskr.asp" && fail "ASP still has the asset placeholder"
-[ -x "${check}/ratatoskr/install.sh" ] && [ -x "${check}/ratatoskr/bin/ratatoskrctl" ] || fail "lost the executable bit"
+if [ ! -x "${check}/ratatoskr/install.sh" ] || [ ! -x "${check}/ratatoskr/bin/ratatoskrctl" ]; then
+	fail "lost the executable bit"
+fi
 if grep -rlF -e "${ROOT}" -e "${HOME}/" "${check}/ratatoskr" >/dev/null 2>&1; then
 	fail "package contains a local path"
 fi

@@ -48,6 +48,11 @@ impl Paths {
     pub fn config_v1(&self) -> PathBuf {
         self.config_dir.join("config.v1.json")
     }
+    /// The version record of the config (see `config::Rev`).
+    #[must_use]
+    pub fn config_rev(&self) -> PathBuf {
+        self.config_dir.join("config.rev")
+    }
     #[must_use]
     pub fn state(&self) -> PathBuf {
         self.config_dir.join("state.json")

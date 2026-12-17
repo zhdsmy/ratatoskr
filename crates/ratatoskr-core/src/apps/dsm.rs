@@ -2,7 +2,7 @@
 //! in, works and logs out; the session ID goes only into POST bodies and
 //! never into messages.
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde_json::Value;
 
@@ -13,11 +13,14 @@ use crate::tlsx::{self, Target, Trust};
 
 const ENTRY: &str = "/webapi/entry.cgi";
 const BT: &str = "api=SYNO.DownloadStation2.Settings.BT&version=1";
+/// The logout gets its own short time: a step near its end still logs out.
+const LOGOUT: Duration = Duration::from_secs(3);
 
 pub(super) struct Dsm {
     to: Target,
     sid: Option<String>,
-    timeout: Duration,
+    /// Login, work and logout share one deadline.
+    deadline: Instant,
 }
 
 pub(super) fn open(kind: &AppKind, timeout: Duration) -> Result<Dsm, Failure> {
@@ -43,7 +46,7 @@ pub(super) fn open(kind: &AppKind, timeout: Duration) -> Result<Dsm, Failure> {
             }),
         },
         sid: None,
-        timeout,
+        deadline: Instant::now() + timeout,
     };
     let data = d.call(&format!(
         "api=SYNO.API.Auth&version=6&method=login&account={}&passwd={}&session=DownloadStation&format=sid",
@@ -60,12 +63,17 @@ pub(super) fn open(kind: &AppKind, timeout: Duration) -> Result<Dsm, Failure> {
 
 impl Dsm {
     fn call(&self, form: &str) -> Result<Value, Failure> {
-        let r = tlsx::post_form(&self.to, ENTRY, form, self.timeout).map_err(tls_failure)?;
-        if r.status >= 500 {
-            return Err(Failure::new(Class::Offline, format!("DSM：HTTP {}", r.status)));
+        let left = self.deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(Failure::new(Class::Offline, "DSM：超出步骤时限").code("timeout"));
         }
-        if r.status != 200 {
-            return Err(format!("DSM：HTTP {}", r.status).into());
+        self.call_within(form, left)
+    }
+
+    fn call_within(&self, form: &str, timeout: Duration) -> Result<Value, Failure> {
+        let r = tlsx::post_form(&self.to, ENTRY, form, timeout).map_err(tls_failure)?;
+        if let Some(f) = outer_failure(r.status) {
+            return Err(f);
         }
         let v: Value = serde_json::from_str(&r.body).map_err(|_| Failure::from("DSM 回复不是 JSON"))?;
         if v["success"] == Value::Bool(true) {
@@ -77,6 +85,22 @@ impl Dsm {
 
     fn with_sid(&self, form: &str) -> String {
         format!("{form}&_sid={}", encode(self.sid.as_deref().unwrap_or_default()))
+    }
+}
+
+/// The HTTP status around the WebAPI answer: a refusal is an auth
+/// failure (no retries, the connection pauses); a server error means DSM
+/// is not available now.
+fn outer_failure(status: u16) -> Option<Failure> {
+    match status {
+        200 => None,
+        401 | 403 => Some(
+            Failure::new(Class::Auth, format!("DSM 拒绝了请求（HTTP {status}）"))
+                .code("http_auth")
+                .param("status", status),
+        ),
+        500.. => Some(Failure::new(Class::Offline, format!("DSM：HTTP {status}"))),
+        _ => Some(format!("DSM：HTTP {status}").into()),
     }
 }
 
@@ -137,7 +161,8 @@ impl Session for Dsm {
 impl Drop for Dsm {
     fn drop(&mut self) {
         if self.sid.is_some() {
-            let _ = self.call(&self.with_sid("api=SYNO.API.Auth&version=6&method=logout&session=DownloadStation"));
+            let form = self.with_sid("api=SYNO.API.Auth&version=6&method=logout&session=DownloadStation");
+            let _ = self.call_within(&form, LOGOUT);
         }
     }
 }
@@ -204,6 +229,32 @@ mod tests {
         assert_eq!(api_error(105).class, Class::Setup);
         assert_eq!(api_error(119).class, Class::Auth);
         assert_eq!(api_error(999).class, Class::Error);
+    }
+
+    #[test]
+    fn outer_statuses() {
+        assert!(outer_failure(200).is_none());
+        for s in [401, 403] {
+            let f = outer_failure(s).unwrap();
+            assert_eq!((f.class, f.code), (Class::Auth, "http_auth"));
+        }
+        assert_eq!(outer_failure(502).unwrap().class, Class::Offline);
+        assert_eq!(outer_failure(404).unwrap().class, Class::Error);
+    }
+
+    #[test]
+    fn work_after_the_deadline_is_not_sent() {
+        let d = Dsm {
+            to: Target {
+                host: "192.0.2.1".into(),
+                port: 5000,
+                trust: None,
+            },
+            sid: None,
+            deadline: Instant::now(),
+        };
+        let f = d.call("api=x").unwrap_err();
+        assert_eq!((f.class, f.code), (Class::Offline, "timeout"));
     }
 
     #[test]

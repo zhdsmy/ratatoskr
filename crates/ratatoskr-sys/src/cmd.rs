@@ -2,8 +2,11 @@
 //! output.
 
 use std::io::{self, Read, Write};
+use std::os::fd::AsFd;
 use std::os::unix::process::CommandExt;
 use std::process::{Child, Command, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -81,6 +84,9 @@ pub struct Output {
     pub timed_out: bool,
     pub stdout: String,
     pub stderr: String,
+    /// A stream had more than the kept limit: the text is cut. Callers
+    /// that parse the whole output (firewall tables) must not act on it.
+    pub truncated: bool,
 }
 
 impl Output {
@@ -164,45 +170,80 @@ impl Runner for SystemRunner {
                 let _ = pipe.write_all(&data);
             })
         });
-        let out = child.stdout.take().map(drain_async);
-        let err = child.stderr.take().map(drain_async);
+        let stop = Arc::new(AtomicBool::new(false));
+        let out = child.stdout.take().map(|p| drain_async(p, Arc::clone(&stop)));
+        let err = child.stderr.take().map(|p| drain_async(p, Arc::clone(&stop)));
         let (code, timed_out) = wait_deadline(&mut child, cmd.timeout)?;
         drop(stdin_thread);
         let until = Instant::now() + DRAIN_GRACE;
-        let take = |rx: Option<mpsc::Receiver<String>>| {
-            rx.and_then(|rx| rx.recv_timeout(until.saturating_duration_since(Instant::now())).ok())
-                .unwrap_or_default()
-        };
+        let out = collect(out, until, &stop);
+        let err = collect(err, until, &stop);
         Ok(Output {
             code,
             timed_out,
-            stdout: take(out),
-            stderr: take(err),
+            truncated: out.1 || err.1,
+            stdout: out.0,
+            stderr: err.0,
         })
     }
 }
 
-fn drain_async(pipe: impl Read + Send + 'static) -> mpsc::Receiver<String> {
+/// What a reader kept, and whether it dropped any.
+type Drained = (String, bool);
+
+/// Waits for a reader until `until`, then tells it to stop: a background
+/// grandchild that keeps the pipe open must not keep the thread alive.
+fn collect(rx: Option<mpsc::Receiver<Drained>>, until: Instant, stop: &AtomicBool) -> Drained {
+    let Some(rx) = rx else {
+        return Drained::default();
+    };
+    if let Ok(got) = rx.recv_timeout(until.saturating_duration_since(Instant::now())) {
+        return got;
+    }
+    stop.store(true, Ordering::Relaxed);
+    rx.recv_timeout(Duration::from_secs(1)).unwrap_or_default()
+}
+
+fn drain_async<P>(pipe: P, stop: Arc<AtomicBool>) -> mpsc::Receiver<Drained>
+where
+    P: Read + AsFd + Send + 'static,
+{
     let (tx, rx) = mpsc::channel();
     thread::spawn(move || {
-        let _ = tx.send(drain(pipe));
+        let _ = tx.send(drain(pipe, &stop));
     });
     rx
 }
 
-fn drain(mut pipe: impl Read) -> String {
+/// Reads to EOF, or until `stop` is set. The pipe is non-blocking so the
+/// reader sees `stop` even while nothing arrives.
+fn drain<P: Read + AsFd>(mut pipe: P, stop: &AtomicBool) -> Drained {
+    let blocking = rustix::io::ioctl_fionbio(pipe.as_fd(), true).is_err();
     let mut kept = Vec::new();
+    let mut cut = false;
     let mut buf = [0u8; 4096];
+    let mut pause = Duration::from_millis(2);
     loop {
         match pipe.read(&mut buf) {
-            Ok(0) | Err(_) => break,
+            Ok(0) => break,
             Ok(n) => {
                 let room = OUTPUT_LIMIT.saturating_sub(kept.len());
+                cut |= n > room;
                 kept.extend_from_slice(&buf[..n.min(room)]);
+                pause = Duration::from_millis(2);
             }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock && !blocking => {
+                if stop.load(Ordering::Relaxed) {
+                    break;
+                }
+                thread::sleep(pause);
+                pause = (pause * 2).min(Duration::from_millis(50));
+            }
+            Err(_) => break,
         }
     }
-    String::from_utf8_lossy(&kept).into_owned()
+    (String::from_utf8_lossy(&kept).into_owned(), cut)
 }
 
 fn wait_deadline(child: &mut Child, timeout: Duration) -> io::Result<(Option<i32>, bool)> {
@@ -257,5 +298,43 @@ mod tests {
         assert!(out.timed_out);
         assert!(start.elapsed() < Duration::from_secs(3));
         assert_eq!(out.summary(), "timed out");
+    }
+
+    #[test]
+    fn oversized_output_is_marked_truncated() {
+        let out = SystemRunner
+            .run(&Cmd::new("/bin/sh", &["-c", "head -c 70000 /dev/zero | tr '\\0' a"]))
+            .unwrap();
+        assert!(out.success());
+        assert!(out.truncated);
+        assert_eq!(out.stdout.len(), OUTPUT_LIMIT);
+        let small = SystemRunner.run(&Cmd::new("/bin/sh", &["-c", "echo hi"])).unwrap();
+        assert!(!small.truncated);
+    }
+
+    #[test]
+    fn a_reader_stops_when_told_while_the_pipe_stays_open() {
+        let (reader, mut writer) = io::pipe().unwrap();
+        writer.write_all(b"part").unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let rx = drain_async(reader, Arc::clone(&stop));
+        let start = Instant::now();
+        let got = collect(Some(rx), Instant::now() + Duration::from_millis(100), &stop);
+        // The writer is still open: without the stop the reader would block
+        // until it closes, and its thread would never end.
+        assert_eq!(got, ("part".to_owned(), false));
+        assert!(start.elapsed() < Duration::from_secs(2));
+        drop(writer);
+    }
+
+    #[test]
+    fn a_background_grandchild_does_not_hold_the_run() {
+        let start = Instant::now();
+        let out = SystemRunner
+            .run(&Cmd::new("/bin/sh", &["-c", "sleep 3 & echo hi"]))
+            .unwrap();
+        assert!(out.success());
+        assert_eq!(out.stdout, "hi\n");
+        assert!(start.elapsed() < Duration::from_millis(2500));
     }
 }

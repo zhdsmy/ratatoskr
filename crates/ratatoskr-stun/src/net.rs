@@ -82,6 +82,51 @@ pub fn check_port(bind: &Bind, tcp: bool) -> io::Result<()> {
     Ok(())
 }
 
+/// Checks that nobody else uses `port`: a bind on all addresses without
+/// `SO_REUSEPORT`, released at once. TCP sets `SO_REUSEADDR`, so closed
+/// connections waiting out `TIME_WAIT` do not count, while a listener or a
+/// socket bound without it does. Only meaningful while none of our own
+/// live sockets sit on the port.
+///
+/// # Errors
+/// The port is taken (`AddrInUse`) or the socket failed.
+pub fn check_port_free(port: u16, tcp: bool) -> io::Result<()> {
+    let (kind, protocol) = if tcp {
+        (Type::STREAM, Protocol::TCP)
+    } else {
+        (Type::DGRAM, Protocol::UDP)
+    };
+    let sock = Socket::new(Domain::IPV4, kind, Some(protocol))?;
+    if tcp {
+        sock.set_reuse_address(true)?;
+    }
+    sock.bind(&SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, port)).into())?;
+    drop(sock);
+    Ok(())
+}
+
+/// A TCP port held for a series of connections from one local port: a
+/// bound, unconnected socket keeps the kernel from handing the port out.
+#[derive(Debug)]
+pub struct PortHold {
+    _sock: Socket,
+    pub port: u16,
+}
+
+/// Binds `bind` (port 0: a free one) and holds it.
+///
+/// # Errors
+/// Socket setup or bind failed.
+pub fn hold_tcp_port(bind: &Bind) -> io::Result<PortHold> {
+    let sock = socket(bind, Type::STREAM, Protocol::TCP)?;
+    let port = sock
+        .local_addr()?
+        .as_socket()
+        .map(|a| a.port())
+        .ok_or_else(|| io::Error::other("no local port"))?;
+    Ok(PortHold { _sock: sock, port })
+}
+
 /// `host[:port]` to an IPv4 address; `default_port` when no port is given.
 ///
 /// # Errors
@@ -100,20 +145,39 @@ pub fn resolve(server: &str, default_port: u16) -> io::Result<SocketAddrV4> {
         .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no IPv4 address"))
 }
 
-/// Splits `host[:port]`.
+/// Splits `host[:port]`: the port is decimal digits only (leading zeros
+/// count for nothing) of 1-65535. IPv6 addresses, bracketed or not, are
+/// refused: sessions are IPv4 only.
 ///
 /// # Errors
-/// Empty host, or a port that is not 1-65535.
+/// Empty host, a host with `:`, `[` or `]`, or a bad port.
 pub fn split_host_port(server: &str, default_port: u16) -> io::Result<(&str, u16)> {
     let bad = || io::Error::new(io::ErrorKind::InvalidInput, "expected host[:port]");
     let (host, port) = match server.rsplit_once(':') {
-        Some((host, port)) => (host, port.parse::<u16>().map_err(|_| bad())?),
+        Some((host, port)) => {
+            if port.is_empty() || !port.bytes().all(|b| b.is_ascii_digit()) {
+                return Err(bad());
+            }
+            (host, port.parse::<u16>().map_err(|_| bad())?)
+        }
         None => (server, default_port),
     };
-    if host.is_empty() || port == 0 || host.contains(':') {
+    if host.is_empty() || port == 0 || host.contains([':', '[', ']']) {
         return Err(bad());
     }
     Ok((host, port))
+}
+
+/// The endpoint a `host[:port]` entry names, for telling duplicates apart:
+/// the host trimmed, in lower case and without a final dot, and the port as
+/// a number, `default_port` when none is given. `stun.example.com`,
+/// `STUN.example.com.:3478` and `stun.example.com:03478` are one endpoint
+/// with a default of 3478. `None` when the entry does not parse.
+#[must_use]
+pub fn endpoint(server: &str, default_port: u16) -> Option<(String, u16)> {
+    let (host, port) = split_host_port(server.trim(), default_port).ok()?;
+    let host = host.strip_suffix('.').unwrap_or(host);
+    (!host.is_empty()).then(|| (host.to_ascii_lowercase(), port))
 }
 
 #[cfg(test)]
@@ -134,7 +198,95 @@ mod tests {
         assert!(split_host_port("a:0", 3478).is_err());
         assert!(split_host_port("a:b:1", 3478).is_err());
         assert!(split_host_port("a:x", 3478).is_err());
+        assert!(split_host_port("a:+3478", 3478).is_err());
+        assert!(split_host_port("a:", 3478).is_err());
+        assert!(split_host_port("[2001:db8::1]:3478", 3478).is_err());
+        assert!(split_host_port("[2001:db8::1]", 3478).is_err());
+        assert!(split_host_port("[a]:3478", 3478).is_err());
+        assert_eq!(split_host_port("a:03478", 1).unwrap(), ("a", 3478));
         assert_eq!(resolve("127.0.0.1:9", 1).unwrap(), "127.0.0.1:9".parse().unwrap());
+    }
+
+    #[test]
+    fn one_endpoint_has_one_key() {
+        let stun = |s: &str| endpoint(s, 3478);
+        let key = Some(("stun.example.com".to_owned(), 3478));
+        for s in [
+            "stun.example.com",
+            "stun.example.com:3478",
+            "stun.example.com:03478",
+            "STUN.Example.com",
+            " stun.example.com.:3478 ",
+        ] {
+            assert_eq!(stun(s), key, "{s}");
+        }
+        assert_eq!(
+            stun("stun.example.com:19302"),
+            Some(("stun.example.com".to_owned(), 19302))
+        );
+        assert_eq!(stun("[2001:db8::1]:3478"), None);
+        assert_eq!(stun("."), None);
+        // Keepalive hosts default to port 80.
+        let http = |s: &str| endpoint(s, 80);
+        assert_eq!(http("example.com"), http("example.com:80"));
+        assert_eq!(http("example.com"), http("example.com:0080"));
+        assert_ne!(http("example.com"), http("example.com:3478"));
+    }
+
+    #[test]
+    fn a_taken_port_is_not_free() {
+        let taken = std::net::TcpListener::bind("0.0.0.0:0").unwrap();
+        let port = taken.local_addr().unwrap().port();
+        assert!(check_port_free(port, true).is_err());
+        let udp = UdpSocket::bind("0.0.0.0:0").unwrap();
+        let uport = udp.local_addr().unwrap().port();
+        assert!(check_port_free(uport, false).is_err());
+        drop((taken, udp));
+        assert!(check_port_free(port, true).is_ok());
+    }
+
+    #[test]
+    fn a_closed_connection_does_not_take_the_port() {
+        let port = hold_tcp_port(&Bind::default()).unwrap().port;
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let SocketAddr::V4(remote) = server.local_addr().unwrap() else {
+            unreachable!()
+        };
+        let bind = Bind { port, device: None };
+        let conn = tcp_connect(&bind, remote, Duration::from_secs(2)).unwrap();
+        let (peer, _) = server.accept().unwrap();
+        // We close first: our side waits out TIME_WAIT on the port.
+        drop(conn);
+        std::thread::sleep(Duration::from_millis(50));
+        drop(peer);
+        assert!(check_port_free(port, true).is_ok());
+    }
+
+    #[test]
+    fn a_held_port_serves_several_connections() {
+        let hold = hold_tcp_port(&Bind::default()).unwrap();
+        assert_ne!(hold.port, 0);
+        let mut ports = Vec::new();
+        for _ in 0..2 {
+            let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let remote = match server.local_addr().unwrap() {
+                SocketAddr::V4(v4) => v4,
+                SocketAddr::V6(_) => unreachable!(),
+            };
+            let bind = Bind {
+                port: hold.port,
+                device: None,
+            };
+            let conn = tcp_connect(&bind, remote, Duration::from_secs(2)).unwrap();
+            let (_, peer) = server.accept().unwrap();
+            ports.push(peer.port());
+            drop(conn);
+        }
+        assert_eq!(
+            ports,
+            [hold.port, hold.port],
+            "both connections leave from the held port"
+        );
     }
 
     #[test]

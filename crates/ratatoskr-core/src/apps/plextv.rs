@@ -13,7 +13,7 @@
 
 use std::collections::HashMap;
 use std::sync::{LazyLock, Mutex, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
@@ -161,12 +161,12 @@ pub fn pin_linked(http: &Http, dev: &Device, pin: u64, timeout: Duration) -> Res
 
 /// A fresh plex.tv JWT for the device. plex.tv allows ten nonces per five
 /// minutes, so callers cache the result.
-fn refresh(http: &Http, dev: &Device, timeout: Duration) -> Result<(String, u64), Failure> {
+fn refresh(http: &Http, dev: &Device, deadline: Instant) -> Result<(String, u64), Failure> {
     let url = format!("{API}/auth/nonce");
-    let v = body(&dev.send(http, Req::new("GET", &url, timeout), None)?)?;
+    let v = body(&dev.send(http, Req::new("GET", &url, super::left(deadline)?), None)?)?;
     let nonce = v["nonce"].as_str().ok_or("plex.tv 没有返回 nonce")?;
     let url = format!("{API}/auth/token");
-    let req = Req::new("POST", &url, timeout).json(&json!({"jwt": dev.jwt(Some(nonce))}));
+    let req = Req::new("POST", &url, super::left(deadline)?).json(&json!({"jwt": dev.jwt(Some(nonce))}));
     let v = body(&dev.send(http, req, None)?)?;
     let jwt = v["auth_token"].as_str().ok_or("plex.tv 没有返回令牌")?;
     Ok((
@@ -190,9 +190,9 @@ fn expiry(jwt: &str) -> Option<u64> {
 }
 
 /// The server's access token for this device from plex.tv `resources`.
-fn server_token(http: &Http, dev: &Device, jwt: &str, machine: &str, timeout: Duration) -> Result<String, Failure> {
+fn server_token(http: &Http, dev: &Device, jwt: &str, machine: &str, deadline: Instant) -> Result<String, Failure> {
     let url = format!("{API}/resources?includeHttps=1");
-    let r = dev.send(http, Req::new("GET", &url, timeout), Some(jwt))?;
+    let r = dev.send(http, Req::new("GET", &url, super::left(deadline)?), Some(jwt))?;
     let list: Vec<Value> =
         serde_json::from_str(&r.body).map_err(|_| Failure::from("plex.tv 返回的服务器列表不是 JSON"))?;
     pick_server(&list, machine)
@@ -220,9 +220,9 @@ fn pick_server(list: &[Value], machine: &str) -> Result<String, Failure> {
 }
 
 /// The local server's ID from its unauthenticated `/identity`.
-fn machine_id(http: &Http, base: &str, timeout: Duration) -> Result<String, Failure> {
+fn machine_id(http: &Http, base: &str, deadline: Instant) -> Result<String, Failure> {
     let url = format!("{base}/identity");
-    let req = Req::new("GET", &url, timeout).headers(vec![("Accept".into(), "application/json".into())]);
+    let req = Req::new("GET", &url, super::left(deadline)?).headers(vec![("Accept".into(), "application/json".into())]);
     let r = http.send(&req).map_err(super::offline)?;
     if r.status != 200 {
         return Err(super::status_failure("读取服务器 ID", &r));
@@ -235,12 +235,50 @@ fn machine_id(http: &Http, base: &str, timeout: Duration) -> Result<String, Fail
         .ok_or_else(|| "Plex 没有返回服务器 ID".into())
 }
 
+/// How long a server token is used before plex.tv is asked again.
+const SERVER_TTL: u64 = 6 * 3600;
+/// Entries kept per map; the oldest go first.
+const CACHE_MAX: usize = 16;
+
 #[derive(Default)]
 struct Cache {
     /// By key thumbprint: the plex.tv JWT and its expiry.
     jwt: HashMap<String, (String, u64)>,
-    /// By thumbprint and server URL: the server's access token.
-    server: HashMap<String, String>,
+    /// By thumbprint, server URL and server ID: the server's access token
+    /// and when it was fetched. A token is never sent to another server
+    /// that answers at the same URL.
+    server: HashMap<String, (String, u64)>,
+}
+
+impl Cache {
+    fn token(&self, key: &str, now: u64) -> Option<String> {
+        self.server
+            .get(key)
+            .filter(|(_, at)| now < at.saturating_add(SERVER_TTL))
+            .map(|(t, _)| t.clone())
+    }
+
+    fn put_token(&mut self, key: String, token: String, now: u64) {
+        self.server.retain(|_, (_, at)| now < at.saturating_add(SERVER_TTL));
+        evict(&mut self.server, |(_, at)| *at);
+        self.server.insert(key, (token, now));
+    }
+
+    fn put_jwt(&mut self, kid: String, jwt: String, exp: u64, now: u64) {
+        self.jwt.retain(|_, (_, e)| *e > now);
+        evict(&mut self.jwt, |(_, e)| *e);
+        self.jwt.insert(kid, (jwt, exp));
+    }
+}
+
+/// Makes room for one more entry: drops the entries with the lowest `age`.
+fn evict<V>(map: &mut HashMap<String, V>, age: impl Fn(&V) -> u64) {
+    while map.len() >= CACHE_MAX {
+        let Some(oldest) = map.iter().min_by_key(|(_, v)| age(v)).map(|(k, _)| k.clone()) else {
+            return;
+        };
+        map.remove(&oldest);
+    }
 }
 
 static CACHE: LazyLock<Mutex<Cache>> = LazyLock::new(Mutex::default);
@@ -250,28 +288,31 @@ fn cache() -> std::sync::MutexGuard<'static, Cache> {
 }
 
 /// The token for the server at `base`: from memory unless `fresh` (the
-/// server refused the last one), else through plex.tv.
+/// server refused the last one), else through plex.tv. The server's ID is
+/// read first each time, so a token stays with the server it is for. Every
+/// call ends by `deadline`.
 ///
 /// # Errors
 /// The server or plex.tv unreachable, the device not (or no longer) linked,
 /// or the account does not own the server.
-pub fn access_token(http: &Http, dev: &Device, base: &str, timeout: Duration, fresh: bool) -> Result<String, Failure> {
-    let key = format!("{} {base}", dev.kid);
-    if !fresh && let Some(t) = cache().server.get(&key) {
-        return Ok(t.clone());
+pub fn access_token(http: &Http, dev: &Device, base: &str, deadline: Instant, fresh: bool) -> Result<String, Failure> {
+    let machine = machine_id(http, base, deadline)?;
+    let key = format!("{}|{base}|{machine}", dev.kid);
+    let now = crate::time::now();
+    if !fresh && let Some(t) = cache().token(&key, now) {
+        return Ok(t);
     }
-    let machine = machine_id(http, base, timeout)?;
     let cached = cache().jwt.get(&dev.kid).cloned();
     let jwt = match cached {
-        Some((jwt, exp)) if !fresh && exp > crate::time::now() + 3600 => jwt,
+        Some((jwt, exp)) if !fresh && exp > now + 3600 => jwt,
         _ => {
-            let (jwt, exp) = refresh(http, dev, timeout)?;
-            cache().jwt.insert(dev.kid.clone(), (jwt.clone(), exp));
+            let (jwt, exp) = refresh(http, dev, deadline)?;
+            cache().put_jwt(dev.kid.clone(), jwt.clone(), exp, now);
             jwt
         }
     };
-    let token = server_token(http, dev, &jwt, &machine, timeout)?;
-    cache().server.insert(key, token.clone());
+    let token = server_token(http, dev, &jwt, &machine, deadline)?;
+    cache().put_token(key, token.clone(), now);
     Ok(token)
 }
 
@@ -316,6 +357,24 @@ mod tests {
         assert_eq!(pick_server(&list, "m2").unwrap_err().code, "not_owner");
         assert_eq!(pick_server(&list, "m3").unwrap_err().code, "no_server");
         assert_eq!(pick_server(&list, "m3").unwrap_err().class, Class::Auth);
+    }
+
+    #[test]
+    fn tokens_expire_and_the_cache_stays_small() {
+        let mut c = Cache::default();
+        c.put_token("k|http://a|m1".into(), "t1".into(), 1000);
+        assert_eq!(c.token("k|http://a|m1", 1000 + SERVER_TTL - 1), Some("t1".into()));
+        assert_eq!(c.token("k|http://a|m1", 1000 + SERVER_TTL), None);
+        assert_eq!(c.token("k|http://a|m2", 1000), None, "another server at that URL");
+        for i in 0..40 {
+            c.put_token(format!("k{i}"), "t".into(), 2000 + i);
+            c.put_jwt(format!("kid{i}"), "j".into(), 10_000 + i, 2000);
+        }
+        assert_eq!((c.server.len(), c.jwt.len()), (CACHE_MAX, CACHE_MAX));
+        assert!(c.server.contains_key("k39") && !c.server.contains_key("k0"));
+        assert!(c.jwt.contains_key("kid39") && !c.jwt.contains_key("kid0"));
+        c.put_jwt("new".into(), "j".into(), 20_000, 15_000);
+        assert_eq!(c.jwt.len(), 1, "expired JWTs go");
     }
 
     #[test]

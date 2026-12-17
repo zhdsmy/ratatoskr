@@ -13,11 +13,11 @@ pub fn print(paths: &Paths, json: bool) -> Result<(), String> {
     let snapshot = match ctl::call(paths, &Request::Status, Duration::from_secs(5)) {
         Ok(Some(v)) => v,
         Ok(None) => return Err("守护进程返回了空状态".into()),
-        Err(e) if json && e == "守护进程未运行" => {
+        Err(e) if json && e.not_running() => {
             println!("{{\"running\":false}}");
             return Ok(());
         }
-        Err(e) => return Err(e),
+        Err(e) => return Err(e.into()),
     };
     if json {
         println!("{snapshot}");

@@ -42,6 +42,9 @@ pub enum DecodeError {
     NoMappedAddress,
     /// The mapped address is not IPv4.
     NotIpv4,
+    /// The mapped address cannot be a public endpoint: port 0, `0.0.0.0`,
+    /// broadcast or multicast.
+    Unusable,
 }
 
 impl fmt::Display for DecodeError {
@@ -54,6 +57,7 @@ impl fmt::Display for DecodeError {
             Self::ServerError(code) => write!(f, "STUN error response {code}"),
             Self::NoMappedAddress => f.write_str("response has no mapped address"),
             Self::NotIpv4 => f.write_str("mapped address is not IPv4"),
+            Self::Unusable => f.write_str("mapped address is unusable"),
         }
     }
 }
@@ -168,7 +172,17 @@ pub fn decode_response(msg: &[u8], id: &TransactionId) -> Result<BindingResponse
         (Some(addr), _) | (None, Some(addr)) => addr?,
         (None, None) => return Err(DecodeError::NoMappedAddress),
     };
+    if !usable(mapped) {
+        return Err(DecodeError::Unusable);
+    }
     Ok(BindingResponse { mapped, other })
+}
+
+/// A mapped address that could be our public endpoint.
+#[must_use]
+pub fn usable(addr: SocketAddrV4) -> bool {
+    let ip = addr.ip();
+    addr.port() != 0 && !ip.is_unspecified() && !ip.is_broadcast() && !ip.is_multicast()
 }
 
 fn plain_address(value: &[u8]) -> Result<SocketAddrV4, DecodeError> {
@@ -289,6 +303,29 @@ mod tests {
         v6.extend_from_slice(&[0; 16]);
         let msg = response(BINDING_SUCCESS, MAGIC_COOKIE, &[(ATTR_XOR_MAPPED_ADDRESS, v6)]);
         assert_eq!(decode_response(&msg, &ID), Err(DecodeError::NotIpv4));
+    }
+
+    #[test]
+    fn zero_port_and_unspecified_addresses_are_rejected() {
+        let bad = [
+            SocketAddrV4::new(Ipv4Addr::new(203, 0, 113, 7), 0),
+            SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 40001),
+            SocketAddrV4::new(Ipv4Addr::BROADCAST, 40001),
+        ];
+        for addr in bad {
+            for (attr, xor, cookie) in [
+                (ATTR_XOR_MAPPED_ADDRESS, true, MAGIC_COOKIE),
+                (ATTR_MAPPED_ADDRESS, false, MAGIC_COOKIE),
+                (ATTR_MAPPED_ADDRESS, false, 0xDEAD_BEEF),
+            ] {
+                let msg = response(BINDING_SUCCESS, cookie, &[(attr, addr_value(addr, xor))]);
+                assert_eq!(
+                    decode_response(&msg, &ID),
+                    Err(DecodeError::Unusable),
+                    "{addr} {attr:#x}"
+                );
+            }
+        }
     }
 
     #[test]

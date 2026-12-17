@@ -23,13 +23,8 @@
   color-scheme: light;
 }
 
-/* Flow diagram particles (FlowDiagram.tsx): transform only, no @property. */
-@keyframes rt-flow-x {
-  from { transform: translateX(-100%); }
-  to { transform: translateX(0); }
-}
-
-@keyframes rt-flow-y {
-  from { transform: translateY(-100%); }
-  to { transform: translateY(0); }
+/* Confirmation popovers sit above toasts (Kumo's toast viewport is z-index 1),
+   so a toast never covers the button that confirms the next step. */
+[role="presentation"]:has(> [data-kumo-component="Popover"]) {
+  z-index: 50;
 }

@@ -4,6 +4,222 @@ All notable changes are listed here. Versions follow [Semantic Versioning](https
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-17
+
+### Upgrade notes
+
+- System notifications are now sent, retried and confirmed per channel, and a
+  recovery is eligible only for targets that accepted the failure or `down`. One
+  outage can therefore send more messages than 0.4.1 did.
+- Saves, step tests and channel tests must carry the config version the page
+  loaded or the user confirmed. A page left open from 0.4.1 can do none of
+  them: reload it after the upgrade.
+- A restart can repeat a send whose receipt was still in memory. Expired,
+  ineligible and changed targets are skipped. Missing or unreadable
+  generation records invalidate outstanding target-specific work.
+
+### Added
+
+- Run records replace the flow diagram. The rule list opens a rule's latest
+  run in place; older runs load on request and are refetched when the rule's
+  history changes (`history_rev`). "View record" on the overview opens it and
+  moves the focus to its heading.
+- One verdict for the header, the overview health items and each rule: the
+  full address with a copy button, "Last mapping" when no mapping is current,
+  the TCP target check with its time, quorum warnings and outage length.
+  A failed run links to the place that fixes it: connections, diagnostics or
+  notifications.
+- Step results carry a reason code and parameters: a DNAT step says
+  `verified` or `switched` with its target, or `shadowed` or
+  `persist_failed`; a notify step says `sent`, `partial` or `failed` with the
+  channels. The page translates them and shows the raw message only when
+  there is no code. Deliveries carry per-channel codes (`send_failed`,
+  `spawn_failed`, `gone`, `retargeted`, `expired`, `stale`, `outbox_full`).
+- Status: `persist.quarantine_failed` and `persist.held`, a rule's
+  `conflict` (`self` while an old session still holds the port, or
+  `external`), and for connections the source of the port reading (`api` or
+  `tcp`) and the router's own TCP check.
+- Lucky import has an "Also import callback scripts" option, off by default,
+  with a warning; the reply lists the scripts left behind. No script text
+  comes with `load`, reviewed or not: `load` lists each script's path, size
+  and review state (`scripts`). The editor shows that and reads the text
+  with the new `inspect_step` only on request, with stored secrets it knows
+  masked longest first, including short values. This read-only reference
+  cannot replace the draft. A blank script keeps the stored text unless
+  explicitly cleared.
+- SSH trust takes two steps: read the host key, confirm its fingerprint,
+  then trust it and log in once. A private key can be imported from a file.
+- `ratatoskrctl ping` (exit code 5: running but busy), `test-step` through
+  the daemon, `prune-rpc`, `config-snapshot`, `config-restore` and
+  `import-lucky --include-scripts`.
+
+### Changed
+
+- Config versions are opaque tokens kept in `config.rev`; every write gets a
+  new one, even with the same content. A save without the loaded
+  `base_version` is refused (`version_required`); a save over a newer file is
+  a conflict (`config_conflict`).
+- A blank secret keeps its stored value only while it is bound to the same
+  place: the origin (`scheme://host[:port]`) of its server or URL, plus the
+  account for passwords and the gist and file for Gist secrets. Another path
+  on the same origin keeps it; another origin, account, gist or file asks for
+  it again at that field (`secret_reenter`).
+- Secret header rows keep their value by name only when the page lists them
+  in `keep`. A row deleted and made again is `fresh` and starts empty, a row
+  renamed from a stored row (`renamed`) needs a new value or an explicit clear, and a blank row the page says nothing
+  about is refused (`secret_ambiguous`). `tests/vectors/secret-binding.json`
+  checks the backend and the preview against the same cases.
+- Server lists name each endpoint once (`duplicate_server`): host case, a
+  final dot and the default port do not make a new entry. The default port
+  is 3478 for STUN servers and 80, the port keepalive connects to, for
+  keepalive hosts.
+- Step and channel tests run only the config version the user confirmed
+  (`config_version`). After another save they do not run: the page says so,
+  reloads and asks again. `config_stale` (the daemon has the file but has not
+  loaded it yet) is retried up to three times without a new confirmation.
+- A custom Webhook whose body lacks `{{is_test}}` is warned about before its
+  test is sent, from the channel list and from a notify step that reaches
+  it, including after saving. Cancel sends nothing. Whitespace-only bodies
+  use the default JSON with the test marker.
+- Step tests run inside the daemon, on the rule's own worker, once, and only
+  with a current mapping, notify steps too. The page waits up to 16 minutes
+  and translates every refusal (`config_stale`, `no_step`, `needs_review`,
+  `disabled`, `not_running`, `busy`, `no_mapping`, `timeout`).
+- Runs carry an identity (session, mapping generation, effective revision)
+  checked before every external write, the DNAT switch and the commit; work
+  of another identity is dropped, never merged.
+- Each failure receipt belongs to its incident, delivery ID, channel and
+  target generation. A failed resync cannot erase a previous acceptance.
+  Unsettled incidents survive a new failure or a ninth outage. The system
+  outbox admits up to 64 messages and 64 KiB of payload, with a 24-hour
+  expiry. A restart can resume unfinished deliveries.
+- `config.rev` assigns opaque generations in a random namespace. Rebuilding
+  it invalidates prior identities. Recreating a deleted owner requires no
+  saved tombstone. The sender checks the rule, incident and original target
+  again at dequeue, during waits and before retries. A changed target is
+  recorded as `retargeted`.
+- Fixed DNAT repairs check the original steps, apps and recipients before
+  completing a run. Changing a script, a secret or a Webhook path cancels
+  the old repair. Reload and ordinary app authentication results share a
+  commit boundary, so an old response cannot pause a new account.
+- Webhook tests carry `X-Ratatoskr-Test: 1`, and `{{is_test}}` is `true` in
+  test messages.
+- DNAT: every WAN interface's path is checked (shadowing rules, foreign rules
+  in our chain, duplicate or conditional jumps); confirmed ports are bound to
+  the target and the sync steps, at start too; an offline `fw-apply` makes
+  the same checks as a start. A `fixed` rule that cannot be read back fails
+  its run and sends no success notice.
+- A `follow` switch checks the path after writing and before it confirms the
+  new port. Signing requires the same generation, a conflict-free rule,
+  the expected interface and the exact forward in both plan and table.
+  A rule above our jump that catches the traffic without further
+  conditions fails the DNAT step (`shadowed`): the forward is taken out
+  again, any old confirmation is revoked, and `fw.message` starts with
+  `转发被拦截：`. A rule that may match (for example with `-s`) only adds to
+  `fw.warnings`.
+- Every completed run saves the event, completion generation, pause and
+  repair state and any notices together, including when no notice is due.
+  A failed terminal save is retried from memory.
+- A notify step's event and outbox record are saved before its first
+  message goes out. When that save fails nothing is sent, the step is
+  `persist_failed`, and the mapping runs again once the state can be saved.
+  Interrupted steps keep unfinished channels and the remaining retry
+  budget. A step stays pending until all channels settle. A broken
+  `state.json` that cannot be copied aside is never overwritten.
+- The rule editor is ordered by task: basics and forwarding, the steps after
+  an address change, notifications, advanced network settings. A step that
+  writes elsewhere runs only after "Run once" is confirmed; with unsaved
+  changes it becomes "Save and run", which needs a saved, reloaded and
+  re-read config and then waits for the new mapping.
+- The page treats `config_version` as opaque. A save keeps the version its
+  editor started from: when another save of the page changed the config
+  first, it is refused and the draft stays. Only the newest config load is
+  applied, and a failed one marks the page stale.
+- Status snapshots are ordered by the daemon start the `status` call
+  confirmed and its sequence number, never by wall-clock time. While the
+  status is lost, the daemon is stopped or its start is unconfirmed, rules
+  show their last mapping, and "Resync", "Run once" and "Re-apply" are
+  unavailable.
+- Default notification channels: narrowing them lists the rules that lose a
+  receiver and asks first; removing the last one while steps inherit it is
+  blocked, and so is deleting a channel that a step, custom alerts or the
+  last default still uses. Without default channels a notify step must name
+  one.
+- The overview keeps the DNAT mode apart from what the router reads back:
+  "No forwarding needed" only for mode `none`, "Unverified" when there is no
+  confirmed reading, and "Not active" with the reason when the forward failed
+  or is shadowed.
+- A write or test whose reply does not arrive says the outcome is
+  unconfirmed and asks to check before retrying. The step timeout covers one
+  attempt; retries, backoff and waiting for the clock come on top.
+- A refused save opens the section, step or tab that holds the error and
+  focuses its first invalid field, or the error summary.
+- Scripts: start, stop, restart, the watchdog, `start_nat`, enable, disable,
+  install and uninstall share one lifecycle lock. Install, takeover and
+  rollback stop the daemon through its stop script and wait while it is
+  starting, stopping or busy; one that refuses the check is not killed and
+  the backup is kept, and one that stopped answering is killed only after
+  8 seconds and a check of its process identity.
+- Install: the config is snapshotted under the config lock and restored on
+  rollback only when unchanged or changed only by this upgrade's conversion;
+  otherwise it stays and the snapshot is kept as
+  `config.json.pre-upgrade.*`. A rollback that cannot bring the old daemon
+  back keeps its backup, and uninstall refuses until it is resolved. dbus
+  values, empty ones too, are backed up exactly; uninstall checks every
+  removal and can run again.
+
+### Removed
+
+- The flow diagram, its motion and replay, and the motion switch. The page
+  no longer touches browser storage, `ratatoskr.motion` included.
+
+### Fixed
+
+- HTTP requests follow only same-origin redirects, at most three, so
+  credentials never reach another origin.
+- Script and SSH steps report a fixed summary (exit code, timeout, signal);
+  their output stays in the local log and never reaches the status, events
+  or notifications.
+- The request sweep checks exact names, file type and age and removes up
+  to 512 stale regular files per directory per pass. Unrelated entries,
+  directories and links do not consume that budget. A failed five-minute
+  cleanup registration is reported after installation. Disabled start and
+  maintenance retry it without starting the daemon. An unreadable watchdog
+  status is `null` and the operation reports failure.
+- A takeover keeps the original migration token and recovery backup until
+  restoration succeeds. Uninstall refuses while recovery is outstanding.
+  Uninstall stops before general removal if stop or DNAT cleanup fails.
+  Later failures report leftovers and keep the configuration. Removed items
+  stay removed. The control binary, bridge and uninstaller go last in that
+  order, stopping at the first error.
+- STUN answers with port 0 or an unspecified address do not vote. UDP
+  keepalive waits for a real reply. TCP keepalive shares one round deadline
+  across DNS, connection and HTTP. At most four outstanding resolver
+  threads can run. Spawn failure or saturation returns a retryable error.
+  A late lookup can hold a slot until it finishes.
+- Rules whose port is taken by another program or by the firmware's port
+  forwarding wait in `conflict` instead of taking it.
+- Download Station: framing and length are checked, every resolved address
+  is tried, and work after the deadline is not sent. qBittorrent settings
+  that cannot be read show as unverified. Plex server tokens are cached per
+  server and expire.
+- Bark and Telegram need a 2xx status as well as their success field.
+- Check and test results stay with the saved version they ran on: a renamed
+  connection or channel shows its result after "Save and check" or "Save and
+  test", and an edited one hides the old result.
+- The Diagnostics NAT form puts the port-0 hint under the port field.
+- A run with mixed notification results keeps its badge and lists every
+  non-zero count (failed, queued, waiting for review, delivered); notify
+  steps and system notices count individual channels, including partial
+  deliveries. A recovery merged into a step is counted once.
+- Confirmation popovers sit above toasts, so a toast never covers the button
+  that confirms the next step.
+- The web build keeps the weights each Phosphor icon is drawn with, aliased
+  imports included. The TypeScript parser checks spread props and nested
+  expressions and rejects unsupported dynamic weights.
+- English run records no longer show Chinese delivery text, and a DNAT
+  result no longer repeats its target.
+
 ## [0.4.1] - 2026-12-04
 
 ### Added
@@ -272,7 +488,8 @@ All notable changes are listed here. Versions follow [Semantic Versioning](https
   install and upgrade that keep the configuration and roll back on failure,
   uninstall, watchdog.
 
-[Unreleased]: https://github.com/zhdsmy/ratatoskr/compare/v0.4.1...HEAD
+[Unreleased]: https://github.com/zhdsmy/ratatoskr/compare/v0.5.0...HEAD
+[0.5.0]: https://github.com/zhdsmy/ratatoskr/compare/v0.4.1...v0.5.0
 [0.4.1]: https://github.com/zhdsmy/ratatoskr/compare/v0.4.0...v0.4.1
 [0.4.0]: https://github.com/zhdsmy/ratatoskr/compare/v0.3.3...v0.4.0
 [0.3.3]: https://github.com/zhdsmy/ratatoskr/compare/v0.3.2...v0.3.3

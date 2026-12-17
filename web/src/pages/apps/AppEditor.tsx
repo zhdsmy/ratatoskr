@@ -1,11 +1,11 @@
 // Editor for one app connection (ui-rpc.md §8 `apps`). Saving submits the
 // whole config; rules that reference a renamed connection follow it.
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { Banner } from "@cloudflare/kumo/components/banner";
 import { Button } from "@cloudflare/kumo/components/button";
 import { useApp } from "../../app/context";
 import { ConfirmDialog } from "../../components/ConfirmDialog";
-import { IssueList, NumberField, SecretField, SelectField, TextField, useIssueTexts } from "../../components/Fields";
+import { IssueList, NumberField, SecretField, SelectField, TextField, useErrorFocus, useIssueTexts } from "../../components/Fields";
 import {
   APP_AUTHS,
   appAuth,
@@ -22,7 +22,7 @@ import {
   type AppAuth,
   type SecretRef,
 } from "../../core/config";
-import type { App, Config, Issue } from "../../core/types";
+import type { App, Config, Issue, LoadData } from "../../core/types";
 import { AppGuide, PermissionNote, type CheckState, type LinkState } from "./AppGuide";
 
 const APP_FIELDS = /^(id|name|url|api_key|username|password|token|tls_name|fingerprint|interval)$/;
@@ -48,6 +48,8 @@ export function AppEditor({
   onDone,
   check,
   onCheck,
+  onTrust,
+  trusting,
   link,
   onLink,
 }: {
@@ -56,24 +58,33 @@ export function AppEditor({
   index: number;
   onDone: () => void;
   check?: CheckState;
-  /** Runs `app_check` on the saved connection with this ID. */
-  onCheck: (id: string) => void;
+  /** Runs `app_check` on the saved connection with this ID; `data` is the config a save just read back. */
+  onCheck: (id: string, data?: LoadData) => void;
+  /** Pins the key the check of the saved connection found. */
+  onTrust: (spki: string) => void;
+  trusting: boolean;
   link?: LinkState;
   /** Runs `plex_link` on the saved connection with this ID. */
   onLink: (id: string) => void;
 }) {
-  const { config, data, savedSecrets, saveConfig, t } = useApp();
+  const { config, data, savedSecrets, saveConfig, setDirty, confirmDiscard, t } = useApp();
+  const [box, focusError] = useErrorFocus();
   const [draft, setDraft] = useState<App>(initial);
   const [idTouched, setIdTouched] = useState(initial.$orig !== undefined);
   const [clear, setClear] = useState<Set<string>>(() => new Set());
   const [issues, setIssues] = useState<Issue[]>([]);
   const [saving, setSaving] = useState(false);
   // "Save first" before a check or a link of unsaved changes.
-  const [pending, setPending] = useState<{ anchor: HTMLElement; then: (id: string) => void } | null>(null);
+  const [pending, setPending] = useState<{ anchor: HTMLElement; then: (id: string, data?: LoadData) => void } | null>(null);
   const initialAuth = appAuth(initial, savedSecrets);
   const [auth, setAuth] = useState<AppAuth>(initialAuth);
   const isNew = initial.$orig === undefined;
   const dirty = isNew || differs(draft, initial) || clear.size > 0 || auth !== initialAuth;
+  const dirtyId = `app:${initial.$key ?? initial.id}`;
+  useEffect(() => {
+    setDirty(dirtyId, dirty);
+    return () => setDirty(dirtyId, false);
+  }, [dirty, dirtyId, setDirty]);
 
   const map = useMemo(() => issuesUnder(issues, `apps.${index}`), [issues, index]);
   const others = issues.filter((i) => {
@@ -123,24 +134,31 @@ export function AppEditor({
     return [];
   }
 
-  async function save(base: App = draft): Promise<boolean> {
-    if (!config) return false;
-    const local = missing(base);
+  /** The config read back after the save; null when it did not save or could not read back. */
+  async function save(): Promise<LoadData | null> {
+    if (!config) return null;
+    const local = missing(draft);
     if (local.length > 0) {
       setIssues(local);
-      return false;
+      focusError();
+      return null;
     }
-    const [next, drop] = withAuth(base, auth, clear);
+    const [next, drop] = withAuth(draft, auth, clear);
     setSaving(true);
     const apps = [...config.apps];
     if (isNew) apps.push(next);
     else apps[index] = next;
     const rules = isNew ? config.rules : renameApp(config, initial.id, next.id);
-    const out = await saveConfig({ ...config, apps, rules }, clearList(drop, savedSecrets));
+    const out = await saveConfig({ ...config, apps, rules }, clearList(drop, savedSecrets), config);
     setSaving(false);
-    if (out && !out.saved) setIssues(out.issues);
-    if (out?.saved) onDone();
-    return out?.saved === true;
+    if (out && !out.saved && !out.reason) {
+      setIssues(out.issues);
+      focusError();
+    }
+    if (!out?.saved || !out.data) return null;
+    setDirty(dirtyId, false);
+    onDone();
+    return out.data;
   }
 
   function secretField(ref: SecretRef, label: string, errors: string[], description?: string) {
@@ -170,7 +188,8 @@ export function AppEditor({
   const plain = /^http:\/\//i.test(draft.url.trim());
 
   return (
-    <div className="grid gap-4 border-t border-kumo-line pt-4">
+    <div ref={box} className="grid gap-4 border-t border-kumo-line pt-4">
+      <fieldset disabled={saving} className="m-0 grid min-w-0 gap-4 border-0 p-0">
       <div className="grid gap-4 @md:grid-cols-2">
         <TextField
           label={t("conn.name")}
@@ -204,6 +223,8 @@ export function AppEditor({
         />
         <NumberField
           label={t("conn.interval")}
+          min={0}
+          max={86400}
           value={draft.interval}
           errors={e.interval}
           description={t("conn.intervalDesc", { n: defaultInterval })}
@@ -271,23 +292,22 @@ export function AppEditor({
         <p className="text-xs text-kumo-subtle">{t("conn.ds.tlsEither")}</p>
       )}
 
+      </fieldset>
+
       <PermissionNote type={draft.type} auth={auth} />
+      {/* A check belongs to the saved connection: any edit hides it, so its key is never pinned on new settings. */}
       <AppGuide
         app={draft}
         auth={auth}
-        check={isNew ? undefined : check}
+        check={dirty ? undefined : check}
         link={link}
         linked={auth === "plex_tv" && linked}
         onLink={(anchor) => {
           if (dirty) setPending({ anchor, then: onLink });
           else onLink(draft.id);
         }}
-        trusting={saving}
-        onTrust={(fingerprint) => {
-          const next = { ...draft, fingerprint } as App;
-          setDraft(next);
-          void save(next).then((ok) => ok && onCheck(next.id));
-        }}
+        trusting={trusting}
+        onTrust={onTrust}
       />
 
       <div className="flex flex-wrap items-center justify-between gap-3">
@@ -300,7 +320,14 @@ export function AppEditor({
           )}
         </div>
         <div className="flex flex-wrap items-center gap-2">
-          <Button variant="secondary" onClick={onDone}>
+          <Button
+            variant="secondary"
+            onClick={() => {
+              if (dirty && !isNew && !confirmDiscard([dirtyId])) return;
+              setDirty(dirtyId, false);
+              onDone();
+            }}
+          >
             {t("common.cancel")}
           </Button>
           <Button
@@ -320,7 +347,7 @@ export function AppEditor({
             disabled={saving || !dirty}
             onClick={() => {
               const id = draft.id;
-              void save().then((ok) => ok && linkOnSave && onLink(id));
+              void save().then((saved) => saved && linkOnSave && onLink(id));
             }}
           >
             {linkOnSave ? t("apps.saveAndLink") : t("common.save")}
@@ -340,7 +367,8 @@ export function AppEditor({
           const then = pending?.then;
           setPending(null);
           const id = draft.id;
-          if ((await save()) && then) then(id);
+          const saved = await save();
+          if (saved && then) then(id, saved);
         }}
       />
     </div>

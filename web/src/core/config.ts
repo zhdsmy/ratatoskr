@@ -1,5 +1,6 @@
 // Pure helpers for the configuration the page edits: page-only metadata,
 // defaults for new items, IDs, secret paths (ui-rpc.md §4) and issue paths (§5).
+import { translateOr, type MessageKey } from "../i18n/index.ts";
 import type {
   App,
   AppType,
@@ -7,44 +8,66 @@ import type {
   ChannelType,
   Config,
   CustomType,
+  Dnat,
   General,
   Header,
   Issue,
+  Meta,
   Rule,
   Stage,
   Step,
   StepType,
+  UiLang,
 } from "./types.ts";
 
 let keySeq = 0;
+/** A React key for an item that has not been saved yet. */
 export function newKey(): string {
   keySeq += 1;
   return `k${keySeq}`;
 }
 
-/** Adds `$key`/`$orig` to every rule, step, channel, app and header of a loaded config. */
+/**
+ * Adds `$key`/`$orig` to every rule, step, channel, app and header of a loaded
+ * config. Saved items are keyed by their persistent ID, so loading the same
+ * config again keeps every row (and the editor in it) in place.
+ */
 export function annotate(config: Config): Config {
-  const headers = (list: Header[]) => list.map((h) => ({ ...h, $key: newKey(), $orig: h.name }));
+  const headers = (owner: string, list: Header[]) =>
+    list.map((h, i) => ({ ...h, $key: `${owner}/h${i}:${h.name}`, $orig: h.name }));
   return {
     ...config,
     general: { ...config.general },
-    apps: config.apps.map((app) => ({ ...app, $key: newKey(), $orig: app.id })),
+    apps: config.apps.map((app) => ({ ...app, $key: `app:${app.id}`, $orig: app.id })),
     channels: config.channels.map((ch) =>
       ch.type === "webhook"
-        ? { ...ch, headers: headers(ch.headers), $key: newKey(), $orig: ch.id }
-        : { ...ch, $key: newKey(), $orig: ch.id },
+        ? { ...ch, headers: headers(`ch:${ch.id}`, ch.headers), $key: `ch:${ch.id}`, $orig: ch.id }
+        : { ...ch, $key: `ch:${ch.id}`, $orig: ch.id },
     ),
     rules: config.rules.map((rule) => ({
       ...rule,
-      $key: newKey(),
+      $key: `rule:${rule.id}`,
       $orig: rule.id,
-      steps: rule.steps.map((a) =>
-        a.type === "http"
-          ? { ...a, headers: headers(a.headers), $key: newKey(), $orig: a.id }
-          : { ...a, $key: newKey(), $orig: a.id },
-      ),
+      steps: rule.steps.map((a) => {
+        const key = `rule:${rule.id}/step:${a.id}`;
+        return a.type === "http"
+          ? { ...a, headers: headers(key, a.headers), $key: key, $orig: a.id }
+          : { ...a, $key: key, $orig: a.id };
+      }),
     })),
   };
+}
+
+/**
+ * `fresh` items with the `$key`s of the `draft` items they were saved from
+ * (matched by ID), so an editor that adopts a reloaded item keeps its rows
+ * and their open state.
+ */
+export function carryKeys<T extends Meta & { id: string }>(fresh: T[], draft: T[]): T[] {
+  return fresh.map((item) => {
+    const from = draft.find((d) => d.id === item.id);
+    return from?.$key ? { ...item, $key: from.$key } : item;
+  });
 }
 
 /** Drops page-only `$` keys, recursively. */
@@ -58,13 +81,14 @@ export function differs(a: unknown, b: unknown): boolean {
 }
 
 // Mirrors `SessionKey` in crates/ratatoskr-core/src/daemon.rs: a change in
-// any of these restarts the rule's STUN session.
-function sessionKey(rule: Rule, general: General, wan: string): string {
+// any of these restarts the rule's STUN session. `autoWan` is the detected
+// WAN interface (`load.auto_wan`), used where no interface is configured.
+function sessionKey(rule: Rule, general: General, autoWan: string): string {
   const own = (list: string[], shared: string[]) => (list.length ? list : shared);
   return JSON.stringify([
     rule.proto,
     rule.local_port,
-    rule.interface || general.wan_interface || wan,
+    rule.interface || general.wan_interface || autoWan,
     own(rule.stun_servers, general.stun_servers),
     own(rule.keepalive_hosts, general.keepalive_hosts),
     [rule.keepalive_interval, rule.probe_interval, rule.retry_interval].map((s) => Math.max(1, s)),
@@ -74,16 +98,48 @@ function sessionKey(rule: Rule, general: General, wan: string): string {
 }
 
 /** Saved rules whose STUN session a save starts again: enabled, and before disabled or keyed differently. */
-export function restartedRules(before: Config, after: Config, wan: string): Rule[] {
+export function restartedRules(before: Config, after: Config, autoWan: string): Rule[] {
   return after.rules.filter((rule) => {
     const old = before.rules.find((r) => r.id === rule.id);
     return (
       rule.enabled &&
       old !== undefined &&
-      (!old.enabled || sessionKey(old, before.general, wan) !== sessionKey(rule, after.general, wan))
+      (!old.enabled || sessionKey(old, before.general, autoWan) !== sessionKey(rule, after.general, autoWan))
     );
   });
 }
+
+/** Default ports of a `host[:port]` entry: STUN servers and TCP keepalive (HTTP) hosts. */
+export const STUN_PORT = 3478;
+export const KEEPALIVE_PORT = 80;
+
+/**
+ * `host[:port]` as `[host, port]`, null when it does not parse: the port is
+ * decimal digits for 1–65535 (`def` when there is none); no IPv6 (`:`, `[`, `]`
+ * in the host). Mirrors `split_host_port` in crates/ratatoskr-stun/src/net.rs.
+ */
+export function splitHostPort(s: string, def: number): [string, number] | null {
+  const i = s.lastIndexOf(":");
+  const port = i < 0 ? def : /^\d+$/.test(s.slice(i + 1)) ? Number(s.slice(i + 1)) : 0;
+  const host = i < 0 ? s : s.slice(0, i);
+  return host && port > 0 && port <= 65535 && !/[:[\]]/.test(host) ? [host, port] : null;
+}
+
+/**
+ * The endpoint an entry names, for telling duplicates apart (net.rs `endpoint`):
+ * the host trimmed, lower case, without one final dot; the port as a number.
+ * `stun.example.com`, `STUN.example.com.:3478` and `stun.example.com:03478` are one
+ * STUN endpoint; for keepalive hosts `host` is `host:80`.
+ */
+export function endpoint(s: string, def: number): string | null {
+  const hp = splitHostPort(s.trim(), def);
+  const host = hp?.[0].replace(/\.$/, "");
+  return hp && host ? `${host.toLowerCase()}:${hp[1]}` : null;
+}
+
+/** A webhook with its own body that cannot tell a test apart: only the `X-Ratatoskr-Test` header marks it. */
+export const unmarkedWebhook = (ch: Channel | undefined) =>
+  ch?.type === "webhook" && ch.body.trim() !== "" && !/\{\{\s*is_test\s*\}\}/.test(ch.body);
 
 export const ID_RE = /^[a-z0-9_-]{1,32}$/;
 
@@ -212,6 +268,133 @@ export function channelNames(config: Config | null, ids: string[]): string {
   return ids.map((id) => config?.channels.find((c) => c.id === id)?.name || id).join(" · ");
 }
 
+/** A step's name for the editor: its own, else its connection's, else its type. */
+export function stepLabel(step: Step, config: Config | null, lang: UiLang): string {
+  if (step.name) return step.name;
+  if (step.type === "app") {
+    const app = config?.apps.find((a) => a.id === step.app);
+    if (app) return app.name || app.id;
+  }
+  return translateOr(lang, "step.type", step.type);
+}
+
+/** The channels a rule's system notifications go to, or "off". */
+export function alertsText(rule: Rule, config: Config | null, t: (key: MessageKey) => string): string {
+  const ids =
+    rule.alerts.mode === "custom" ? rule.alerts.channels : rule.alerts.mode === "global" ? (config?.notify.channels ?? []) : [];
+  return ids.length > 0 ? channelNames(config, ids) : t("rule.alerts.off");
+}
+
+// ---- references ------------------------------------------------------------
+
+/** Is the reference live? Disabled rules or steps and steps awaiting review are not. */
+export type RefState = "enabled" | "disabled" | "review";
+
+/**
+ * Who uses a channel:
+ * - `explicit`: a notify step names it;
+ * - `inherited`: a notify step without a channel, and it is a default channel;
+ * - `alerts`: a rule's custom alert channels name it;
+ * - `alertsDefault`: a rule's alerts follow the defaults, and it is one.
+ */
+export interface ChannelRef {
+  rule: string;
+  ruleName: string;
+  step: string | null;
+  kind: "explicit" | "inherited" | "alerts" | "alertsDefault";
+  state: RefState;
+}
+
+function refState(rule: Rule, step?: Step): RefState {
+  if (!rule.enabled || (step && !step.enabled)) return "disabled";
+  return step?.review ? "review" : "enabled";
+}
+
+export function channelRefs(config: Config, id: string): ChannelRef[] {
+  const isDefault = config.notify.channels.includes(id);
+  const out: ChannelRef[] = [];
+  for (const rule of config.rules) {
+    const base = { rule: rule.id, ruleName: rule.name || rule.id };
+    for (const step of rule.steps) {
+      if (step.type !== "notify") continue;
+      if (step.channel === id) out.push({ ...base, step: step.id, kind: "explicit", state: refState(rule, step) });
+      else if (step.channel === "" && isDefault) out.push({ ...base, step: step.id, kind: "inherited", state: refState(rule, step) });
+    }
+    if (rule.alerts.mode === "custom" && rule.alerts.channels.includes(id)) {
+      out.push({ ...base, step: null, kind: "alerts", state: refState(rule) });
+    } else if (rule.alerts.mode === "global" && isDefault) {
+      out.push({ ...base, step: null, kind: "alertsDefault", state: refState(rule) });
+    }
+  }
+  return out;
+}
+
+/**
+ * What removing channel `id` from the defaults (or deleting it) breaks.
+ * `blocking` must be changed first: for a delete every step and custom alert
+ * that names it, and for the last default whatever follows the defaults;
+ * unchecking the last default blocks only notify steps that inherit it.
+ */
+export function channelImpact(config: Config, id: string, deleting: boolean): { refs: ChannelRef[]; blocking: ChannelRef[] } {
+  const refs = channelRefs(config, id);
+  const lastDefault = config.notify.channels.length === 1 && config.notify.channels[0] === id;
+  const blocking = refs.filter((r) => {
+    if (r.kind === "explicit" || r.kind === "alerts") return deleting;
+    return lastDefault && (r.kind === "inherited" || deleting);
+  });
+  return { refs, blocking };
+}
+
+/** The channels a rule's notify step (or, with `step` null, its system alerts) reaches. */
+export function receivers(config: Config, rule: Rule, step: Step | null): string[] {
+  let ids: string[];
+  if (step) ids = step.type !== "notify" ? [] : step.channel ? [step.channel] : config.notify.channels;
+  else ids = rule.alerts.mode === "off" ? [] : rule.alerts.mode === "custom" ? rule.alerts.channels : config.notify.channels;
+  return ids.filter((id) => config.channels.some((c) => c.id === id));
+}
+
+/** A notify step (`step` set) or a rule's system alerts that reach fewer channels. */
+export interface ReceiverChange {
+  rule: string;
+  ruleName: string;
+  step: string | null;
+  state: RefState;
+  lost: string[];
+  /** What it still reaches; empty: nothing. */
+  left: string[];
+}
+
+/** Notify steps and system alerts of saved rules that reach fewer channels in `after` than in `before`. */
+export function receiverChanges(before: Config, after: Config): ReceiverChange[] {
+  const out: ReceiverChange[] = [];
+  for (const rule of after.rules) {
+    const old = before.rules.find((r) => r.id === rule.id);
+    if (!old) continue;
+    const pairs: Array<[Step | null, Step | null]> = [[null, null]];
+    for (const step of rule.steps) {
+      const was = old.steps.find((x) => x.id === step.id);
+      if (step.type === "notify" && was) pairs.push([step, was]);
+    }
+    for (const [now, was] of pairs) {
+      const left = receivers(after, rule, now);
+      const lost = receivers(before, old, was).filter((id) => !left.includes(id));
+      if (lost.length > 0) {
+        out.push({ rule: rule.id, ruleName: rule.name || rule.id, step: now?.id ?? null, state: refState(rule, now ?? undefined), lost, left });
+      }
+    }
+  }
+  return out;
+}
+
+/** App steps that use connection `id`. */
+export function appRefs(config: Config, id: string): Array<{ rule: string; ruleName: string; step: string; state: RefState }> {
+  return config.rules.flatMap((rule) =>
+    rule.steps
+      .filter((s) => s.type === "app" && s.app === id)
+      .map((s) => ({ rule: rule.id, ruleName: rule.name || rule.id, step: s.id, state: refState(rule, s) })),
+  );
+}
+
 export function newChannel(type: ChannelType, taken: string[]): Channel {
   const base = { $key: newKey(), id: uniqueId(type, taken, type), name: "" };
   switch (type) {
@@ -239,6 +422,14 @@ export function newApp(type: AppType, taken: string[], interval: number): App {
 /** Listening apps need DNAT `follow`; publishing apps (Plex) need `fixed`. */
 export function appDnatMode(type: AppType): "follow" | "fixed" {
   return type === "plex" ? "fixed" : "follow";
+}
+
+/** The DNAT a rule needs for connection `app`: its mode, and the app's LAN host and (fixed) port, else what `dnat` has. */
+export function dnatForApp(app: App, dnat: Dnat): Dnat {
+  const mode = appDnatMode(app.type);
+  const target = urlHostPort(app.url);
+  const host = target && isLanIpv4(target.host) ? target.host : dnat.host;
+  return { mode, host, port: mode === "fixed" ? (target?.port ?? dnat.port) : 0 };
 }
 
 /** Listening apps sync the port before DNAT; publishing apps (Plex) publish it after. */
@@ -365,7 +556,9 @@ const AUTH_FIELDS: Record<AppAuth, string[]> = {
   api_key: ["api_key"],
   login: ["username", "password"],
   whitelist: [],
-  plex_tv: ["device_key"],
+  // The token stays until `plex_link` has stored a device key: the backend
+  // prefers the key, and a failed or abandoned link keeps the old access.
+  plex_tv: ["device_key", "token"],
   network: [],
   token: ["token"],
 };
@@ -432,6 +625,63 @@ export function clearList(clear: ReadonlySet<string>, saved: ReadonlySet<string>
   return [...clear].filter((p) => saved.has(p)).sort();
 }
 
+/**
+ * The `fresh` list for a save (ui-rpc.md §4): entities that must not inherit
+ * a stored secret. That is every entity new in this edit, renamed, or of
+ * another type than the saved one at its path, so no ID swap or reuse can
+ * pick up another entity's secret.
+ */
+export function freshList(saved: Config, next: Config): string[] {
+  const out = new Set<string>();
+  const check = <T extends Meta & { id: string; type?: string }>(prefix: string, before: T[], after: T[]) => {
+    for (const item of after) {
+      const old = before.find((b) => b.id === item.id);
+      const same = item.$orig === item.id && old !== undefined && (old.type === undefined || old.type === item.type);
+      if (!same) out.add(`${prefix}/${item.id}`);
+    }
+  };
+  check("channels", saved.channels, next.channels);
+  check("apps", saved.apps, next.apps);
+  check("rules", saved.rules, next.rules);
+  for (const rule of next.rules) {
+    if (out.has(`rules/${rule.id}`)) continue;
+    const old = saved.rules.find((r) => r.id === rule.id);
+    check(`rules/${rule.id}/steps`, old?.steps ?? [], rule.steps);
+  }
+  return [...out].sort();
+}
+
+/**
+ * Secret header rows for a save (ui-rpc.md §4), by their path
+ * `<owner>/headers/<name>`: `keep` holds rows loaded with a stored value
+ * and still blank under their loaded name and owner, so the stored value
+ * stays; `fresh` holds rows added in this edit, so a row added under the
+ * name of a removed one never inherits its value. A renamed stored row
+ * is in `renamed`: the backend asks for its value again (`secret_reenter`).
+ * Rows are matched by name, so a reorder keeps every value.
+ */
+export function headerRows(next: Config, saved: ReadonlySet<string>, clear: readonly string[]) {
+  const renamed: string[] = [];
+  const keep: string[] = [];
+  const fresh: string[] = [];
+  const scan = (owner: string, same: boolean, headers: Header[]) => {
+    for (const h of headers) {
+      const path = `${owner}/headers/${h.name}`;
+      if (!h.secret) continue;
+      if (h.$orig === undefined || !saved.has(`${owner}/headers/${h.$orig}`)) fresh.push(path);
+      else if (same && h.$orig !== h.name && h.value === "" && !clear.includes(path)) renamed.push(path);
+      else if (same && h.$orig === h.name && h.value === "" && saved.has(path) && !clear.includes(path)) keep.push(path);
+    }
+  };
+  for (const ch of next.channels) if (ch.type === "webhook") scan(`channels/${ch.id}`, ch.$orig === ch.id, ch.headers);
+  for (const r of next.rules) {
+    for (const a of r.steps) {
+      if (a.type === "http") scan(`rules/${r.id}/steps/${a.id}`, r.$orig === r.id && a.$orig === a.id, a.headers);
+    }
+  }
+  return { keep: keep.sort(), fresh: fresh.sort(), renamed: renamed.sort() };
+}
+
 // ---- issues ---------------------------------------------------------------
 
 /** Issues under `prefix` (e.g. `rules.2`), keyed by the rest of the path. */
@@ -442,7 +692,8 @@ export function issuesUnder(issues: Issue[], prefix: string): Map<string, string
     if (prefix && issue.path !== prefix && !issue.path.startsWith(head)) continue;
     const rest = issue.path === prefix ? "" : issue.path.slice(head.length);
     const list = out.get(rest) ?? [];
-    list.push(issue.code);
+    // A template issue keeps its line: `code#line`.
+    list.push(issue.line ? `${issue.code}#${issue.line}` : issue.code);
     out.set(rest, list);
   }
   return out;
@@ -465,6 +716,14 @@ export function fieldIssues(map: Map<string, string[]>, field: string): Array<[n
 /** The paths an editor shows next to its fields are removed; the rest is listed by the save button. */
 export function unclaimed(issues: Issue[], claimed: (path: string) => boolean): Issue[] {
   return issues.filter((i) => !claimed(i.path));
+}
+
+/** True when a number in `value` is not finite: a number field holds text that is not a valid number. */
+export function hasInvalidNumber(value: unknown): boolean {
+  if (typeof value === "number") return !Number.isFinite(value);
+  if (Array.isArray(value)) return value.some(hasInvalidNumber);
+  if (typeof value === "object" && value !== null) return Object.values(value).some(hasInvalidNumber);
+  return false;
 }
 
 /** Parses a textarea with one entry per line. */

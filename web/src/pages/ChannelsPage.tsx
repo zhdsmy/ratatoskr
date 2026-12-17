@@ -1,9 +1,9 @@
 // The Notifications tab: channels (config.rs `Channel`: Bark, Telegram,
 // webhook), each with a Send test, and the global notifications (`notify`).
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { Badge } from "@cloudflare/kumo/components/badge";
 import { Button } from "@cloudflare/kumo/components/button";
-import { Empty } from "@cloudflare/kumo/components/empty";
+import { EmptyState } from "../components/Bits";
 import { Select } from "@cloudflare/kumo/components/select";
 import { useApp } from "../app/context";
 import { ConfirmDialog } from "../components/ConfirmDialog";
@@ -14,15 +14,20 @@ import {
   TemplateHelp,
   TextAreaField,
   TextField,
+  useErrorFocus,
   useIssueTexts,
 } from "../components/Fields";
 import { HeadersEditor } from "../components/HeadersEditor";
 import { SectionCard } from "../components/SectionCard";
 import { NotifyCard } from "./NotifyCard";
 import {
+  channelImpact,
+  channelNames,
+  channelRefs,
   channelSecrets,
   clearList,
   differs,
+  stripMeta,
   fieldIssues,
   issuesUnder,
   newChannel,
@@ -30,20 +35,27 @@ import {
   secretState,
   slugify,
   uniqueId,
+  unmarkedWebhook,
 } from "../core/config";
 import { translateOr } from "../i18n";
-import type { Channel, ChannelType, Issue } from "../core/types";
+import type { Channel, ChannelTestReply, ChannelType, Config, Issue, LoadData } from "../core/types";
 import { METHODS } from "./rules/StepEditor";
 
 const CHANNEL_TYPES: ChannelType[] = ["bark", "telegram", "webhook"];
 const CHANNEL_FIELDS =
   /^(id|name|server|key|group|sound|level|copy|icon|api|token|chat_id|url|method|body|headers\.\d+\.(name|value))$/;
 
+/** A test of one saved channel: its request and the channel as saved then, in that config version. */
 export interface ChannelTest {
+  seq: number;
+  snapshot: string;
   running: boolean;
   message?: string;
   error?: string;
 }
+
+const snapshotOf = (ch: Channel | undefined, version: string | undefined) =>
+  ch ? `${version ?? ""}|${JSON.stringify(stripMeta(ch))}` : "";
 
 function TestResult({ test }: { test?: ChannelTest }) {
   const { t } = useApp();
@@ -75,10 +87,15 @@ function ChannelEditor({
   index: number;
   onDone: () => void;
   test?: ChannelTest;
-  /** Sends a test through the saved channel with this ID. */
-  onTest: (id: string) => void;
+  /**
+   * Tests the saved channel `id`: with `saved`, right away on the config a
+   * save just wrote (the user confirmed it); else as shown, asking first
+   * when the channel needs a word of warning (`anchor`).
+   */
+  onTest: (id: string, anchor: HTMLElement | null, saved?: { data: LoadData; version: string }) => void;
 }) {
-  const { config, savedSecrets, saveConfig, t } = useApp();
+  const { config, savedSecrets, saveConfig, setDirty, confirmDiscard, t } = useApp();
+  const [box, focusError] = useErrorFocus();
   const [draft, setDraft] = useState<Channel>(initial);
   const [idTouched, setIdTouched] = useState(initial.$orig !== undefined);
   const [clear, setClear] = useState<Set<string>>(() => new Set());
@@ -87,6 +104,10 @@ function ChannelEditor({
   const [testAnchor, setTestAnchor] = useState<HTMLElement | null>(null);
   const isNew = initial.$orig === undefined;
   const dirty = isNew || differs(draft, initial) || clear.size > 0;
+  useEffect(() => {
+    setDirty("channel", dirty);
+    return () => setDirty("channel", false);
+  }, [dirty, setDirty]);
 
   const map = useMemo(() => issuesUnder(issues, `channels.${index}`), [issues, index]);
   const others = issues.filter((i) => {
@@ -134,23 +155,31 @@ function ChannelEditor({
     body: useIssueTexts(err("body")),
   };
 
-  async function save(): Promise<boolean> {
-    if (!config) return false;
+  /** The config read back after the save and the version the save wrote; null when it did not save or could not read back. */
+  async function save(): Promise<{ data: LoadData; version: string } | null> {
+    if (!config) return null;
     setSaving(true);
     const channels = [...config.channels];
     if (isNew) channels.push(draft);
     else channels[index] = draft;
     // Default channels, failure branches and notify steps follow a renamed channel.
     const next = isNew ? { ...config, channels } : renameChannel({ ...config, channels }, initial.id, draft.id);
-    const out = await saveConfig(next, clearList(clear, savedSecrets));
+    const out = await saveConfig(next, clearList(clear, savedSecrets), config);
     setSaving(false);
-    if (out && !out.saved) setIssues(out.issues);
-    if (out?.saved) onDone();
-    return out?.saved === true;
+    if (out && !out.saved && !out.reason) {
+      setIssues(out.issues);
+      focusError();
+    }
+    if (!out?.saved || !out.data) return null;
+    setDirty("channel", false);
+    onDone();
+    return { data: out.data, version: out.version };
   }
 
   return (
-    <div className="grid gap-4 border-t border-kumo-line pt-4">
+    <div ref={box} className="grid gap-4 border-t border-kumo-line pt-4">
+      {/* Nothing can change while a save is on its way, so the reply never drops new input. */}
+      <fieldset disabled={saving} className="m-0 grid min-w-0 gap-4 border-0 p-0">
       <div className="grid gap-4 @md:grid-cols-2">
         <TextField
           label={t("channel.name")}
@@ -324,7 +353,9 @@ function ChannelEditor({
         </div>
       )}
 
-      <TestResult test={test} />
+      </fieldset>
+
+      {!dirty && <TestResult test={test} />}
 
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div className="grid min-w-0 flex-1 gap-1">
@@ -336,7 +367,14 @@ function ChannelEditor({
           )}
         </div>
         <div className="flex flex-wrap items-center gap-2">
-          <Button variant="secondary" onClick={onDone}>
+          <Button
+            variant="secondary"
+            onClick={() => {
+              if (dirty && !isNew && !confirmDiscard(["channel"])) return;
+              setDirty("channel", false);
+              onDone();
+            }}
+          >
             {t("common.cancel")}
           </Button>
           <Button
@@ -345,7 +383,7 @@ function ChannelEditor({
             disabled={saving || test?.running}
             onClick={(ev) => {
               if (dirty) setTestAnchor(ev.currentTarget);
-              else onTest(draft.id);
+              else onTest(draft.id, ev.currentTarget);
             }}
           >
             {t("channel.test")}
@@ -367,20 +405,51 @@ function ChannelEditor({
         onConfirm={async () => {
           setTestAnchor(null);
           const id = draft.id;
-          if (await save()) onTest(id);
+          const saved = await save();
+          if (saved) onTest(id, null, saved);
         }}
-      />
+      >
+        {unmarkedWebhook(draft) && <p className="text-xs text-kumo-warning">{t("channel.webhook.testWarn", { names: draft.name || draft.id })}</p>}
+      </ConfirmDialog>
+    </div>
+  );
+}
+
+/** Who uses a channel, and which uses must go before it can be deleted. */
+function ImpactList({ config, id }: { config: Config; id: string }) {
+  const { t } = useApp();
+  const { refs, blocking } = channelImpact(config, id, true);
+  if (refs.length === 0) return null;
+  return (
+    <div className="grid gap-1 text-xs">
+      <span className={blocking.length > 0 ? "text-kumo-danger" : "text-kumo-subtle"}>
+        {blocking.length > 0 ? t("channels.deleteBlocked", { n: blocking.length }) : t("channels.deleteAffects", { n: refs.length })}
+      </span>
+      <ul className="grid max-h-40 gap-0.5 overflow-y-auto">
+        {refs.map((r, i) => (
+          <li key={i} className={blocking.includes(r) ? "text-kumo-danger" : "text-kumo-subtle"}>
+            <span data-raw-value="true">{r.ruleName}</span>
+            {t("punct.colon")}
+            {t(`ref.kind.${r.kind}`)}
+            {r.state !== "enabled" && <> · {t(`ref.state.${r.state}`)}</>}
+          </li>
+        ))}
+      </ul>
     </div>
   );
 }
 
 export function ChannelsPage() {
-  const { config, lang, overlays, saveConfig, call, t, tError } = useApp();
+  const { config, data, lang, overlays, saveConfig, confirmDiscard, refusedTest, call, t, tError } = useApp();
   const [tests, setTests] = useState<Record<string, ChannelTest>>({});
+  const testSeq = useRef(0);
   // `origId` is null for a channel that is not saved yet.
   const [open, setOpen] = useState<{ key: string; origId: string | null; draft: Channel } | null>(null);
   const [addType, setAddType] = useState<ChannelType>("bark");
-  const [deleteTarget, setDeleteTarget] = useState<{ ch: Channel; anchor: HTMLElement } | null>(null);
+  const [deleteTarget, setDeleteTarget] = useState<{ ch: Channel; anchor: HTMLElement; issues?: Issue[] } | null>(null);
+  const [deleting, setDeleting] = useState(false);
+  // A test that waits for the user's word, on the config version shown when asked.
+  const [ask, setAsk] = useState<{ id: string; anchor: HTMLElement; version: string } | null>(null);
 
   // A reload replaces the config; drop an editor whose channel is gone.
   useEffect(() => {
@@ -389,18 +458,53 @@ export function ChannelsPage() {
 
   if (!config) return null;
 
-  async function runTest(id: string) {
-    setTests((s) => ({ ...s, [id]: { running: true } }));
+  /** Opens another editor; one with unsaved changes asks first. */
+  const switchTo = (next: typeof open) => {
+    if (open && !confirmDiscard(["channel"])) return;
+    setOpen(next);
+  };
+
+  /** Tests saved channel `id` on config `version` only, as `loaded` (a save's read-back) has it, else as shown. */
+  async function runTest(id: string, version: string, loaded?: LoadData) {
+    const seq = ++testSeq.current;
+    const snapshot = snapshotOf((loaded ?? data)?.config.channels.find((c) => c.id === id), version);
+    setTests((s) => ({ ...s, [id]: { seq, snapshot, running: true } }));
+    const done = (patch: Partial<ChannelTest>) =>
+      setTests((s) => (s[id]?.seq === seq ? { ...s, [id]: { ...s[id], ...patch, running: false } } : s));
     try {
-      const reply = await call<{ message: string }>("test_channel", { channel: id }, { async: true, timeoutMs: 90_000 });
-      setTests((s) => ({ ...s, [id]: { running: false, message: reply.message } }));
+      const reply = await call<ChannelTestReply>("test_channel", { channel: id, config_version: version }, { async: true, timeoutMs: 90_000 });
+      if (reply.sent) done({ message: reply.message });
+      else if (await refusedTest(reply)) done({ error: t("test.conflict") });
     } catch (err) {
-      setTests((s) => ({ ...s, [id]: { running: false, error: tError(err) } }));
+      done({ error: tError(err) });
     }
   }
 
-  const usage = (id: string) =>
-    config.rules.flatMap((r) => r.steps.filter((a) => a.type === "notify" && a.channel === id)).length;
+  /** A test as the page shows the channel: a webhook that cannot mark it as a test asks first. */
+  const requestTest = (id: string, anchor: HTMLElement | null, saved?: { data: LoadData; version: string }) => {
+    const version = data?.config_version ?? "";
+    if (saved) void runTest(id, saved.version, saved.data);
+    else if (anchor && unmarkedWebhook(config?.channels.find((c) => c.id === id))) setAsk({ id, anchor, version });
+    else void runTest(id, version);
+  };
+  /** The test of channel `id`, only while the channel is still as it was tested. */
+  const testOf = (id: string) => {
+    const test = tests[id];
+    if (!test) return undefined;
+    return test.running || test.snapshot === snapshotOf(config.channels.find((c) => c.id === id), data?.config_version) ? test : undefined;
+  };
+
+  const usage = (id: string) => channelRefs(config, id).length;
+
+  async function remove(target: { ch: Channel; anchor: HTMLElement }) {
+    if (!config) return;
+    setDeleting(true);
+    const channels = config.channels.filter((c) => c.$key !== target.ch.$key);
+    const out = await saveConfig(renameChannel({ ...config, channels }, target.ch.id, null), [], config);
+    setDeleting(false);
+    if (out && !out.saved && !out.reason) setDeleteTarget({ ...target, issues: out.issues });
+    else setDeleteTarget(null);
+  }
 
   const rows = [...config.channels];
   const newDraft = open && open.origId === null ? open : null;
@@ -424,7 +528,6 @@ export function ChannelsPage() {
         action={
           <div className="flex flex-wrap items-center gap-2">
             <Select<ChannelType>
-              size="sm"
               aria-label={t("channels.type")}
               items={Object.fromEntries(CHANNEL_TYPES.map((c) => [c, translateOr(lang, "channel.type", c)])) as Record<ChannelType, string>}
               value={addType}
@@ -435,12 +538,11 @@ export function ChannelsPage() {
               }}
             />
             <Button
-              size="sm"
               variant="secondary"
               disabled={newDraft !== null}
               onClick={() => {
                 const draft = newChannel(addType, config.channels.map((c) => c.id));
-                setOpen({ key: draft.$key!, origId: null, draft });
+                switchTo({ key: draft.$key!, origId: null, draft });
               }}
             >
               {t("channels.add")}
@@ -449,7 +551,7 @@ export function ChannelsPage() {
         }
       >
         {rows.length === 0 && !newDraft ? (
-          <Empty size="sm" title={t("channels.empty")} description={t("channels.emptyDesc")} />
+          <EmptyState title={t("channels.empty")} description={t("channels.emptyDesc")} />
         ) : (
           <ul className="grid gap-3">
             {rows.map((ch, i) => {
@@ -460,23 +562,20 @@ export function ChannelsPage() {
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <div className="grid min-w-0 gap-0.5">
                       <span className="flex flex-wrap items-center gap-2">
-                        <span data-raw-value="true" className="truncate font-medium text-kumo-strong">
+                        <span data-raw-value="true" className="min-w-0 font-medium break-words text-kumo-strong">
                           {ch.name || ch.id}
                         </span>
-                        <Badge variant="outline" className="border-kumo-line">
-                          {translateOr(lang, "channel.type", ch.type)}
-                        </Badge>
-                      </span>
-                      <span className="text-xs text-kumo-subtle">
-                        <span data-raw-value="true" className="font-mono">{ch.id}</span>
-                        {summary(ch) && (
-                          <>
-                            {" · "}
-                            <span data-raw-value="true">{summary(ch)}</span>
-                          </>
+                        {/* The type only when the name does not already say it. */}
+                        {(ch.name || ch.id).toLowerCase() !== translateOr(lang, "channel.type", ch.type).toLowerCase() && (
+                          <Badge variant="outline" className="border-kumo-line">
+                            {translateOr(lang, "channel.type", ch.type)}
+                          </Badge>
                         )}
-                        {" · "}
-                        {t("channels.usedBy", { n: used })}
+                      </span>
+                      <span className="flex flex-wrap gap-x-3 gap-y-0.5 text-xs text-kumo-subtle">
+                        <span data-raw-value="true" className="font-mono">{ch.id}</span>
+                        {summary(ch) && <span data-raw-value="true" className="min-w-0 break-all">{summary(ch)}</span>}
+                        <span>{t("channels.usedBy", { n: used })}</span>
                       </span>
                     </div>
                     <div className="flex flex-wrap items-center gap-2">
@@ -484,9 +583,9 @@ export function ChannelsPage() {
                         <Button
                           size="sm"
                           variant="secondary"
-                          loading={tests[ch.id]?.running}
-                          disabled={tests[ch.id]?.running}
-                          onClick={() => void runTest(ch.id)}
+                          loading={testOf(ch.id)?.running}
+                          disabled={testOf(ch.id)?.running}
+                          onClick={(e) => requestTest(ch.id, e.currentTarget)}
                         >
                           {t("channel.test")}
                         </Button>
@@ -495,7 +594,7 @@ export function ChannelsPage() {
                         size="sm"
                         variant="secondary"
                         aria-expanded={expanded}
-                        onClick={() => setOpen(expanded ? null : { key: ch.$key!, origId: ch.id, draft: ch })}
+                        onClick={() => (expanded ? switchTo(null) : switchTo({ key: ch.$key!, origId: ch.id, draft: ch }))}
                       >
                         {expanded ? t("common.collapse") : t("common.edit")}
                       </Button>
@@ -510,11 +609,11 @@ export function ChannelsPage() {
                       initial={open.draft}
                       index={i}
                       onDone={() => setOpen(null)}
-                      test={tests[ch.id]}
-                      onTest={(id) => void runTest(id)}
+                      test={testOf(ch.id)}
+                      onTest={requestTest}
                     />
                   ) : (
-                    <TestResult test={tests[ch.id]} />
+                    <TestResult test={testOf(ch.id)} />
                   )}
                 </li>
               );
@@ -532,7 +631,7 @@ export function ChannelsPage() {
                   initial={newDraft.draft}
                   index={config.channels.length}
                   onDone={() => setOpen(null)}
-                  onTest={(id) => void runTest(id)}
+                  onTest={requestTest}
                 />
               </li>
             )}
@@ -546,19 +645,31 @@ export function ChannelsPage() {
           if (!o) setDeleteTarget(null);
         }}
         title={t("channels.deleteConfirm", { name: deleteTarget?.ch.name || deleteTarget?.ch.id || "" })}
-        description={
-          deleteTarget && usage(deleteTarget.ch.id) > 0
-            ? t("channels.deleteUsed", { n: usage(deleteTarget.ch.id) })
-            : t("channels.deleteConfirmDesc")
-        }
+        description={t("channels.deleteConfirmDesc")}
         confirmLabel={t("common.delete")}
         confirmVariant="destructive"
+        confirmDisabled={deleteTarget !== null && channelImpact(config, deleteTarget.ch.id, true).blocking.length > 0}
+        confirmLoading={deleting}
         onConfirm={() => {
-          const target = deleteTarget;
-          setDeleteTarget(null);
-          if (!target) return;
-          const channels = config.channels.filter((c) => c.$key !== target.ch.$key);
-          void saveConfig(renameChannel({ ...config, channels }, target.ch.id, null), []);
+          if (deleteTarget) void remove(deleteTarget);
+        }}
+      >
+        {deleteTarget && <ImpactList config={config} id={deleteTarget.ch.id} />}
+        {deleteTarget?.issues && deleteTarget.issues.length > 0 && <IssueList issues={deleteTarget.issues} />}
+      </ConfirmDialog>
+      <ConfirmDialog
+        open={ask !== null}
+        anchor={ask?.anchor ?? null}
+        onOpenChange={(o) => {
+          if (!o) setAsk(null);
+        }}
+        title={t("rule.sendTestConfirm")}
+        description={t("channel.webhook.testWarn", { names: channelNames(config, ask ? [ask.id] : []) })}
+        confirmLabel={t("channel.test")}
+        onConfirm={() => {
+          const a = ask;
+          setAsk(null);
+          if (a) void runTest(a.id, a.version);
         }}
       />
       <NotifyCard />

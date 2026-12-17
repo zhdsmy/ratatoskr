@@ -7,18 +7,23 @@
 //! different answer triggers a full round. Both run a full round every probe
 //! interval to catch silent changes.
 
-use std::io::{Read, Write};
+use std::cell::Cell;
+use std::io::{self, Read, Write};
 use std::net::{SocketAddrV4, TcpStream, UdpSocket};
-use std::sync::mpsc::{Receiver, RecvTimeoutError};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, TryRecvError};
 use std::time::{Duration, Instant};
 
-use ratatoskr_stun::{Bind, ChangeRequest, Round, TcpProber, UdpProber, net, probe};
+use ratatoskr_stun::{Bind, Budget, ChangeRequest, Round, TcpProber, UdpProber, net, probe};
 
-use crate::config::{Proto, Rule};
+use crate::config::{KEEPALIVE_PORT as HTTP_PORT, Proto, Rule};
 
 const MAX_RETRY: Duration = Duration::from_secs(600);
 const UDP_MISSES: u32 = 3;
-const HTTP_PORT: u16 = 80;
+/// A probe round takes at most this many probe timeouts.
+const ROUND_PROBES: u32 = 6;
+/// Largest keepalive response head.
+const HEAD_LIMIT: usize = 16 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Timing {
@@ -62,12 +67,22 @@ pub enum Ka {
 }
 
 pub trait Transport {
-    /// A full probe round.
+    /// A full probe round, within `budget`: its deadline is the next
+    /// keepalive, its halt check a stop request.
     ///
     /// # Errors
     /// No mapping was accepted; the reason in Chinese.
-    fn round(&mut self) -> Result<Mapped, String>;
-    fn keepalive(&mut self) -> Ka;
+    fn round(&mut self, budget: &Budget<'_>) -> Result<Mapped, String>;
+    /// One keepalive, within `budget`: however many hosts fail to answer,
+    /// it ends by the deadline or at a stop request.
+    fn keepalive(&mut self, budget: &Budget<'_>) -> Ka;
+}
+
+/// The deadline of a round: the next keepalive, but at least one probe
+/// timeout and at most [`ROUND_PROBES`] of them from now.
+fn round_deadline(until: Instant, timeout: Duration) -> Instant {
+    let now = Instant::now();
+    until.max(now + timeout).min(now + timeout.saturating_mul(ROUND_PROBES))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -85,14 +100,48 @@ pub enum Report {
     Reprobe(String),
 }
 
+/// The control channel as seen from inside a round.
+struct Watch<'a> {
+    ctl: &'a Receiver<Ctl>,
+    stop: Cell<bool>,
+}
+
+impl Watch<'_> {
+    /// Takes every queued control: further probe requests fold into the
+    /// coming or running round; a stop (or a dropped sender) ends the session.
+    fn stopped(&self) -> bool {
+        loop {
+            match self.ctl.try_recv() {
+                Ok(Ctl::Probe) => {}
+                Ok(Ctl::Stop) | Err(TryRecvError::Disconnected) => {
+                    self.stop.set(true);
+                    return true;
+                }
+                Err(TryRecvError::Empty) => return self.stop.get(),
+            }
+        }
+    }
+}
+
 /// Runs until `Ctl::Stop` or the sender is dropped.
 pub fn run(t: &mut dyn Transport, timing: Timing, ctl: &Receiver<Ctl>, report: &mut dyn FnMut(Report)) {
+    let watch = Watch {
+        ctl,
+        stop: Cell::new(false),
+    };
     let start = Instant::now();
     let (mut ka_due, mut probe_due) = (start, start);
     let (mut probe_failures, mut ka_failures) = (0u32, 0u32);
     loop {
         if Instant::now() >= ka_due {
-            let ka = t.keepalive();
+            let halt = || watch.stopped();
+            let ka = t.keepalive(&Budget {
+                deadline: Instant::now() + timing.keepalive,
+                halt: &halt,
+            });
+            if watch.stopped() {
+                return;
+            }
             let now = Instant::now();
             if let Ka::Down(e) = ka {
                 ka_failures += 1;
@@ -109,8 +158,18 @@ pub fn run(t: &mut dyn Transport, timing: Timing, ctl: &Receiver<Ctl>, report: &
                 }
             }
         }
+        if watch.stopped() {
+            return;
+        }
         if Instant::now() >= probe_due {
-            let result = t.round();
+            let halt = || watch.stopped();
+            let result = t.round(&Budget {
+                deadline: ka_due,
+                halt: &halt,
+            });
+            if watch.stopped() {
+                return;
+            }
             let now = Instant::now();
             match result {
                 Ok(m) => {
@@ -127,6 +186,7 @@ pub fn run(t: &mut dyn Transport, timing: Timing, ctl: &Receiver<Ctl>, report: &
         }
         let wait = ka_due.min(probe_due).saturating_duration_since(Instant::now());
         match ctl.recv_timeout(wait) {
+            // Requests queued behind this one fold into the same round.
             Ok(Ctl::Probe) => probe_due = Instant::now(),
             Ok(Ctl::Stop) | Err(RecvTimeoutError::Disconnected) => return,
             Err(RecvTimeoutError::Timeout) => {}
@@ -147,8 +207,17 @@ fn accept(r: Round, need: usize) -> Result<Mapped, String> {
             servers: r.agreeing,
         });
     }
+    if r.cut {
+        return Err("探测超出本轮时限，稍后重试".into());
+    }
     if r.inconsistent() {
         return Err("各 STUN 服务器返回的映射不同：NAT 按目标分配端口，无法用于入站".into());
+    }
+    if (1..need).contains(&r.endpoints) {
+        return Err(format!(
+            "STUN 服务器解析后只有 {} 个不同的地址，少于需要一致的 {need} 个（同一地址只算一次）",
+            r.endpoints
+        ));
     }
     let answered = r.attempts.iter().filter(|a| a.result.is_ok()).count();
     if answered > 0 {
@@ -191,57 +260,179 @@ impl TcpTransport {
         }
     }
 
-    fn connect(&self, host: &str) -> Result<TcpStream, String> {
-        let addr = net::resolve(host, HTTP_PORT).map_err(|e| format!("{host}：{e}"))?;
-        let mut stream = net::tcp_connect(&self.bind, addr, self.timeout).map_err(|e| format!("{host}：{e}"))?;
-        ping(&mut stream, host, self.timeout).map_err(|e| format!("{host}：{e}"))?;
+    /// Resolves, connects and sends the first `HEAD`, all by one
+    /// `deadline`: each step gets what the steps before it left.
+    fn connect(&self, host: &str, deadline: Instant) -> Result<TcpStream, String> {
+        let fail = |e: &dyn std::fmt::Display| format!("{host}：{e}");
+        let addr = resolve_by(host, deadline).map_err(|e| fail(&e))?;
+        let left = time_left(deadline).map_err(|e| fail(&e))?;
+        let mut stream = net::tcp_connect(&self.bind, addr, left).map_err(|e| fail(&e))?;
+        ping(&mut stream, host, deadline).map_err(|e| fail(&e))?;
         Ok(stream)
     }
 }
 
-/// One `HEAD /` on a kept-alive connection; reads the response headers.
-fn ping(stream: &mut TcpStream, host: &str, timeout: Duration) -> std::io::Result<()> {
+/// What is left until `deadline`; an error once it has passed.
+fn time_left(deadline: Instant) -> io::Result<Duration> {
+    let d = deadline.saturating_duration_since(Instant::now());
+    if d.is_zero() {
+        Err(io::Error::new(io::ErrorKind::TimedOut, "保活超时"))
+    } else {
+        Ok(d)
+    }
+}
+
+/// A keepalive host's address by `deadline`. An IPv4 address needs no
+/// resolver; a name is resolved on a thread of its own, so a resolver that
+/// hangs is left behind at the deadline (its thread ends with the
+/// resolver's own timeout).
+fn resolve_by(host: &str, deadline: Instant) -> io::Result<SocketAddrV4> {
+    let (name, port) = net::split_host_port(host, HTTP_PORT)?;
+    if let Ok(ip) = name.parse::<std::net::Ipv4Addr>() {
+        return Ok(SocketAddrV4::new(ip, port));
+    }
+    static ACTIVE: AtomicUsize = AtomicUsize::new(0);
+    let owned = host.to_owned();
+    resolve_bounded(
+        &ACTIVE,
+        deadline,
+        move || net::resolve(&owned, HTTP_PORT),
+        |task| {
+            std::thread::Builder::new()
+                .name("ka-resolve".into())
+                .spawn(task)
+                .map(drop)
+        },
+    )
+}
+
+const RESOLVER_LIMIT: usize = 4;
+
+fn resolve_bounded(
+    active: &'static AtomicUsize,
+    deadline: Instant,
+    resolve: impl FnOnce() -> io::Result<SocketAddrV4> + Send + 'static,
+    spawn: impl FnOnce(Box<dyn FnOnce() + Send>) -> io::Result<()>,
+) -> io::Result<SocketAddrV4> {
+    struct Permit(&'static AtomicUsize);
+    impl Drop for Permit {
+        fn drop(&mut self) {
+            self.0.fetch_sub(1, Ordering::Relaxed);
+        }
+    }
+    time_left(deadline)?;
+    active
+        .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+            (n < RESOLVER_LIMIT).then_some(n + 1)
+        })
+        .map_err(|_| io::Error::new(io::ErrorKind::WouldBlock, "域名解析繁忙"))?;
+    let permit = Permit(active);
+    let (tx, rx) = std::sync::mpsc::channel();
+    spawn(Box::new(move || {
+        let _permit = permit;
+        if Instant::now() < deadline {
+            let _ = tx.send(resolve());
+        }
+    }))
+    .map_err(|_| io::Error::new(io::ErrorKind::WouldBlock, "无法启动域名解析线程"))?;
+    let answer = rx
+        .recv_timeout(time_left(deadline)?)
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "域名解析超时"))?;
+    time_left(deadline)?;
+    answer
+}
+
+/// One `HEAD /` on a kept-alive connection; writes it and reads the
+/// response head by `deadline`, and sends nothing once it has passed. The
+/// connection only counts as kept when the head is complete, starts with
+/// an HTTP status line and does not close.
+fn ping(stream: &mut TcpStream, host: &str, deadline: Instant) -> io::Result<()> {
+    let left = || time_left(deadline);
     let name = net::split_host_port(host, HTTP_PORT).map_or(host, |(h, _)| h);
     let req = format!("HEAD / HTTP/1.1\r\nHost: {name}\r\nUser-Agent: ratatoskr\r\nConnection: keep-alive\r\n\r\n");
-    stream.set_write_timeout(Some(timeout))?;
-    stream.set_read_timeout(Some(timeout))?;
+    stream.set_write_timeout(Some(left()?))?;
     stream.write_all(req.as_bytes())?;
     let mut buf = Vec::new();
     let mut chunk = [0u8; 1024];
     while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
-        let n = stream.read(&mut chunk)?;
+        if buf.len() > HEAD_LIMIT {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "响应头过长"));
+        }
+        stream.set_read_timeout(Some(left()?))?;
+        let n = match stream.read(&mut chunk) {
+            Ok(n) => n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        };
         if n == 0 {
-            return Err(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "连接已关闭"));
+            return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "连接已关闭"));
         }
         buf.extend_from_slice(&chunk[..n]);
-        if buf.len() > 16 * 1024 {
-            break;
-        }
+    }
+    check_head(&buf)
+}
+
+/// The status line is HTTP and the server keeps the connection.
+fn check_head(head: &[u8]) -> io::Result<()> {
+    let bad = |why: &str| Err(io::Error::new(io::ErrorKind::InvalidData, why.to_owned()));
+    let text = String::from_utf8_lossy(head);
+    let mut lines = text.split("\r\n");
+    let status = lines.next().unwrap_or_default();
+    let mut parts = status.splitn(3, ' ');
+    let version = parts.next().unwrap_or_default();
+    let code = parts.next().unwrap_or_default();
+    if !version.starts_with("HTTP/1.") || code.len() != 3 || !code.bytes().all(|b| b.is_ascii_digit()) {
+        return bad("不是 HTTP 响应");
+    }
+    let closes = lines.any(|l| {
+        l.split_once(':').is_some_and(|(k, v)| {
+            k.trim().eq_ignore_ascii_case("connection") && v.split(',').any(|t| t.trim().eq_ignore_ascii_case("close"))
+        })
+    });
+    if closes || (version == "HTTP/1.0" && !text.to_ascii_lowercase().contains("keep-alive")) {
+        return bad("服务器不保持连接");
     }
     Ok(())
 }
 
 impl Transport for TcpTransport {
-    fn round(&mut self) -> Result<Mapped, String> {
+    fn round(&mut self, budget: &Budget<'_>) -> Result<Mapped, String> {
         let mut prober = TcpProber {
             bind: &self.bind,
             timeout: self.timeout,
         };
-        accept(probe::round(&mut prober, &self.servers, self.need), self.need)
+        let budget = Budget {
+            deadline: round_deadline(budget.deadline, self.timeout),
+            halt: budget.halt,
+        };
+        accept(probe::round(&mut prober, &self.servers, self.need, &budget), self.need)
     }
 
-    fn keepalive(&mut self) -> Ka {
+    fn keepalive(&mut self, budget: &Budget<'_>) -> Ka {
+        // One deadline for the whole round, taken first: the kept
+        // connection's ping, then every host's resolution, connect and
+        // HEAD share it, each host at most one timeout of it. However many
+        // hosts hang, the round ends by it.
+        let deadline = round_deadline(budget.deadline, self.timeout);
+        let mut last = "没有保活主机".to_owned();
         if let Some((stream, host)) = &mut self.conn {
-            if ping(stream, host, self.timeout).is_ok() {
-                return Ka::Alive;
+            match ping(stream, host, deadline.min(Instant::now() + self.timeout)) {
+                Ok(()) => return Ka::Alive,
+                Err(e) => last = format!("{host}：{e}"),
             }
             self.conn = None;
         }
-        let mut last = "没有保活主机".to_owned();
         for i in 0..self.hosts.len() {
+            if (budget.halt)() {
+                return Ka::Down("会话正在停止".into());
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return Ka::Down(format!("{last}（本轮保活已超时）"));
+            }
             let idx = (self.next_host + i) % self.hosts.len();
             let host = self.hosts[idx].clone();
-            match self.connect(&host) {
+            match self.connect(&host, deadline.min(now + self.timeout)) {
                 Ok(stream) => {
                     self.next_host = idx;
                     self.conn = Some((stream, host.clone()));
@@ -291,12 +482,16 @@ impl UdpTransport {
 }
 
 impl Transport for UdpTransport {
-    fn round(&mut self) -> Result<Mapped, String> {
+    fn round(&mut self, budget: &Budget<'_>) -> Result<Mapped, String> {
         let timeout = self.timeout;
         let (servers, need) = (self.servers.clone(), self.need);
         let sock = self.sock()?;
         let mut prober = UdpProber { sock, timeout };
-        let round = probe::round(&mut prober, &servers, need);
+        let budget = Budget {
+            deadline: round_deadline(budget.deadline, timeout),
+            halt: budget.halt,
+        };
+        let round = probe::round(&mut prober, &servers, need, &budget);
         if round
             .attempts
             .iter()
@@ -309,7 +504,7 @@ impl Transport for UdpTransport {
         Ok(m)
     }
 
-    fn keepalive(&mut self) -> Ka {
+    fn keepalive(&mut self, _: &Budget<'_>) -> Ka {
         if self.servers.is_empty() {
             return Ka::Down("没有 STUN 服务器".into());
         }
@@ -338,9 +533,9 @@ impl Transport for UdpTransport {
                 }
             }
             Err(e) => {
-                self.misses += 1;
+                // Down from the third miss on, until an answer comes back.
+                self.misses = self.misses.saturating_add(1);
                 if self.misses >= UDP_MISSES {
-                    self.misses = 0;
                     Ka::Down(format!("{server}：{e}"))
                 } else {
                     Ka::Alive
@@ -373,6 +568,50 @@ pub fn transport(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn resolver_failure_and_late_threads_are_bounded() {
+        static ACTIVE: AtomicUsize = AtomicUsize::new(0);
+        let deadline = || Instant::now() + Duration::from_millis(35);
+        let fail = || panic!("synchronous DNS");
+        let unavailable = resolve_bounded(&ACTIVE, deadline(), fail, |_| Err(io::Error::other("spawn")));
+        assert_eq!(unavailable.unwrap_err().kind(), io::ErrorKind::WouldBlock);
+        assert_eq!(ACTIVE.load(Ordering::Relaxed), 0);
+        let mut threads = vec![];
+        let (tx, rx) = std::sync::mpsc::channel();
+        for _ in 0..RESOLVER_LIMIT {
+            let (release, wait) = std::sync::mpsc::channel();
+            let tx = tx.clone();
+            let start = Instant::now();
+            let result = resolve_bounded(
+                &ACTIVE,
+                deadline(),
+                move || {
+                    tx.send(()).unwrap();
+                    wait.recv_timeout(Duration::from_secs(2)).unwrap();
+                    Ok("127.0.0.1:1".parse().unwrap())
+                },
+                |task| {
+                    threads.push((release, std::thread::spawn(task)));
+                    Ok(())
+                },
+            );
+            assert_eq!(result.unwrap_err().kind(), io::ErrorKind::TimedOut);
+            assert!(start.elapsed() < Duration::from_secs(1));
+            rx.recv_timeout(Duration::from_secs(1)).unwrap();
+        }
+        assert_eq!(
+            resolve_bounded(&ACTIVE, deadline(), fail, |_| panic!("over cap"))
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::WouldBlock
+        );
+        for (release, thread) in threads {
+            release.send(()).unwrap();
+            thread.join().unwrap();
+        }
+        assert_eq!(ACTIVE.load(Ordering::Relaxed), 0);
+    }
+
     use std::sync::mpsc;
 
     use super::*;
@@ -384,7 +623,7 @@ mod tests {
     }
 
     impl Transport for Fake {
-        fn round(&mut self) -> Result<Mapped, String> {
+        fn round(&mut self, _: &Budget<'_>) -> Result<Mapped, String> {
             self.calls.push("round");
             if self.rounds.is_empty() {
                 Err("none".into())
@@ -392,7 +631,7 @@ mod tests {
                 self.rounds.remove(0)
             }
         }
-        fn keepalive(&mut self) -> Ka {
+        fn keepalive(&mut self, _: &Budget<'_>) -> Ka {
             self.calls.push("ka");
             if self.kas.is_empty() {
                 Ka::Alive
@@ -476,10 +715,331 @@ mod tests {
             }
         });
         let mut t = TcpTransport::new(Bind::default(), vec![], vec![host], 1, Duration::from_secs(2));
-        assert!(matches!(t.keepalive(), Ka::Reprobe(_)));
-        assert_eq!(t.keepalive(), Ka::Alive);
+        let b = Budget {
+            deadline: Instant::now() + Duration::from_secs(10),
+            halt: &|| false,
+        };
+        assert!(matches!(t.keepalive(&b), Ka::Reprobe(_)));
+        assert_eq!(t.keepalive(&b), Ka::Alive);
         server.join().unwrap();
         // The server has closed: the next keepalive reconnects and fails.
-        assert!(matches!(t.keepalive(), Ka::Down(_)));
+        assert!(matches!(t.keepalive(&b), Ka::Down(_)));
+    }
+
+    #[test]
+    fn hosts_that_never_answer_cannot_hold_the_keepalive() {
+        // Every host accepts and never replies.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let host = listener.local_addr().unwrap().to_string();
+        let hosts = vec![host; 20];
+        let mut t = TcpTransport::new(Bind::default(), vec![], hosts, 1, Duration::from_millis(200));
+        let b = Budget {
+            deadline: Instant::now(),
+            halt: &|| false,
+        };
+        let start = Instant::now();
+        assert!(matches!(t.keepalive(&b), Ka::Down(_)));
+        // One round is at most ROUND_PROBES timeouts, not 20.
+        assert!(start.elapsed() < Duration::from_millis(200 * u64::from(ROUND_PROBES) + 500));
+        let stop = Budget {
+            deadline: Instant::now() + Duration::from_secs(60),
+            halt: &|| true,
+        };
+        let start = Instant::now();
+        assert!(matches!(t.keepalive(&stop), Ka::Down(_)));
+        assert!(start.elapsed() < Duration::from_millis(100), "a stop ends it at once");
+        drop(listener);
+    }
+
+    /// A server that answers the first `HEAD` on each connection it takes
+    /// while `answer` holds, then stays silent; it counts the connections.
+    fn counted(answer: usize) -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let host = listener.local_addr().unwrap().to_string();
+        let count = std::sync::Arc::new(AtomicUsize::new(0));
+        let seen = std::sync::Arc::clone(&count);
+        std::thread::spawn(move || {
+            for s in listener.incoming() {
+                let Ok(mut s) = s else { return };
+                let n = seen.fetch_add(1, Ordering::SeqCst);
+                std::thread::spawn(move || {
+                    let mut buf = [0u8; 1024];
+                    if n < answer && s.read(&mut buf).is_ok_and(|n| n > 0) {
+                        let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n");
+                    }
+                    std::thread::sleep(Duration::from_secs(5));
+                });
+            }
+        });
+        (host, count)
+    }
+
+    #[test]
+    fn a_spent_deadline_sends_no_head() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let host = listener.local_addr().unwrap().to_string();
+        let mut stream = TcpStream::connect(&host).unwrap();
+        let (mut peer, _) = listener.accept().unwrap();
+        let err = ping(&mut stream, &host, Instant::now()).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+        peer.set_read_timeout(Some(Duration::from_millis(200))).unwrap();
+        let mut buf = [0u8; 64];
+        assert!(peer.read(&mut buf).is_err(), "no HEAD went out");
+        // Nor does a host get resolved, connected or asked.
+        let (host, count) = counted(1);
+        let t = TcpTransport::new(Bind::default(), vec![], vec![host.clone()], 1, Duration::from_secs(2));
+        assert!(t.connect(&host, Instant::now()).is_err());
+        std::thread::sleep(Duration::from_millis(100));
+        assert_eq!(count.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
+    /// The kept connection's ping and the reconnect share the round's
+    /// deadline: a silent kept connection leaves no time for another.
+    #[test]
+    fn the_kept_connection_and_the_reconnect_share_one_deadline() {
+        let (host, count) = counted(1);
+        let timeout = Duration::from_millis(300);
+        let mut t = TcpTransport::new(Bind::default(), vec![], vec![host], 1, timeout);
+        assert!(matches!(t.keepalive(&Budget::until(Instant::now())), Ka::Reprobe(_)));
+        let start = Instant::now();
+        let ka = t.keepalive(&Budget::until(Instant::now()));
+        let took = start.elapsed();
+        assert!(matches!(ka, Ka::Down(ref e) if e.contains("本轮保活已超时")), "{ka:?}");
+        assert!(took < timeout + Duration::from_millis(150), "{took:?}");
+        assert_eq!(
+            count.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "no second connection"
+        );
+    }
+
+    /// Hosts that take their connection and never answer: the switch to
+    /// the next host stops at the round's deadline, and the last host gets
+    /// only what is left of it.
+    #[test]
+    fn the_host_switch_stops_at_the_deadline() {
+        let (host, count) = counted(0);
+        let timeout = Duration::from_millis(200);
+        let mut t = TcpTransport::new(Bind::default(), vec![], vec![host; 10], 1, timeout);
+        let start = Instant::now();
+        let ka = t.keepalive(&Budget::until(start + Duration::from_millis(500)));
+        let took = start.elapsed();
+        assert!(matches!(ka, Ka::Down(_)), "{ka:?}");
+        assert!(took >= Duration::from_millis(480), "{took:?}");
+        assert!(took < Duration::from_millis(620), "{took:?}");
+        assert_eq!(
+            count.load(std::sync::atomic::Ordering::SeqCst),
+            3,
+            "hosts at 0, 200 and 400 ms"
+        );
+    }
+
+    #[test]
+    fn keepalive_heads_must_be_http_and_kept() {
+        assert!(check_head(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n").is_ok());
+        assert!(check_head(b"HTTP/1.1 404 Not Found\r\n\r\n").is_ok());
+        assert!(check_head(b"SSH-2.0-OpenSSH\r\n\r\n").is_err());
+        assert!(check_head(b"HTTP/1.1 2x0 OK\r\n\r\n").is_err());
+        assert!(check_head(b"HTTP/1.1 200 OK\r\nConnection: Close\r\n\r\n").is_err());
+        assert!(check_head(b"HTTP/1.1 200 OK\r\nconnection: keep-alive, close\r\n\r\n").is_err());
+        assert!(check_head(b"HTTP/1.0 200 OK\r\n\r\n").is_err());
+        assert!(check_head(b"HTTP/1.0 200 OK\r\nConnection: keep-alive\r\n\r\n").is_ok());
+    }
+
+    fn one_reply(reply: &'static [u8]) -> String {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let host = listener.local_addr().unwrap().to_string();
+        std::thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 1024];
+            let _ = s.read(&mut buf);
+            let _ = s.write_all(reply);
+            std::thread::sleep(Duration::from_millis(500));
+        });
+        host
+    }
+
+    #[test]
+    fn a_closing_or_oversized_keepalive_reply_is_down() {
+        for reply in [
+            &b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n"[..],
+            &b"garbage\r\n\r\n"[..],
+            &[b'x'; 20 * 1024][..],
+        ] {
+            let host = one_reply(reply);
+            let mut t = TcpTransport::new(Bind::default(), vec![], vec![host], 1, Duration::from_secs(2));
+            assert!(matches!(
+                t.keepalive(&Budget::until(Instant::now() + Duration::from_secs(60))),
+                Ka::Down(_)
+            ));
+        }
+    }
+
+    #[test]
+    fn a_trickling_server_cannot_stretch_the_keepalive() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let host = listener.local_addr().unwrap().to_string();
+        std::thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 1024];
+            let _ = s.read(&mut buf);
+            for _ in 0..30 {
+                if s.write_all(b"X-Slow: 1\r\n").is_err() {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+        });
+        let start = Instant::now();
+        let mut t = TcpTransport::new(Bind::default(), vec![], vec![host], 1, Duration::from_millis(500));
+        assert!(matches!(
+            t.keepalive(&Budget::until(Instant::now() + Duration::from_secs(60))),
+            Ka::Down(_)
+        ));
+        assert!(start.elapsed() < Duration::from_secs(2), "{:?}", start.elapsed());
+    }
+
+    /// A STUN server on localhost that answers while `on` is set.
+    fn udp_server(on: std::sync::Arc<std::sync::atomic::AtomicBool>) -> String {
+        let server = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let addr = server.local_addr().unwrap().to_string();
+        std::thread::spawn(move || {
+            let mut buf = [0u8; 64];
+            while let Ok((len, from)) = server.recv_from(&mut buf) {
+                let std::net::SocketAddr::V4(from) = from else { continue };
+                if len < 20 || !on.load(std::sync::atomic::Ordering::SeqCst) {
+                    continue;
+                }
+                let mut resp = vec![0x01, 0x01, 0, 12];
+                resp.extend_from_slice(&buf[4..20]);
+                resp.extend_from_slice(&[0, 0x20, 0, 8, 0, 1]);
+                resp.extend_from_slice(&(from.port() ^ 0x2112).to_be_bytes());
+                resp.extend_from_slice(&(u32::from(*from.ip()) ^ 0x2112_A442).to_be_bytes());
+                let _ = server.send_to(&resp, from);
+            }
+        });
+        addr
+    }
+
+    #[test]
+    fn udp_keepalive_stays_down_until_an_answer() {
+        let on = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let server = udp_server(std::sync::Arc::clone(&on));
+        let bind = Bind { port: 0, device: None };
+        let mut t = UdpTransport::new(bind, vec![server], 1, Duration::from_millis(150));
+        let got: Vec<bool> = (0..5)
+            .map(|_| {
+                matches!(
+                    t.keepalive(&Budget::until(Instant::now() + Duration::from_secs(60))),
+                    Ka::Down(_)
+                )
+            })
+            .collect();
+        assert_eq!(got, [false, false, true, true, true], "down from the third miss on");
+        on.store(true, std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(
+            t.keepalive(&Budget::until(Instant::now() + Duration::from_secs(60))),
+            Ka::Alive
+        );
+        on.store(false, std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(
+            t.keepalive(&Budget::until(Instant::now() + Duration::from_secs(60))),
+            Ka::Alive,
+            "one miss after a recovery is not down yet"
+        );
+    }
+
+    #[test]
+    fn queued_probe_requests_fold_into_one_round() {
+        let mut fake = Fake {
+            rounds: vec![Ok(mapped(40000)), Ok(mapped(40000)), Ok(mapped(40000))],
+            kas: vec![],
+            calls: vec![],
+        };
+        let timing = Timing {
+            keepalive: Duration::from_secs(60),
+            probe: Duration::from_secs(60),
+            retry: Duration::from_secs(60),
+        };
+        let (tx, rx) = mpsc::channel();
+        for _ in 0..5 {
+            tx.send(Ctl::Probe).unwrap();
+        }
+        let ctl = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(100));
+            tx.send(Ctl::Stop).unwrap();
+        });
+        run(&mut fake, timing, &rx, &mut |_| {});
+        ctl.join().unwrap();
+        assert_eq!(fake.calls, ["ka", "round"], "five queued requests, one round");
+    }
+
+    struct Slow(Vec<&'static str>);
+
+    impl Transport for Slow {
+        fn round(&mut self, budget: &Budget<'_>) -> Result<Mapped, String> {
+            for _ in 0..50 {
+                if (budget.halt)() {
+                    self.0.push("halted");
+                    return Err("cut".into());
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            Ok(mapped(1))
+        }
+        fn keepalive(&mut self, _: &Budget<'_>) -> Ka {
+            Ka::Alive
+        }
+    }
+
+    #[test]
+    fn a_stop_ends_a_running_round_without_a_report() {
+        let (tx, rx) = mpsc::channel();
+        let ctl = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(100));
+            tx.send(Ctl::Stop).unwrap();
+        });
+        let timing = Timing {
+            keepalive: Duration::from_secs(60),
+            probe: Duration::from_secs(60),
+            retry: Duration::from_secs(60),
+        };
+        let mut slow = Slow(vec![]);
+        let mut reports = Vec::new();
+        let start = Instant::now();
+        run(&mut slow, timing, &rx, &mut |r| reports.push(r));
+        ctl.join().unwrap();
+        assert!(start.elapsed() < Duration::from_millis(600));
+        assert_eq!(slow.0, ["halted"]);
+        assert_eq!(reports, [Report::Keepalive(Ok(()))], "no probe report after a stop");
+    }
+
+    /// Entries that resolve to fewer endpoints than must agree can never
+    /// agree: the reason says so.
+    #[test]
+    fn too_few_endpoints_are_named() {
+        let r = Round {
+            mapped: None,
+            agreeing: vec![],
+            attempts: vec![],
+            cut: false,
+            endpoints: 1,
+        };
+        let e = accept(r, 2).unwrap_err();
+        assert!(
+            e.contains("只有 1 个不同的地址") && e.contains("需要一致的 2 个"),
+            "{e}"
+        );
+    }
+
+    #[test]
+    fn round_deadlines_are_bounded() {
+        let now = Instant::now();
+        let t = Duration::from_secs(2);
+        let soon = round_deadline(now, t);
+        assert!(soon >= now + t, "at least one probe");
+        let far = round_deadline(now + Duration::from_secs(3600), t);
+        assert!(far <= Instant::now() + t * ROUND_PROBES);
     }
 }

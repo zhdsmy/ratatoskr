@@ -6,7 +6,6 @@ import { CheckIcon } from "@phosphor-icons/react/dist/csr/Check";
 import { CopyIcon } from "@phosphor-icons/react/dist/csr/Copy";
 import { CopySimpleIcon } from "@phosphor-icons/react/dist/csr/CopySimple";
 import { Button } from "@cloudflare/kumo/components/button";
-import { KUMO_INLINE_COPY_TEXT_STYLING } from "@cloudflare/kumo/components/inline-copy-text";
 import { Tooltip } from "@cloudflare/kumo/components/tooltip";
 import { copyText } from "../core/clipboard";
 import { useApp } from "../app/context";
@@ -42,45 +41,54 @@ export function useCopy(text: string) {
   return { copied, handleCopy };
 }
 
+/**
+ * A value shown in full (it wraps, never truncates) with an always-visible
+ * copy button. The button's name says which item and value it copies.
+ */
 export function CopyInline({
   value,
+  label,
   small = false,
 }: {
   value: string;
+  /** What the value is, e.g. the rule name and "public address". */
+  label?: string;
   // 12 px text for dense tables.
   small?: boolean;
 }) {
   const { t } = useApp();
   const { copied, handleCopy } = useCopy(value);
+  const name = label ? t("common.copyLabelled", { label, value }) : t("common.copyValue", { value });
 
   return (
-    <button
-      type="button"
-      className={KUMO_INLINE_COPY_TEXT_STYLING.baseClasses}
-      aria-label={copied ? t("common.copied") : t("common.copyAction")}
-      onClick={() => {
-        void handleCopy();
-      }}
-    >
+    <span className="inline-flex max-w-full min-w-0 items-center gap-1 align-middle">
       <span
         data-raw-value="true"
-        className={`truncate font-mono ${small ? "text-xs" : "text-sm"} text-kumo-subtle group-hover/inline-copy:text-kumo-default group-focus-visible/inline-copy:text-kumo-default`}
+        className={`min-w-0 font-mono break-all ${small ? "text-xs" : "text-sm"} text-kumo-default`}
       >
         {value}
       </span>
-      {copied ? (
-        <CheckIcon size={14} aria-hidden className="shrink-0 text-kumo-success" />
-      ) : (
-        <CopySimpleIcon
-          size={14}
-          aria-hidden
-          className="shrink-0 text-kumo-subtle opacity-0 transition-opacity motion-reduce:transition-none group-hover/inline-copy:opacity-100 group-focus-visible/inline-copy:opacity-100 group-focus-within:opacity-100 group-hover:opacity-100"
-        />
-      )}
+      <Button
+        size="sm"
+        variant="ghost"
+        shape="square"
+        aria-label={name}
+        // A 36 px touch target without changing the line height.
+        className="relative shrink-0 after:absolute after:-inset-[5px] after:content-['']"
+        onClick={() => {
+          void handleCopy();
+        }}
+      >
+        {copied ? (
+          <CheckIcon size={14} aria-hidden className="text-kumo-success" />
+        ) : (
+          <CopySimpleIcon size={14} aria-hidden className="text-kumo-subtle" />
+        )}
+      </Button>
       <span className="sr-only" aria-live="polite">
         {copied ? t("common.copied") : ""}
       </span>
-    </button>
+    </span>
   );
 }
 

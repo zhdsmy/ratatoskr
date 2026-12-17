@@ -1,12 +1,13 @@
 //! Diagnostics: `doctor` checks the router side, `nat_check` classifies the
 //! NAT (RFC 5780 style, as far as public servers allow).
 
-use std::net::SocketAddrV4;
+use std::net::{SocketAddrV4, UdpSocket};
 use std::path::Path;
 use std::time::Duration;
 
 use serde::Serialize;
 
+use ratatoskr_stun::probe::ProbeError;
 use ratatoskr_stun::{Bind, ChangeRequest, net, probe};
 use ratatoskr_sys::Runner;
 
@@ -126,12 +127,21 @@ pub fn doctor(runner: &dyn Runner, paths: &Paths, daemon_running: bool) -> Vec<C
     } else {
         check("tools", "warn", format!("缺少 {}", missing.join(" ")))
     });
-    out.push(match fw::forward_accepts_dnat(runner) {
+    let fc = fw::forward_accepts_dnat(runner);
+    out.push(match fc.accepts {
         Some(true) => check("forward", "ok", "FORWARD 放行 DNAT 连接"),
         Some(false) => check("forward", "error", "FORWARD 没有放行 DNAT 连接，转发会被丢弃"),
-        None => check("forward", "warn", "无法读取 FORWARD 链"),
+        None => check(
+            "forward",
+            "warn",
+            format!("无法确认 FORWARD 是否放行 DNAT：{}", fc.detail),
+        ),
     });
-    out.push(dnat_check(runner, &cfg, &State::load(&paths.state()), &wan));
+    let st = State::load(&paths.state()).unwrap_or_else(|e| {
+        out.push(check("state", "error", format!("状态文件无法读取：{e}")));
+        State::default()
+    });
+    out.push(dnat_check(runner, paths, &cfg, &st, &wan));
     rule_checks(runner, paths, &cfg, daemon_running, &mut out);
     out
 }
@@ -177,8 +187,21 @@ fn rule_checks(runner: &dyn Runner, paths: &Paths, cfg: &Config, daemon_running:
     }
 }
 
-fn dnat_check(runner: &dyn Runner, cfg: &Config, st: &State, wan: &str) -> Check {
-    let plan = daemon::plan(cfg, st, wan);
+fn dnat_check(runner: &dyn Runner, paths: &Paths, cfg: &Config, st: &State, wan: &str) -> Check {
+    // A confirmation counts only for the record of the file as it is.
+    let sha = ratatoskr_sys::fsx::read_optional(&paths.config())
+        .ok()
+        .flatten()
+        .map(|d| crate::config::sha256_hex(&d))
+        .unwrap_or_default();
+    let gens = crate::config::Gens::next(
+        &crate::config::Gens::local("doctor", &Config::default()),
+        None,
+        cfg,
+        paths,
+        &sha,
+    );
+    let plan = daemon::plan(cfg, st, wan, &gens);
     match fw::read_live(runner) {
         Err(e) => check("dnat", "warn", e),
         Ok(live) if plan.forwards.is_empty() => {
@@ -188,13 +211,29 @@ fn dnat_check(runner: &dyn Runner, cfg: &Config, st: &State, wan: &str) -> Check
                 check("dnat", "ok", "没有转发")
             }
         }
-        Ok(live) if fw::matches(&plan, &live) => {
+        Ok(live) => {
+            let v = fw::verify(&plan, &live);
             let pos = live
                 .first_jump_at
                 .map_or(String::new(), |p| format!("，PREROUTING 第 {p} 条"));
-            check("dnat", "ok", format!("{} 条转发{pos}", plan.forwards.len()))
+            if !v.problems.is_empty() {
+                check(
+                    "dnat",
+                    "error",
+                    format!("{}，执行 fw-apply 修复", v.problems.join("；")),
+                )
+            } else if !v.shadowed.is_empty() {
+                check(
+                    "dnat",
+                    "error",
+                    format!("{}：转发不会生效，请调整这条规则", v.shadowed.join("；")),
+                )
+            } else if v.warnings.is_empty() {
+                check("dnat", "ok", format!("{} 条转发{pos}", plan.forwards.len()))
+            } else {
+                check("dnat", "warn", v.warnings.join("；"))
+            }
         }
-        Ok(_) => check("dnat", "error", "链与配置不一致，执行 fw-apply 修复"),
     }
 }
 
@@ -202,23 +241,50 @@ fn dnat_check(runner: &dyn Runner, cfg: &Config, st: &State, wan: &str) -> Check
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct NatReport {
     pub proto: &'static str,
+    /// The local port every probe left from.
     pub local_port: u16,
     /// `server` → mapping or error.
     pub answers: Vec<(String, String)>,
     /// `independent`, `dependent`, `unknown`.
     pub mapping: &'static str,
-    /// UDP only: `independent`, `address`, `address_port`, `unknown`.
+    /// UDP only: `independent`, `address`, `address_port`, `unsupported`
+    /// (the server ignores CHANGE-REQUEST or answers from the wrong
+    /// address), `unknown` (no server to ask, or a local error).
     pub filtering: &'static str,
+    /// Why filtering is `unsupported` or `unknown`; empty otherwise.
+    pub filtering_detail: String,
     /// `1`–`4` (full cone … symmetric), `0` unknown.
     pub nat_type: u8,
     pub mapped: Option<SocketAddrV4>,
     pub summary: String,
 }
 
+/// The local side of a check: one UDP socket, or one held TCP port.
+enum Local {
+    Udp(UdpSocket),
+    Tcp(Bind, #[allow(dead_code)] net::PortHold),
+}
+
+fn open_local(proto: Proto, bind: Bind) -> Result<(Local, u16), String> {
+    if proto == Proto::Udp {
+        let s = net::udp(&bind).map_err(|e| format!("无法绑定 UDP {}：{e}", bind.port))?;
+        let port = s.local_addr().map_or(bind.port, |a| a.port());
+        return Ok((Local::Udp(s), port));
+    }
+    // Port 0: take one concrete port and keep it for every server, so the
+    // answers compare mappings of the same local endpoint.
+    let hold = net::hold_tcp_port(&bind).map_err(|e| format!("无法绑定 TCP {}：{e}", bind.port))?;
+    let port = hold.port;
+    let bind = Bind {
+        port,
+        device: bind.device,
+    };
+    Ok((Local::Tcp(bind, hold), port))
+}
+
 /// Classifies the NAT from `port` (0: any free port).
 #[must_use]
 pub fn nat_check(proto: Proto, device: Option<String>, port: u16, servers: &[String], timeout: Duration) -> NatReport {
-    let bind = Bind { port, device };
     let mut rep = NatReport {
         proto: proto.as_str(),
         local_port: port,
@@ -226,46 +292,15 @@ pub fn nat_check(proto: Proto, device: Option<String>, port: u16, servers: &[Str
         filtering: "unknown",
         ..NatReport::default()
     };
-    let mut mapped = Vec::new();
-    let mut other: Option<(SocketAddrV4, SocketAddrV4)> = None;
-    let sock = if proto == Proto::Udp {
-        match net::udp(&bind) {
-            Ok(s) => Some(s),
-            Err(e) => {
-                rep.summary = format!("无法绑定 UDP {port}：{e}");
-                return rep;
-            }
+    let (local, port) = match open_local(proto, Bind { port, device }) {
+        Ok(l) => l,
+        Err(e) => {
+            rep.summary = e;
+            return rep;
         }
-    } else {
-        None
     };
-    if let Some(s) = &sock {
-        rep.local_port = s.local_addr().map_or(port, |a| a.port());
-    }
-    for server in servers.iter().take(6) {
-        let result = net::resolve(server, probe::DEFAULT_PORT)
-            .map_err(|e| e.to_string())
-            .and_then(|addr| {
-                let r = match &sock {
-                    Some(s) => probe::udp_binding(s, addr, ChangeRequest::default(), timeout),
-                    None => probe::tcp_binding(&bind, addr, timeout),
-                };
-                r.map(|resp| (addr, resp)).map_err(|e| e.to_string())
-            });
-        match result {
-            Ok((addr, resp)) => {
-                rep.answers.push((server.clone(), resp.mapped.to_string()));
-                mapped.push(resp.mapped);
-                if other.is_none() {
-                    other = resp.other.map(|_| (addr, resp.mapped));
-                }
-            }
-            Err(e) => rep.answers.push((server.clone(), e)),
-        }
-        if mapped.len() >= 3 {
-            break;
-        }
-    }
+    rep.local_port = port;
+    let (mapped, other) = ask_servers(&local, servers, timeout, &mut rep);
     rep.mapped = mapped.first().copied();
     if mapped.len() >= 2 {
         rep.mapping = if mapped.iter().all(|m| *m == mapped[0]) {
@@ -274,15 +309,13 @@ pub fn nat_check(proto: Proto, device: Option<String>, port: u16, servers: &[Str
             "dependent"
         };
     }
-    if let (Some(s), Some((server, _))) = (&sock, other) {
-        let ask = |ip, port| probe::udp_binding(s, server, ChangeRequest { ip, port }, timeout).is_ok();
-        rep.filtering = if ask(true, true) {
-            "independent"
-        } else if ask(false, true) {
-            "address"
-        } else {
-            "address_port"
-        };
+    if let Local::Udp(s) = &local {
+        if let Some((server, alt)) = other {
+            (rep.filtering, rep.filtering_detail) = filtering(s, server, alt, timeout);
+        } else if !mapped.is_empty() {
+            rep.filtering = "unsupported";
+            "没有服务器返回备用地址（OTHER-ADDRESS）".clone_into(&mut rep.filtering_detail);
+        }
     }
     rep.nat_type = match (rep.mapping, rep.filtering) {
         ("dependent", _) => 4,
@@ -293,6 +326,91 @@ pub fn nat_check(proto: Proto, device: Option<String>, port: u16, servers: &[Str
     };
     rep.summary = summary(&rep, mapped.len());
     rep
+}
+
+/// Asks up to three distinct endpoints for the mapping. Returns the
+/// mappings and the first server that named an alternate address.
+fn ask_servers(
+    local: &Local,
+    servers: &[String],
+    timeout: Duration,
+    rep: &mut NatReport,
+) -> (Vec<SocketAddrV4>, Option<(SocketAddrV4, SocketAddrV4)>) {
+    let mut mapped = Vec::new();
+    let mut other = None;
+    let mut asked: Vec<SocketAddrV4> = Vec::new();
+    for server in servers.iter().take(6) {
+        let addr = match net::resolve(server, probe::DEFAULT_PORT) {
+            Ok(a) if asked.contains(&a) => continue,
+            Ok(a) => a,
+            Err(e) => {
+                rep.answers.push((server.clone(), e.to_string()));
+                continue;
+            }
+        };
+        asked.push(addr);
+        let r = match local {
+            Local::Udp(s) => probe::udp_binding(s, addr, ChangeRequest::default(), timeout),
+            Local::Tcp(bind, _) => probe::tcp_binding(bind, addr, timeout),
+        };
+        match r {
+            Ok(resp) => {
+                rep.answers.push((server.clone(), resp.mapped.to_string()));
+                mapped.push(resp.mapped);
+                if other.is_none() {
+                    other = resp.other.map(|alt| (addr, alt));
+                }
+            }
+            Err(e) => rep.answers.push((server.clone(), e.to_string())),
+        }
+        if mapped.len() >= 3 {
+            break;
+        }
+    }
+    (mapped, other)
+}
+
+/// What one CHANGE-REQUEST test showed.
+#[derive(Debug, PartialEq, Eq)]
+enum Answer {
+    /// An answer from exactly the requested address.
+    Yes,
+    /// No answer before the timeout.
+    No,
+    /// The server cannot do the test: wrong source, or an error response.
+    Unsupported(String),
+    /// A local socket error.
+    Local(String),
+}
+
+/// Sends a CHANGE-REQUEST and checks where the answer came from: the
+/// alternate port, and with `ip` the alternate address too.
+fn ask_change(s: &UdpSocket, server: SocketAddrV4, alt: SocketAddrV4, ip: bool, timeout: Duration) -> Answer {
+    let expect = if ip {
+        alt
+    } else {
+        SocketAddrV4::new(*server.ip(), alt.port())
+    };
+    match probe::udp_exchange(s, server, ChangeRequest { ip, port: true }, timeout) {
+        Ok(r) if r.from == expect => Answer::Yes,
+        Ok(r) => Answer::Unsupported(format!("应答来自 {}，预期 {expect}", r.from)),
+        Err(ProbeError::Timeout) => Answer::No,
+        Err(ProbeError::Decode(e)) => Answer::Unsupported(e.to_string()),
+        Err(e) => Answer::Local(e.to_string()),
+    }
+}
+
+fn filtering(s: &UdpSocket, server: SocketAddrV4, alt: SocketAddrV4, timeout: Duration) -> (&'static str, String) {
+    let verdict = |a: Answer, yes: &'static str| match a {
+        Answer::Yes => Some((yes, String::new())),
+        Answer::No => None,
+        Answer::Unsupported(e) => Some(("unsupported", e)),
+        Answer::Local(e) => Some(("unknown", e)),
+    };
+    if let Some(v) = verdict(ask_change(s, server, alt, true, timeout), "independent") {
+        return v;
+    }
+    verdict(ask_change(s, server, alt, false, timeout), "address").unwrap_or(("address_port", String::new()))
 }
 
 fn summary(rep: &NatReport, answered: usize) -> String {
@@ -307,6 +425,7 @@ fn summary(rep: &NatReport, answered: usize) -> String {
         (_, "independent") => "端点无关过滤",
         (_, "address") => "地址相关过滤",
         (_, "address_port") => "地址和端口相关过滤",
+        (_, "unknown") if !rep.filtering_detail.is_empty() => "本地网络错误，过滤行为未知",
         _ => "服务器不支持 CHANGE-REQUEST，过滤行为未知",
     };
     let kind = match rep.nat_type {
@@ -354,5 +473,107 @@ mod tests {
             summary(&rep, 3),
             "NAT3 端口受限锥形：端点无关映射（可用于穿透）；地址和端口相关过滤"
         );
+    }
+
+    fn v4(a: std::net::SocketAddr) -> SocketAddrV4 {
+        match a {
+            std::net::SocketAddr::V4(v4) => v4,
+            std::net::SocketAddr::V6(_) => unreachable!(),
+        }
+    }
+
+    /// A Binding success for `req`, mapping `from`, naming `alt`.
+    fn stun_answer(req: &[u8], from: SocketAddrV4, alt: Option<SocketAddrV4>) -> Vec<u8> {
+        let mut attrs = vec![0, 0x20, 0, 8, 0, 1];
+        attrs.extend_from_slice(&(from.port() ^ 0x2112).to_be_bytes());
+        attrs.extend_from_slice(&(u32::from(*from.ip()) ^ 0x2112_A442).to_be_bytes());
+        if let Some(alt) = alt {
+            attrs.extend_from_slice(&[0x80, 0x2C, 0, 8, 0, 1]);
+            attrs.extend_from_slice(&alt.port().to_be_bytes());
+            attrs.extend_from_slice(&alt.ip().octets());
+        }
+        let mut resp = vec![0x01, 0x01, 0, u8::try_from(attrs.len()).unwrap()];
+        resp.extend_from_slice(&req[4..20]);
+        resp.extend_from_slice(&attrs);
+        resp
+    }
+
+    fn tcp_stun_server() -> (String, std::thread::JoinHandle<u16>) {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let handle = std::thread::spawn(move || {
+            let (mut s, from) = listener.accept().unwrap();
+            let mut req = [0u8; 20];
+            s.read_exact(&mut req).unwrap();
+            s.write_all(&stun_answer(&req, v4(from), None)).unwrap();
+            from.port()
+        });
+        (addr, handle)
+    }
+
+    #[test]
+    fn tcp_check_from_any_port_keeps_one_port() {
+        let (a, ha) = tcp_stun_server();
+        let (b, hb) = tcp_stun_server();
+        let rep = nat_check(Proto::Tcp, None, 0, &[a, b], Duration::from_secs(2));
+        let ports = [ha.join().unwrap(), hb.join().unwrap()];
+        assert_ne!(rep.local_port, 0);
+        assert_eq!(
+            ports,
+            [rep.local_port, rep.local_port],
+            "both servers saw the same source port"
+        );
+        assert_eq!(rep.mapping, "independent");
+        assert_eq!(rep.filtering, "unknown");
+    }
+
+    /// A UDP server with an alternate port. `honest` answers CHANGE-REQUEST
+    /// from the alternate socket; otherwise from the primary one.
+    fn udp_stun_server(honest: bool) -> String {
+        let primary = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let alt_sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let alt = v4(alt_sock.local_addr().unwrap());
+        let addr = primary.local_addr().unwrap().to_string();
+        primary.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        std::thread::spawn(move || {
+            let mut buf = [0u8; 64];
+            while let Ok((len, from)) = primary.recv_from(&mut buf) {
+                let from = v4(from);
+                let change = len >= 28 && buf[27] & 0x06 != 0;
+                let resp = stun_answer(&buf[..len], from, Some(alt));
+                let sock = if change && honest { &alt_sock } else { &primary };
+                let _ = sock.send_to(&resp, from);
+            }
+        });
+        addr
+    }
+
+    #[test]
+    fn udp_filtering_checks_where_answers_come_from() {
+        let t = Duration::from_millis(300);
+        let honest = nat_check(Proto::Udp, None, 0, &[udp_stun_server(true)], t);
+        assert_eq!(honest.filtering, "independent");
+        let liar = nat_check(Proto::Udp, None, 0, &[udp_stun_server(false)], t);
+        assert_eq!(
+            liar.filtering, "unsupported",
+            "an answer from the primary address proves nothing"
+        );
+        assert!(liar.filtering_detail.contains("预期"), "{}", liar.filtering_detail);
+        assert_eq!(liar.nat_type, 0);
+    }
+
+    #[test]
+    fn one_endpoint_listed_twice_is_asked_once() {
+        let server = udp_stun_server(true);
+        let rep = nat_check(
+            Proto::Udp,
+            None,
+            0,
+            &[server.clone(), server],
+            Duration::from_millis(300),
+        );
+        assert_eq!(rep.answers.len(), 1);
+        assert_eq!(rep.mapping, "unknown", "one endpoint cannot show the mapping behaviour");
     }
 }

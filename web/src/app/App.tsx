@@ -9,7 +9,7 @@ import { Button } from "@cloudflare/kumo/components/button";
 import { Select } from "@cloudflare/kumo/components/select";
 import { Tabs } from "@cloudflare/kumo/components/tabs";
 import { AppProvider, useApp, type TabId } from "./context";
-import { HEADER_VARIANT, headerState } from "../core/format";
+import { HEADER_VARIANT, formatTime, headerState } from "../core/format";
 import type { UiLang, UiMode } from "../core/types";
 import { OverviewPage } from "../pages/OverviewPage";
 import { RulesPage } from "../pages/RulesPage";
@@ -36,8 +36,20 @@ const PAGES: Record<TabId, () => React.JSX.Element | null> = {
 function AppShell() {
   const {
     lang, mode, overlays, tab, setTab, data, enabled, running, status, loadError, loginExpired,
-    savingUi, uiError, changeLang, changeMode, t,
+    savingUi, uiError, changeLang, changeMode, configStale, configConflict, statusLost, statusTime,
+    reload, refreshStatus, confirmDiscard, t,
   } = useApp();
+  const [reloading, setReloading] = useState(false);
+  // Bumped by a reload: the pages mount again, so no editor keeps a draft of the old config.
+  const [epoch, setEpoch] = useState(0);
+  /** Loads the saved config again; unsaved edits are dropped, so it asks first. */
+  const reloadConfig = async () => {
+    if (!confirmDiscard()) return;
+    setReloading(true);
+    const loaded = await reload();
+    setReloading(false);
+    if (loaded) setEpoch((n) => n + 1);
+  };
   // Pages stay mounted once opened, so an unsaved editor survives a tab switch.
   const [visited, setVisited] = useState<Set<TabId>>(() => new Set([tab]));
   if (!visited.has(tab)) setVisited(new Set([...visited, tab]));
@@ -104,19 +116,51 @@ function AppShell() {
               if (next) changeMode(next);
             }}
           />
-          <Button variant="secondary" onClick={() => window.reload_Soft_Center?.()}>
+          <Button
+            variant="secondary"
+            onClick={() => {
+              if (confirmDiscard()) window.reload_Soft_Center?.();
+            }}
+          >
             {t("header.back")}
           </Button>
         </div>
       </header>
 
-      {(loginExpired || loadError || uiError) && (
+      {(loginExpired || loadError || uiError || configStale || configConflict || (statusLost && running)) && (
         <div className="grid gap-2 border-b border-kumo-line px-6 py-3">
           {loginExpired && (
             <Banner variant="error" role="alert" size="sm" title={t("err.login_expired")} />
           )}
           {loadError && !loginExpired && <Banner variant="error" role="alert" size="sm" title={loadError} />}
           {uiError && <Banner variant="error" role="alert" size="sm" title={uiError} />}
+          {/* Saving waits for a fresh copy: a save on an old one would undo other changes. */}
+          {(configStale || configConflict) && !loginExpired && (
+            <Banner
+              variant="alert"
+              size="sm"
+              title={t(configConflict ? "config.conflict" : "config.stale")}
+              description={t(configConflict ? "config.conflictDesc" : "config.staleDesc")}
+              action={
+                <Button size="sm" variant="secondary" loading={reloading} disabled={reloading} onClick={() => void reloadConfig()}>
+                  {t("save.reloadConfig")}
+                </Button>
+              }
+            />
+          )}
+          {statusLost && running && !loginExpired && (
+            <Banner
+              variant="alert"
+              size="sm"
+              title={t("status.lost")}
+              description={statusTime > 0 ? t("status.lostAt", { time: formatTime(Math.floor(statusTime / 1000)) }) : t("status.lostNever")}
+              action={
+                <Button size="sm" variant="secondary" onClick={() => void refreshStatus()}>
+                  {t("common.retry")}
+                </Button>
+              }
+            />
+          )}
         </div>
       )}
 
@@ -137,7 +181,7 @@ function AppShell() {
             if (!visited.has(id)) return null;
             const Page = PAGES[id];
             return (
-              <div key={id} hidden={id !== tab}>
+              <div key={`${id}:${epoch}`} hidden={id !== tab}>
                 <Page />
               </div>
             );

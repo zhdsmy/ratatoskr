@@ -60,6 +60,25 @@ pub fn ensure_dir(path: &Path, mode: u32) -> io::Result<()> {
     fs::set_permissions(path, fs::Permissions::from_mode(mode))
 }
 
+/// Creates a directory shared with other software (`/tmp/upload`) with
+/// `mode` when it is missing. An existing one keeps its owner and mode:
+/// it is only checked to be a directory we can write into.
+///
+/// # Errors
+/// Creation failed, or the existing path is no writable directory.
+pub fn ensure_shared_dir(path: &Path, mode: u32) -> io::Result<()> {
+    match fs::create_dir(path) {
+        Ok(()) => return fs::set_permissions(path, fs::Permissions::from_mode(mode)),
+        Err(e) if e.kind() != io::ErrorKind::AlreadyExists => return Err(e),
+        Err(_) => {}
+    }
+    if !path.is_dir() {
+        return Err(io::Error::new(io::ErrorKind::AlreadyExists, "not a directory"));
+    }
+    use rustix::fs::Access;
+    rustix::fs::access(path, Access::WRITE_OK | Access::EXEC_OK).map_err(io::Error::from)
+}
+
 /// Reads a file that may be missing: `Ok(None)` then.
 ///
 /// # Errors
@@ -98,6 +117,25 @@ mod tests {
                 d.display()
             );
         }
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_shared_dir_keeps_its_mode() {
+        let dir = std::env::temp_dir().join(format!("ratatoskr-fsx-shared-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        ensure_shared_dir(&dir, 0o755).unwrap();
+        assert_eq!(fs::metadata(&dir).unwrap().permissions().mode() & 0o777, 0o755);
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o777)).unwrap();
+        ensure_shared_dir(&dir, 0o755).unwrap();
+        assert_eq!(
+            fs::metadata(&dir).unwrap().permissions().mode() & 0o777,
+            0o777,
+            "an existing shared directory is not chmodded"
+        );
+        let file = dir.join("file");
+        fs::write(&file, b"x").unwrap();
+        assert!(ensure_shared_dir(&file, 0o755).is_err());
         fs::remove_dir_all(&dir).unwrap();
     }
 

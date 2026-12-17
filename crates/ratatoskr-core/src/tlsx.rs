@@ -6,10 +6,10 @@
 //! HTTP/1.0 keeps the server from chunking the reply; each request is its
 //! own connection.
 
-use std::io::{Read, Write};
+use std::io::{self, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use rustls::client::WebPkiServerVerifier;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
@@ -47,7 +47,8 @@ pub enum Error {
     PinMismatch(String),
     /// Some other TLS failure.
     Tls(String),
-    /// The reply is not HTTP.
+    /// The reply is not HTTP, or its framing is broken: conflicting
+    /// lengths, chunked, more or less body than announced, too large.
     BadReply,
 }
 
@@ -70,46 +71,61 @@ pub struct Reply {
     pub body: String,
 }
 
-/// POSTs a form to `http(s)://host:port/path`.
+/// POSTs a form to `http(s)://host:port/path`. `timeout` bounds the whole
+/// request: resolving, connecting to each address in turn, and the reply.
 ///
 /// # Errors
 /// See [`Error`].
 pub fn post_form(to: &Target, path: &str, form: &str, timeout: Duration) -> Result<Reply, Error> {
+    let deadline = Instant::now() + timeout;
     let (host, port) = (to.host.as_str(), to.port);
-    let tcp = connect(host, port, timeout)?;
+    let tcp = connect(host, port, deadline)?;
     let request = format!(
         "POST {path} HTTP/1.0\r\nHost: {host}:{port}\r\nUser-Agent: ratatoskr/{}\r\n\
          Content-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\n\r\n{form}",
         crate::VERSION,
         form.len()
     );
-    let raw = match &to.trust {
-        None => exchange(tcp, request.as_bytes()).map_err(net)?,
+    let got = match &to.trust {
+        None => exchange(tcp, request.as_bytes(), deadline).map_err(net)?,
         Some(t) => {
             let seen = Arc::new(Mutex::new(None));
             let (config, name) = tls_config(host, t, &seen)?;
             let conn = ClientConnection::new(config, name).map_err(|e| Error::Tls(e.to_string()))?;
             let stream = StreamOwned::new(conn, tcp);
-            exchange(stream, request.as_bytes()).map_err(|e| tls_error(&e, t, &seen))?
+            exchange(stream, request.as_bytes(), deadline).map_err(|e| tls_error(&e, t, &seen))?
         }
     };
-    parse(&raw)
+    parse(&got)
 }
 
-fn connect(host: &str, port: u16, timeout: Duration) -> Result<TcpStream, Error> {
-    let addr = (host, port)
+fn left(deadline: Instant) -> Result<Duration, Error> {
+    let d = deadline.saturating_duration_since(Instant::now());
+    if d.is_zero() {
+        Err(Error::Net("timeout", "超时".into()))
+    } else {
+        Ok(d)
+    }
+}
+
+/// Connects to the first address that answers, all within `deadline`.
+fn connect(host: &str, port: u16, deadline: Instant) -> Result<TcpStream, Error> {
+    let addrs: Vec<_> = (host, port)
         .to_socket_addrs()
         .map_err(|e| Error::Net("dns", format!("解析 {host}：{e}")))?
-        .next()
-        .ok_or_else(|| Error::Net("dns", format!("解析 {host}：没有地址")))?;
-    let tcp = TcpStream::connect_timeout(&addr, timeout).map_err(net)?;
-    tcp.set_read_timeout(Some(timeout)).map_err(net)?;
-    tcp.set_write_timeout(Some(timeout)).map_err(net)?;
-    Ok(tcp)
+        .collect();
+    let mut last = Error::Net("dns", format!("解析 {host}：没有地址"));
+    for addr in addrs {
+        match TcpStream::connect_timeout(&addr, left(deadline)?) {
+            Ok(tcp) => return Ok(tcp),
+            Err(e) => last = net(e),
+        }
+    }
+    Err(last)
 }
 
-fn net(e: std::io::Error) -> Error {
-    use std::io::ErrorKind as K;
+fn net(e: io::Error) -> Error {
+    use io::ErrorKind as K;
     let code = match e.kind() {
         K::ConnectionRefused => "refused",
         K::TimedOut | K::WouldBlock => "timeout",
@@ -118,41 +134,101 @@ fn net(e: std::io::Error) -> Error {
     Error::Net(code, e.to_string())
 }
 
-fn exchange(mut stream: impl Read + Write, request: &[u8]) -> std::io::Result<Vec<u8>> {
+/// A stream over a TCP socket whose timeouts we set per read.
+trait OverTcp: Read + Write {
+    fn tcp(&self) -> &TcpStream;
+}
+
+impl OverTcp for TcpStream {
+    fn tcp(&self) -> &TcpStream {
+        self
+    }
+}
+
+impl OverTcp for StreamOwned<ClientConnection, TcpStream> {
+    fn tcp(&self) -> &TcpStream {
+        &self.sock
+    }
+}
+
+/// What came back, and whether the stream ended cleanly (TCP FIN, or TLS
+/// `close_notify`) rather than by a TLS connection cut without one.
+#[derive(Debug, Default)]
+struct Got {
+    raw: Vec<u8>,
+    clean_end: bool,
+}
+
+fn exchange(mut stream: impl OverTcp, request: &[u8], deadline: Instant) -> io::Result<Got> {
+    let timeout = |s: &dyn OverTcp| -> io::Result<()> {
+        let d = left(deadline).map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "超时"))?;
+        s.tcp().set_read_timeout(Some(d))?;
+        s.tcp().set_write_timeout(Some(d))
+    };
+    timeout(&stream)?;
     stream.write_all(request)?;
     stream.flush()?;
-    let mut out = Vec::new();
+    let mut got = Got::default();
     let mut buf = [0u8; 8192];
     loop {
+        timeout(&stream)?;
         match stream.read(&mut buf) {
-            Ok(0) => break,
+            Ok(0) => {
+                got.clean_end = true;
+                break;
+            }
             Ok(n) => {
-                out.extend_from_slice(&buf[..n]);
-                if out.len() > REPLY_LIMIT {
-                    break;
+                got.raw.extend_from_slice(&buf[..n]);
+                if got.raw.len() > REPLY_LIMIT {
+                    return Err(io::Error::new(io::ErrorKind::InvalidData, "回复过大"));
                 }
             }
-            // Servers often close without TLS close_notify.
-            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof && !out.is_empty() => break,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            // Servers often close without TLS close_notify: `parse` then
+            // accepts the reply only when a length proves it complete.
+            Err(e) if e.kind() == io::ErrorKind::UnexpectedEof && !got.raw.is_empty() => break,
             Err(e) => return Err(e),
         }
     }
-    Ok(out)
+    Ok(got)
 }
 
-fn parse(raw: &[u8]) -> Result<Reply, Error> {
+fn parse(got: &Got) -> Result<Reply, Error> {
+    let raw = &got.raw;
     let split = raw.windows(4).position(|w| w == b"\r\n\r\n").ok_or(Error::BadReply)?;
     let head = std::str::from_utf8(&raw[..split]).map_err(|_| Error::BadReply)?;
-    let status = head
-        .lines()
+    let mut lines = head.split("\r\n");
+    let status = lines
         .next()
         .filter(|l| l.starts_with("HTTP/"))
         .and_then(|l| l.split_whitespace().nth(1))
         .and_then(|s| s.parse().ok())
         .ok_or(Error::BadReply)?;
+    let mut length: Option<usize> = None;
+    for line in lines {
+        let (name, value) = line.split_once(':').ok_or(Error::BadReply)?;
+        let name = name.trim();
+        if name.eq_ignore_ascii_case("transfer-encoding") {
+            return Err(Error::BadReply);
+        }
+        if name.eq_ignore_ascii_case("content-length") {
+            let n: usize = value.trim().parse().map_err(|_| Error::BadReply)?;
+            if length.is_some_and(|l| l != n) {
+                return Err(Error::BadReply);
+            }
+            length = Some(n);
+        }
+    }
+    let body = &raw[split + 4..];
+    match length {
+        Some(n) if body.len() != n => return Err(Error::BadReply),
+        // Without a length only a clean end shows the body is whole.
+        None if !got.clean_end => return Err(Error::BadReply),
+        _ => {}
+    }
     Ok(Reply {
         status,
-        body: String::from_utf8_lossy(&raw[split + 4..]).into_owned(),
+        body: String::from_utf8_lossy(body).into_owned(),
     })
 }
 
@@ -322,11 +398,113 @@ mod tests {
         assert_eq!(der(&[0x30, 0x80]), None);
     }
 
+    fn got(raw: &[u8], clean_end: bool) -> Got {
+        Got {
+            raw: raw.to_vec(),
+            clean_end,
+        }
+    }
+
     #[test]
     fn parses_http_reply() {
-        let r = parse(b"HTTP/1.1 200 OK\r\nContent-Type: x\r\n\r\n{\"a\":1}").unwrap();
+        let r = parse(&got(b"HTTP/1.1 200 OK\r\nContent-Type: x\r\n\r\n{\"a\":1}", true)).unwrap();
         assert_eq!((r.status, r.body.as_str()), (200, "{\"a\":1}"));
-        assert_eq!(parse(b"garbage").unwrap_err(), Error::BadReply);
+        assert_eq!(parse(&got(b"garbage", true)).unwrap_err(), Error::BadReply);
+        let r = parse(&got(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok", false)).unwrap();
+        assert_eq!(r.body, "ok", "a length proves the body whole without close_notify");
+    }
+
+    #[test]
+    fn broken_framing_is_rejected() {
+        let bad: [(&[u8], bool); 6] = [
+            (b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nok", true),
+            (b"HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\nok", true),
+            (
+                b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nContent-Length: 3\r\n\r\nok",
+                true,
+            ),
+            (
+                b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nok\r\n0\r\n\r\n",
+                true,
+            ),
+            (b"HTTP/1.1 200 OK\r\nContent-Length: x\r\n\r\nok", true),
+            // No length and the TLS connection was cut: maybe truncated.
+            (b"HTTP/1.1 200 OK\r\n\r\n{\"a\":", false),
+        ];
+        for (raw, clean) in bad {
+            assert_eq!(
+                parse(&got(raw, clean)).unwrap_err(),
+                Error::BadReply,
+                "{}",
+                String::from_utf8_lossy(raw)
+            );
+        }
+        let same = got(
+            b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\ncontent-length: 2\r\n\r\nok",
+            true,
+        );
+        assert!(parse(&same).is_ok(), "a repeated equal length is fine");
+    }
+
+    #[test]
+    fn a_reply_over_the_limit_is_an_error() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 4096];
+            let _ = s.read(&mut buf);
+            let _ = s.write_all(b"HTTP/1.0 200 OK\r\n\r\n");
+            let _ = s.write_all(&vec![b'x'; REPLY_LIMIT + 10]);
+        });
+        let to = Target {
+            host: "127.0.0.1".into(),
+            port,
+            trust: None,
+        };
+        let e = post_form(&to, "/", "", Duration::from_secs(2)).unwrap_err();
+        assert!(matches!(e, Error::Net(_, _)), "{e:?}");
+    }
+
+    #[test]
+    fn a_slow_server_cannot_stretch_the_deadline() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 4096];
+            let _ = s.read(&mut buf);
+            for _ in 0..40 {
+                if s.write_all(b"X").is_err() {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        });
+        let to = Target {
+            host: "127.0.0.1".into(),
+            port,
+            trust: None,
+        };
+        let start = Instant::now();
+        let e = post_form(&to, "/", "", Duration::from_millis(400)).unwrap_err();
+        assert!(matches!(e, Error::Net("timeout", _)), "{e:?}");
+        assert!(start.elapsed() < Duration::from_millis(1500));
+    }
+
+    #[test]
+    fn every_resolved_address_is_tried() {
+        // `localhost` may resolve to ::1 first; the listener is on IPv4.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 4096];
+            let _ = s.read(&mut buf);
+            let _ = s.write_all(b"HTTP/1.0 200 OK\r\nContent-Length: 2\r\n\r\nok");
+        });
+        let tcp = connect("localhost", port, Instant::now() + Duration::from_secs(2));
+        assert!(tcp.is_ok(), "{tcp:?}");
     }
 
     #[test]

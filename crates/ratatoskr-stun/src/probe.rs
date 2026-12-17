@@ -72,23 +72,32 @@ pub fn transaction_id() -> io::Result<TransactionId> {
     Ok(id)
 }
 
+/// A UDP Binding response and the address it came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UdpReply {
+    pub resp: BindingResponse,
+    pub from: SocketAddrV4,
+}
+
 /// One Binding over an existing UDP socket. Retransmits with a doubling RTO
-/// until `timeout`. Responses are matched by transaction ID only, so a
-/// CHANGE-REQUEST answer from the alternate address counts.
+/// until `timeout`. A plain request only accepts an answer from `server`.
+/// A CHANGE-REQUEST answer comes from the alternate address, so any source
+/// counts and the caller checks [`UdpReply::from`].
 ///
 /// # Errors
 /// I/O, timeout, or an error response.
-pub fn udp_binding(
+pub fn udp_exchange(
     sock: &UdpSocket,
     server: SocketAddrV4,
     change: ChangeRequest,
     timeout: Duration,
-) -> Result<BindingResponse, ProbeError> {
+) -> Result<UdpReply, ProbeError> {
     let id = transaction_id()?;
     let request = codec::binding_request(&id, change);
     let deadline = Instant::now() + timeout;
     let mut rto = UDP_RTO.min(timeout);
     let mut buf = [0u8; codec::MAX_MESSAGE];
+    let any_source = change.ip || change.port;
     loop {
         sock.send_to(&request, server)?;
         let resend_at = (Instant::now() + rto).min(deadline);
@@ -98,15 +107,19 @@ pub fn udp_binding(
                 break;
             }
             sock.set_read_timeout(Some(resend_at - now))?;
-            let len = match sock.recv_from(&mut buf) {
-                Ok((len, _from)) => len,
+            let (len, from) = match sock.recv_from(&mut buf) {
+                Ok((len, std::net::SocketAddr::V4(from))) => (len, from),
+                Ok(_) => continue,
                 Err(e) if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut) => break,
                 // ICMP unreachable from an earlier send shows up here on Linux.
                 Err(e) if e.kind() == io::ErrorKind::ConnectionRefused => continue,
                 Err(e) => return Err(e.into()),
             };
+            if !any_source && from != server {
+                continue;
+            }
             match codec::decode_response(&buf[..len], &id) {
-                Ok(resp) => return Ok(resp),
+                Ok(resp) => return Ok(UdpReply { resp, from }),
                 Err(DecodeError::Unrelated | DecodeError::NotStun | DecodeError::Short) => {}
                 Err(e) => return Err(ProbeError::Decode(e)),
             }
@@ -116,6 +129,19 @@ pub fn udp_binding(
         }
         rto = rto.saturating_mul(2);
     }
+}
+
+/// [`udp_exchange`] without the source address.
+///
+/// # Errors
+/// See [`udp_exchange`].
+pub fn udp_binding(
+    sock: &UdpSocket,
+    server: SocketAddrV4,
+    change: ChangeRequest,
+    timeout: Duration,
+) -> Result<BindingResponse, ProbeError> {
+    udp_exchange(sock, server, change, timeout).map(|r| r.resp)
 }
 
 /// One Binding over a new TCP connection from the session port.
@@ -174,6 +200,11 @@ pub struct Round {
     /// Servers that reported `mapped`.
     pub agreeing: Vec<String>,
     pub attempts: Vec<Attempt>,
+    /// The deadline passed or a stop came before the round ended.
+    pub cut: bool,
+    /// Distinct endpoints the servers resolved to and were asked: fewer
+    /// than `need` can never agree.
+    pub endpoints: usize,
 }
 
 impl Round {
@@ -194,11 +225,38 @@ impl Round {
 
 /// Where a probe round sends its requests.
 pub trait Prober {
-    /// One Binding to `server`.
+    /// One Binding to `server`, given up at `deadline` at the latest.
     ///
     /// # Errors
     /// Any failure of that one probe.
-    fn binding(&mut self, server: SocketAddrV4) -> Result<SocketAddrV4, ProbeError>;
+    fn binding(&mut self, server: SocketAddrV4, deadline: Instant) -> Result<SocketAddrV4, ProbeError>;
+}
+
+/// The probe timeout, cut to what is left before `deadline`.
+fn within(timeout: Duration, deadline: Instant) -> Result<Duration, ProbeError> {
+    Ok(timeout.min(remaining(deadline)?))
+}
+
+/// Limits of one round: an absolute deadline, and a check run between
+/// servers that ends the round early (a stop request).
+pub struct Budget<'a> {
+    pub deadline: Instant,
+    pub halt: &'a dyn Fn() -> bool,
+}
+
+impl Budget<'_> {
+    /// No early stop.
+    #[must_use]
+    pub fn until(deadline: Instant) -> Budget<'static> {
+        Budget {
+            deadline,
+            halt: &|| false,
+        }
+    }
+
+    fn over(&self) -> bool {
+        Instant::now() >= self.deadline || (self.halt)()
+    }
 }
 
 /// TCP probes from the session port.
@@ -208,8 +266,8 @@ pub struct TcpProber<'a> {
 }
 
 impl Prober for TcpProber<'_> {
-    fn binding(&mut self, server: SocketAddrV4) -> Result<SocketAddrV4, ProbeError> {
-        tcp_binding(self.bind, server, self.timeout).map(|r| r.mapped)
+    fn binding(&mut self, server: SocketAddrV4, deadline: Instant) -> Result<SocketAddrV4, ProbeError> {
+        tcp_binding(self.bind, server, within(self.timeout, deadline)?).map(|r| r.mapped)
     }
 }
 
@@ -220,8 +278,14 @@ pub struct UdpProber<'a> {
 }
 
 impl Prober for UdpProber<'_> {
-    fn binding(&mut self, server: SocketAddrV4) -> Result<SocketAddrV4, ProbeError> {
-        udp_binding(self.sock, server, ChangeRequest::default(), self.timeout).map(|r| r.mapped)
+    fn binding(&mut self, server: SocketAddrV4, deadline: Instant) -> Result<SocketAddrV4, ProbeError> {
+        udp_binding(
+            self.sock,
+            server,
+            ChangeRequest::default(),
+            within(self.timeout, deadline)?,
+        )
+        .map(|r| r.mapped)
     }
 }
 
@@ -229,17 +293,28 @@ impl Prober for UdpProber<'_> {
 /// `need + 2` answers, so one bad server cannot block agreement but a NAT
 /// that maps per destination stops the round early. Each endpoint is asked
 /// once: a server listed twice, or two names for one address, is one vote.
-pub fn round(prober: &mut dyn Prober, servers: &[String], need: usize) -> Round {
+/// The round ends at `budget`'s deadline or when its halt check says so;
+/// [`Round::cut`] tells.
+pub fn round(prober: &mut dyn Prober, servers: &[String], need: usize, budget: &Budget<'_>) -> Round {
     let need = need.max(1);
     let mut attempts: Vec<Attempt> = Vec::new();
     let mut asked: Vec<SocketAddrV4> = Vec::new();
     let mut answers = 0;
     for server in servers {
+        if budget.over() {
+            return Round {
+                mapped: None,
+                agreeing: Vec::new(),
+                attempts,
+                cut: true,
+                endpoints: asked.len(),
+            };
+        }
         let result = match net::resolve(server, DEFAULT_PORT) {
             Ok(addr) if asked.contains(&addr) => continue,
             Ok(addr) => {
                 asked.push(addr);
-                prober.binding(addr)
+                prober.binding(addr, budget.deadline)
             }
             Err(e) => Err(ProbeError::Resolve(e)),
         };
@@ -260,6 +335,8 @@ pub fn round(prober: &mut dyn Prober, servers: &[String], need: usize) -> Round 
                 mapped: Some(mapped),
                 agreeing,
                 attempts,
+                cut: false,
+                endpoints: asked.len(),
             };
         }
         if answers >= need + 2 {
@@ -270,6 +347,8 @@ pub fn round(prober: &mut dyn Prober, servers: &[String], need: usize) -> Round 
         mapped: None,
         agreeing: Vec::new(),
         attempts,
+        cut: false,
+        endpoints: asked.len(),
     }
 }
 
@@ -277,6 +356,7 @@ fn agreed(attempts: &[Attempt], need: usize) -> Option<SocketAddrV4> {
     let ok: Vec<SocketAddrV4> = attempts
         .iter()
         .filter_map(|a| a.result.as_ref().ok().copied())
+        .filter(|m| codec::usable(*m))
         .collect();
     ok.iter()
         .copied()
@@ -292,10 +372,19 @@ mod tests {
     struct Fake(HashMap<SocketAddrV4, Option<SocketAddrV4>>, Vec<SocketAddrV4>);
 
     impl Prober for Fake {
-        fn binding(&mut self, server: SocketAddrV4) -> Result<SocketAddrV4, ProbeError> {
+        fn binding(&mut self, server: SocketAddrV4, _: Instant) -> Result<SocketAddrV4, ProbeError> {
             self.1.push(server);
             self.0.get(&server).copied().flatten().ok_or(ProbeError::Timeout)
         }
+    }
+
+    fn round(p: &mut dyn Prober, servers: &[String], need: usize) -> Round {
+        super::round(
+            p,
+            servers,
+            need,
+            &Budget::until(Instant::now() + Duration::from_secs(60)),
+        )
     }
 
     fn sa(last: u8, port: u16) -> SocketAddrV4 {
@@ -343,17 +432,83 @@ mod tests {
         let fake = HashMap::from([(sa(2, 3478), Some(mapped)), (sa(3, 3478), Some(mapped))]);
         let mut p = Fake(fake, Vec::new());
         // Listed twice, and once more without the default port.
-        let same: Vec<String> = ["192.0.2.2:3478", "192.0.2.2:3478", "192.0.2.2"]
+        let same: Vec<String> = ["192.0.2.2:3478", "192.0.2.2:3478", "192.0.2.2", "192.0.2.2:03478"]
             .map(String::from)
             .to_vec();
         let r = round(&mut p, &same, 2);
         assert_eq!(r.mapped, None, "one server cannot agree with itself");
         assert_eq!(p.1, [sa(2, 3478)], "asked once");
+        assert_eq!(r.endpoints, 1, "fewer endpoints than need");
         let mut two = same;
         two.push("192.0.2.3".into());
         let r = round(&mut p, &two, 2);
         assert_eq!(r.mapped, Some(mapped));
         assert_eq!(r.agreeing, ["192.0.2.2:3478", "192.0.2.3"]);
+        assert_eq!(r.endpoints, 2);
+    }
+
+    #[test]
+    fn a_round_stops_at_its_deadline_and_on_halt() {
+        let fake = HashMap::from([(sa(1, 3478), None), (sa(2, 3478), None)]);
+        let mut p = Fake(fake, Vec::new());
+        let past = Budget::until(Instant::now());
+        let r = super::round(&mut p, &list(3), 2, &past);
+        assert!(r.cut);
+        assert!(p.1.is_empty(), "nothing asked after the deadline");
+        let asked = std::cell::Cell::new(0);
+        let halt = || {
+            asked.set(asked.get() + 1);
+            asked.get() > 1
+        };
+        let budget = Budget {
+            deadline: Instant::now() + Duration::from_secs(60),
+            halt: &halt,
+        };
+        let r = super::round(&mut p, &list(3), 2, &budget);
+        assert!(r.cut);
+        assert_eq!(p.1.len(), 1, "a stop between servers ends the round");
+    }
+
+    #[test]
+    fn unusable_mappings_do_not_vote() {
+        let zero = sa(200, 0);
+        let fake = HashMap::from([(sa(1, 3478), Some(zero)), (sa(2, 3478), Some(zero))]);
+        let r = round(&mut Fake(fake, Vec::new()), &list(2), 2);
+        assert_eq!(r.mapped, None);
+    }
+
+    #[test]
+    fn a_plain_answer_from_another_source_is_ignored() {
+        let server = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let other = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let server_addr = v4(server.local_addr().unwrap());
+        let handle = std::thread::spawn(move || {
+            let mut buf = [0u8; 64];
+            let (_, from) = server.recv_from(&mut buf).unwrap();
+            let from = v4(from);
+            // Same transaction, wrong source: an off-path answer.
+            other.send_to(&answer(&buf, from), from).unwrap();
+        });
+        let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let r = udp_exchange(&sock, server_addr, ChangeRequest::default(), Duration::from_millis(300));
+        handle.join().unwrap();
+        assert!(matches!(r, Err(ProbeError::Timeout)), "{r:?}");
+    }
+
+    fn v4(a: std::net::SocketAddr) -> SocketAddrV4 {
+        match a {
+            std::net::SocketAddr::V4(v4) => v4,
+            std::net::SocketAddr::V6(_) => unreachable!(),
+        }
+    }
+
+    fn answer(req: &[u8], from: SocketAddrV4) -> Vec<u8> {
+        let mut resp = vec![0x01, 0x01, 0, 12];
+        resp.extend_from_slice(&req[4..20]);
+        resp.extend_from_slice(&[0, 0x20, 0, 8, 0, 1]);
+        resp.extend_from_slice(&(from.port() ^ 0x2112).to_be_bytes());
+        resp.extend_from_slice(&(u32::from(*from.ip()) ^ codec::MAGIC_COOKIE).to_be_bytes());
+        resp
     }
 
     #[test]
@@ -425,7 +580,9 @@ mod tests {
             bind: &bind,
             timeout: Duration::from_secs(3),
         };
-        let mapped = prober.binding(server_addr).unwrap();
+        let mapped = prober
+            .binding(server_addr, Instant::now() + Duration::from_secs(3))
+            .unwrap();
         let from = handle.join().unwrap();
         assert_eq!(mapped, from);
     }

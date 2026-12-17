@@ -21,7 +21,8 @@ fi
 
 if [ "${RATATOSKR_SKIP_PACKAGE:-0}" != "1" ] && [ -f web/package.json ]; then
 	log "package and BusyBox install test"
-	./packaging/build.sh --bin target/aarch64-unknown-linux-musl/release/ratatoskrctl --web-dist web/dist --out dist
+	. "${ROOT}/scripts/target-dir.sh"
+	./packaging/build.sh --bin "${RATATOSKRCTL}" --web-dist web/dist --out dist
 	./tests/install/run.sh
 fi
 

@@ -1,5 +1,7 @@
-// Editor for one rule: fields, flow, events. Saving submits the whole
-// config with this rule replaced (ui-rpc.md `save`).
+// Editor for one rule, organised by what the user wants to do: basics and
+// forwarding, what runs after the address changes, notifications, advanced
+// network settings. Saving submits the whole config with this rule replaced
+// (ui-rpc.md `save`). Run history lives in the rule list's run record.
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { ArrowDownIcon } from "@phosphor-icons/react/dist/csr/ArrowDown";
 import { ArrowLeftIcon } from "@phosphor-icons/react/dist/csr/ArrowLeft";
@@ -10,11 +12,11 @@ import { Button } from "@cloudflare/kumo/components/button";
 import { Checkbox } from "@cloudflare/kumo/components/checkbox";
 import { Popover } from "@cloudflare/kumo/components/popover";
 import { Switch } from "@cloudflare/kumo/components/switch";
-import { useApp } from "../../app/context";
+import { useApp, type SaveOutcome } from "../../app/context";
+import { RpcError } from "../../core/rpc";
 import { ConfirmDialog } from "../../components/ConfirmDialog";
-import { EventItem, RestartHint, StatusBadge } from "../../components/Bits";
+import { RestartHint, StatusBadge, StepReason } from "../../components/Bits";
 import { CHECKBOX_RING } from "../../components/checkbox";
-import { FlowDiagram, stepLabel } from "../../components/FlowDiagram";
 import {
   Field,
   IssueList,
@@ -23,11 +25,13 @@ import {
   SelectField,
   SwitchRow,
   TextField,
+  useErrorFocus,
   useIssueTexts,
 } from "../../components/Fields";
 import { SectionCard } from "../../components/SectionCard";
 import {
   appStage,
+  carryKeys,
   channelNames,
   clearList,
   differs,
@@ -35,54 +39,105 @@ import {
   issuesUnder,
   moveStep,
   newStep,
+  receivers,
   slugify,
+  stepLabel,
   stepSecrets,
+  stripMeta,
   uniqueId,
+  unmarkedWebhook,
 } from "../../core/config";
-import { translateOr } from "../../i18n";
-import {
-  STAGES,
-  type AlertMode,
-  type Alerts,
-  type DnatMode,
-  type EventRecord,
-  type Issue,
-  type Proto,
-  type Rule,
-  type Step,
-  type StepResult,
-} from "../../core/types";
-import { STEP_FIELDS, StepEditor } from "./StepEditor";
+import { hasKey, translateOr, type MessageKey } from "../../i18n";
+import type { AlertMode, Alerts, DnatMode, Issue, Proto, Rule, Step, StepResult, TestRefused } from "../../core/types";
+import { isCustom, STEP_FIELDS, StepEditor, usePolicySummary } from "./StepEditor";
 
 const RULE_FIELDS =
-  /^(id|name|note|local_port|interface|stun_servers(\.\d+)?|keepalive_hosts(\.\d+)?|keepalive_interval|probe_interval|timeout|retry_interval|dnat\.(mode|host|port)|alerts\.(mode|channels(\.\d+)?))$/;
-const ADVANCED_FIELDS = /^(id|keepalive_interval|probe_interval|timeout|retry_interval)$/;
+  /^(id|name|note|local_port|interface|stun_servers(\.\d+)?|keepalive_interval|probe_interval|timeout|retry_interval|dnat\.(mode|host|port)|alerts\.(mode|channels(\.\d+)?))$/;
+const ADVANCED_FIELDS =
+  /^(id|interface|stun_servers(\.\d+)?|keepalive_hosts(\.\d+)?|keepalive_interval|probe_interval|timeout|retry_interval)$/;
 
-/** Does the rule editor show this issue (path relative to `rules.<i>`)? */
-export function ruleClaims(rest: string): boolean {
-  if (RULE_FIELDS.test(rest)) return true;
-  const m = /^steps\.\d+\.(.+)$/.exec(rest);
-  return m !== null && STEP_FIELDS.test(m[1]);
+/**
+ * Does the rule editor show this issue (path relative to `rules.<i>`)? Only
+ * fields it renders for `rule` count; the rest is listed by the save button.
+ */
+export function ruleClaims(rest: string, rule: Rule): boolean {
+  if (RULE_FIELDS.test(rest)) {
+    if (rest === "dnat.host" && rule.dnat.mode === "none") return false;
+    if (rest === "dnat.port" && rule.dnat.mode !== "fixed") return false;
+    if (rest.startsWith("alerts.channels") && rule.alerts.mode !== "custom") return false;
+    return true;
+  }
+  if (/^keepalive_hosts(\.\d+)?$/.test(rest)) return rule.proto === "tcp";
+  const m = /^steps\.(\d+)\.(.+)$/.exec(rest);
+  if (!m) return false;
+  const step = rule.steps[Number(m[1])];
+  // A step awaiting review shows only its content until confirmed.
+  return step !== undefined && !step.review && STEP_FIELDS.test(m[2]);
 }
 
-type Confirm = { kind: "saveTest"; stepId: string; anchor: HTMLElement } | null;
-type Test = { running: boolean; result?: StepResult; error?: string };
+/** Steps that write to another system; testing one runs it for real. */
+const WRITES = new Set(["http", "gist", "ssh", "script", "app"]);
 
-export function RuleEditor({ initial, onClose }: { initial: Rule; onClose: () => void }) {
-  const { config, status, savedSecrets, saveConfig, call, notify, t, tError } = useApp();
+/** Longest wait for `test_step`: the daemon gives up after 900 s. */
+const TEST_WAIT_MS = 960_000;
+// `config_stale`: the daemon has the confirmed file but not loaded yet. Ask again, without a new confirmation.
+const STALE_RETRY_MS = 2_000;
+const STALE_RETRIES = 3;
+
+/** A test result belongs to one request and to the step as it was saved then, in that config version. */
+type Test = { seq: number; snapshot: string; running: boolean; result?: StepResult; error?: string };
+/**
+ * A test waiting for the user's word. `version` is the config shown when it
+ * opened: the test runs only on that version. `warn` names webhook channels
+ * that cannot tell a test from a real notice.
+ */
+type Confirm = { stepKey: string; anchor: HTMLElement; save: boolean; write: boolean; version: string; warn: string } | null;
+
+export function RuleEditor({
+  initial,
+  initialIssues,
+  onClose,
+  onRenamed,
+  onShowRecord,
+}: {
+  initial: Rule;
+  initialIssues?: Issue[];
+  onClose: () => void;
+  /** A save changed the rule's ID. */
+  onRenamed: (from: string, to: string) => void;
+  /** Leave the editor for the rule's run record. */
+  onShowRecord: (id: string) => void;
+}) {
+  const {
+    config, data, status, running, statusLive, lang, savedSecrets, configStale, configConflict, saveConfig, waitMapped,
+    reload, call, setDirty, confirmDiscard, refusedTest, notify, t, tError,
+  } = useApp();
+  const [box, focusError] = useErrorFocus();
   const [draft, setDraft] = useState<Rule>(initial);
+  const draftRef = useRef(draft);
+  draftRef.current = draft;
   const [idTouched, setIdTouched] = useState(initial.$orig !== undefined);
   const [clear, setClear] = useState<Set<string>>(() => new Set());
-  const [issues, setIssues] = useState<Issue[]>([]);
+  const [issues, setIssues] = useState<Issue[]>(initialIssues ?? []);
   const [saving, setSaving] = useState(false);
-  const [open, setOpen] = useState<Set<string>>(() => new Set());
+  const [conflict, setConflict] = useState(false);
+  const [open, setOpen] = useState<Set<string>>(() => {
+    // Issues handed over (a failed toggle) open their steps.
+    const keys = new Set<string>();
+    for (const i of initialIssues ?? []) {
+      const m = /^rules\.\d+\.steps\.(\d+)\./.exec(i.path);
+      const key = m ? initial.steps[Number(m[1])]?.$key : undefined;
+      if (key) keys.add(key);
+    }
+    return keys;
+  });
   const [customServers, setCustomServers] = useState(initial.stun_servers.length > 0);
   const [customHosts, setCustomHosts] = useState(initial.keepalive_hosts.length > 0);
   const [advanced, setAdvanced] = useState(false);
   const [tests, setTests] = useState<Record<string, Test>>({});
+  const testSeq = useRef(0);
   const [confirm, setConfirm] = useState<Confirm>(null);
-  const [resyncId, setResyncId] = useState<string | null>(null);
-  const flowRef = useRef<HTMLDivElement>(null);
+  const [adoptId, setAdoptId] = useState<string | null>(null);
 
   // The saved copy of this rule, matched by its loaded ID.
   const savedIndex = config?.rules.findIndex((r) => draft.$orig !== undefined && r.id === draft.$orig) ?? -1;
@@ -91,23 +146,29 @@ export function RuleEditor({ initial, onClose }: { initial: Rule; onClose: () =>
   const dirty = saved === null || differs(draft, saved) || clear.size > 0;
   const live = saved ? (status?.rules.find((r) => r.id === saved.id) ?? null) : null;
 
-  // After a save, continue with the reloaded copy (fresh `$orig` and secret list).
   useEffect(() => {
-    if (!resyncId || !config) return;
-    const fresh = config.rules.find((r) => r.id === resyncId);
+    setDirty("rule-editor", dirty);
+  }, [dirty, setDirty]);
+  useEffect(() => () => setDirty("rule-editor", false), [setDirty]);
+
+  // After a save, continue with the reloaded copy (fresh `$orig` and secret
+  // list), keeping this editor's row keys so open steps stay open.
+  useEffect(() => {
+    if (!adoptId || !config) return;
+    const fresh = config.rules.find((r) => r.id === adoptId);
     if (fresh) {
-      setDraft(fresh);
+      setDraft((d) => ({ ...fresh, $key: d.$key, steps: carryKeys(fresh.steps, d.steps) }));
       setIdTouched(true);
       setClear(new Set());
       setIssues([]);
     }
-    setResyncId(null);
-  }, [config, resyncId]);
+    setAdoptId(null);
+  }, [config, adoptId]);
 
   const map = useMemo(() => issuesUnder(issues, `rules.${index}`), [issues, index]);
   const otherIssues = issues.filter((i) => {
     const head = `rules.${index}.`;
-    return !(i.path.startsWith(head) && ruleClaims(i.path.slice(head.length)));
+    return !(i.path.startsWith(head) && ruleClaims(i.path.slice(head.length), draft));
   });
   const err = (field: string) => fieldIssues(map, field);
 
@@ -120,13 +181,6 @@ export function RuleEditor({ initial, onClose }: { initial: Rule; onClose: () =>
       else next.delete(key);
       return next;
     });
-  // A node of the diagram opens its step and brings it into view.
-  const openStep = (key: string) => {
-    toggle(key, true);
-    requestAnimationFrame(() =>
-      flowRef.current?.querySelector(`[data-step="${CSS.escape(key)}"]`)?.scrollIntoView({ block: "nearest" }),
-    );
-  };
   const addClear = (path: string) => setClear((c) => new Set([...c, path]));
   const undoClear = (path: string) =>
     setClear((c) => {
@@ -135,18 +189,29 @@ export function RuleEditor({ initial, onClose }: { initial: Rule; onClose: () =>
       return next;
     });
 
-  async function save(): Promise<boolean> {
-    if (!config) return false;
+  function leave(then: () => void) {
+    if (dirty && !confirmDiscard(["rule-editor"])) return;
+    setDirty("rule-editor", false);
+    then();
+  }
+
+  async function save(): Promise<SaveOutcome> {
+    if (!config) return null;
     setSaving(true);
+    setConflict(false);
+    const before = saved?.id ?? null;
     try {
       const rules = [...config.rules];
       if (savedIndex >= 0) rules[savedIndex] = draft;
       else rules.push(draft);
-      const out = await saveConfig({ ...config, rules }, clearList(clear, savedSecrets));
-      if (!out) return false;
+      const out = await saveConfig({ ...config, rules }, clearList(clear, savedSecrets), config);
+      if (!out) return null;
       if (!out.saved) {
+        if (out.reason === "conflict") setConflict(true);
+        if (out.reason) return out;
         setIssues(out.issues);
-        // Open every step that has an issue.
+        // Open every step that has an issue (the advanced section opens by
+        // itself), then focus the first invalid field.
         const bad = new Set(open);
         for (const i of out.issues) {
           const m = new RegExp(`^rules\\.${index}\\.steps\\.(\\d+)\\.`).exec(i.path);
@@ -154,27 +219,82 @@ export function RuleEditor({ initial, onClose }: { initial: Rule; onClose: () =>
           if (a?.$key) bad.add(a.$key);
         }
         setOpen(bad);
+        focusError();
         notify({ title: t("save.failed", { n: out.issues.length }), variant: "error" });
-        return false;
+        return out;
       }
-      setResyncId(draft.id);
-      return true;
+      if (before !== null && before !== draft.id) onRenamed(before, draft.id);
+      // The read-back failed: keep the draft; the page asks for a reload.
+      if (out.loaded) setAdoptId(draft.id);
+      return out;
     } finally {
       setSaving(false);
     }
   }
 
-  async function runTest(stepId: string, timeout: number) {
-    setTests((s) => ({ ...s, [stepId]: { running: true } }));
+  /** The test identity of `step` in config `version`: a new version (even a secret-only save) drops old results. */
+  const snapOf = (step: Step, version = data?.config_version ?? "") => `${version}|${JSON.stringify(stripMeta(step))}`;
+
+  /** Runs saved `step` once, only on config `version` (the one the user confirmed or a save just wrote). */
+  async function runTest(step: Step, version: string) {
+    const key = step.$key ?? step.id;
+    const seq = ++testSeq.current;
+    const snapshot = snapOf(step, version);
+    const before = draftRef.current;
+    setTests((s) => ({ ...s, [key]: { seq, snapshot, running: true } }));
+    const done = (patch: Partial<Test>) =>
+      setTests((s) => (s[key]?.seq === seq ? { ...s, [key]: { ...s[key], ...patch, running: false } } : s));
     try {
-      const result = await call<StepResult>("test_step", { rule: draft.id, step: stepId }, {
-        async: true,
-        timeoutMs: (timeout + 60) * 1000,
-      });
-      setTests((s) => ({ ...s, [stepId]: { running: false, result } }));
+      const input = { rule: before.id, step: step.id, config_version: version };
+      let result: StepResult | TestRefused | undefined;
+      for (let tries = STALE_RETRIES; result === undefined; tries--) {
+        try {
+          result = await call<StepResult | TestRefused>("test_step", input, { async: true, timeoutMs: TEST_WAIT_MS });
+        } catch (e) {
+          if (tries === 0 || !(e instanceof RpcError) || e.code !== "config_stale") throw e;
+          await new Promise((r) => setTimeout(r, STALE_RETRY_MS));
+        }
+      }
+      if (await refusedTest(result)) {
+        done({ error: t("test.conflict") });
+        // Nothing unsaved: continue with the rule as it is saved now.
+        if (!differs(draftRef.current, before)) setAdoptId(before.id);
+      } else done({ result: result as StepResult });
     } catch (e) {
-      setTests((s) => ({ ...s, [stepId]: { running: false, error: tError(e) } }));
+      done({ error: tError(e) });
     }
+  }
+
+  async function saveThenTest(stepKey: string) {
+    const out = await save();
+    const step = draft.steps.find((x) => x.$key === stepKey);
+    if (!out?.saved || !step) return;
+    const fail = (error: string) =>
+      setTests((s) => ({ ...s, [stepKey]: { seq: ++testSeq.current, snapshot: snapOf(step, out.version), running: false, error } }));
+    // Run only what was written, read back and loaded by the daemon.
+    if (!out.loaded || out.data?.config_version !== out.version) return fail(t("rule.testNotRead"));
+    if (out.reloaded !== true) return fail(t(out.reloaded === false ? "err.not_running" : "rule.testNotReloaded"));
+    // A restarted session first needs a mapping; without one in time, nothing runs.
+    const mine = out.restarted.find((r) => r.id === draft.id);
+    if (mine) {
+      setTests((s) => ({ ...s, [stepKey]: { seq: ++testSeq.current, snapshot: "", running: true } }));
+      const st = await waitMapped(mine);
+      if (!st) return fail(t("rule.testNoSession"));
+    }
+    // A saved script is redacted on readback. Bind the test result to
+    // that version and representation, like the newly adopted draft.
+    const savedStep = out.data.config.rules.find((r) => r.id === draft.id)?.steps.find((s) => s.id === step.id);
+    if (savedStep) void runTest({ ...savedStep, $key: step.$key }, out.version);
+  }
+
+  /** Why `step` cannot be tested now, as an `err.*` code; null when it can. */
+  function blocked(step: Step): string | null {
+    if (step.review) return "needs_review";
+    if (!draft.enabled || !step.enabled) return "disabled";
+    if (live?.busy) return "busy";
+    // Every step, notify steps too, runs only with the mapping the daemon holds now.
+    if (!live?.current) return dirty ? null : !running ? "not_running" : !statusLive ? "status_unconfirmed" : "no_mapping";
+    return null;
   }
 
   const nameErr = useIssueTexts(err("name"));
@@ -194,304 +314,394 @@ export function RuleEditor({ initial, onClose }: { initial: Rule; onClose: () =>
 
   const general = config?.general;
   // Issues inside the folded section open it.
-  const advancedOpen = advanced || [...map.keys()].some((k) => ADVANCED_FIELDS.test(k));
+  const advancedOpen =
+    advanced || [...map.keys()].some((k) => ADVANCED_FIELDS.test(k) && (k.startsWith("keepalive_hosts") ? draft.proto === "tcp" : true));
   const takenIds = (config?.rules ?? []).filter((_, i) => i !== savedIndex).map((r) => r.id);
+  const savedStepIds = new Set(saved?.steps.map((x) => x.$orig ?? x.id) ?? []);
+  // A new step never takes the ID of a saved one, even after that one was removed from the draft.
+  const takenSteps = [...draft.steps.map((x) => x.id), ...savedStepIds];
+
+  const row = (i: number, siblings: number[]) => {
+    const a = draft.steps[i];
+    const key = a.$key ?? String(i);
+    const k = siblings.indexOf(i);
+    const test = tests[key];
+    const savedStep = saved?.steps.find((x) => x.id === a.id && a.$orig === x.id);
+    const current = savedStep !== undefined && !differs(a, savedStep) && snapOf(a) === test?.snapshot;
+    const why = blocked(a);
+    return (
+      <StepRow
+        key={key}
+        step={a}
+        canMove={siblings.length > 1}
+        first={k === 0}
+        last={k === siblings.length - 1}
+        expanded={open.has(key)}
+        issues={issuesUnder(issues, `rules.${index}.steps.${i}`)}
+        test={test && (test.running || current) ? test : undefined}
+        blocked={why}
+        onEnabled={(enabled) => setStep(i, { ...a, enabled })}
+        onToggle={() => toggle(key, !open.has(key))}
+        onMove={(dir) => set({ steps: moveStep(draft.steps, i, dir) })}
+        onDelete={() => set({ steps: draft.steps.filter((_, j) => j !== i) })}
+        onTest={(anchor) => {
+          const unsaved = dirty || savedStep === undefined;
+          const write = WRITES.has(a.type);
+          // A test through a webhook that cannot mark it as one is said before it goes out.
+          const warn = config ? channelNames(config, receivers(config, draft, a).filter((id) => unmarkedWebhook(config.channels.find((c) => c.id === id)))) : "";
+          const version = data?.config_version ?? "";
+          if (unsaved || write || warn) setConfirm({ stepKey: key, anchor, save: unsaved, write, version, warn });
+          else void runTest(a, version);
+        }}
+      >
+        <StepEditor
+          step={a}
+          ruleId={saved?.id ?? null}
+          dnat={draft.dnat}
+          onDnat={(dnat) => set({ dnat })}
+          refs={stepSecrets(draft, a)}
+          clear={clear}
+          isNew={a.$orig === undefined || !savedStepIds.has(a.$orig)}
+          issues={issuesUnder(issues, `rules.${index}.steps.${i}`)}
+          onChange={(next) => setStep(i, next)}
+          onClear={addClear}
+          onUndoClear={undoClear}
+        />
+      </StepRow>
+    );
+  };
+
+  const work = draft.steps.flatMap((x, i) => (x.stage !== "notify" ? [i] : []));
+  const sync = work.filter((i) => draft.steps[i].stage === "sync");
+  const publish = work.filter((i) => draft.steps[i].stage === "publish");
+  const notifySteps = draft.steps.flatMap((x, i) => (x.stage === "notify" ? [i] : []));
+  const confirmStep = confirm ? draft.steps.find((x) => x.$key === confirm.stepKey) : undefined;
+  const warnText = confirm?.warn ? t("channel.webhook.testWarn", { names: confirm.warn }) : "";
 
   return (
-    <div className="grid gap-4">
+    <div ref={box} className="grid gap-4">
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="flex min-w-0 flex-wrap items-center gap-2">
-          <Button size="sm" variant="ghost" onClick={onClose}>
+          <Button size="sm" variant="ghost" onClick={() => leave(onClose)}>
             <ArrowLeftIcon size={14} aria-hidden />
             {t("rules.back")}
           </Button>
-          <h2 className="text-base font-semibold text-kumo-strong">
+          <h2 className="min-w-0 text-base font-semibold break-words text-kumo-strong">
             {saved ? t("rules.editTitle", { name: saved.name || saved.id }) : t("rules.newTitle")}
           </h2>
           {dirty && <Badge variant="warning">{t("common.unsaved")}</Badge>}
         </div>
+        {saved && (
+          <Button size="sm" variant="secondary" onClick={() => leave(() => onShowRecord(saved.id))}>
+            {t("rule.showRecord")}
+          </Button>
+        )}
       </div>
 
-      <SectionCard title={t("rule.basic")}>
-        <div className="grid gap-4 @md:grid-cols-2">
-          <TextField
-            label={t("rule.name")}
-            value={draft.name}
-            errors={nameErr}
-            placeholder="qBittorrent"
-            description={t("field.nameDesc")}
-            onChange={(name) =>
-              set(idTouched ? { name } : { name, id: uniqueId(slugify(name), takenIds, "rule") })
-            }
-          />
-          <SelectField<Proto>
-            label={t("rule.proto")}
-            value={draft.proto}
-            items={{ tcp: "TCP", udp: "UDP" }}
-            onChange={(proto) => set({ proto })}
-          />
-          <NumberField
-            label={t("rule.localPort")}
-            value={draft.local_port}
-            errors={portErr}
-            description={t("rule.localPortDesc")}
-            onChange={(local_port) => set({ local_port: Math.min(local_port, 65535) })}
-          />
-          <TextField
-            label={t("rule.interface")}
-            value={draft.interface}
-            errors={ifErr}
-            mono
-            placeholder={t("rule.interfacePlaceholder")}
-            description={t("rule.interfaceDesc")}
-            onChange={(v) => set({ interface: v.trim() })}
-          />
-          <TextField
-            label={t("rule.note")}
-            className="@md:col-span-2"
-            value={draft.note}
-            errors={noteErr}
-            placeholder={t("rule.notePlaceholder")}
-            description={t("rule.noteDesc", { n: [...draft.note].length })}
-            onChange={(note) => set({ note: note.replace(/[\u0000-\u001f\u007f]/g, "") })}
-          />
-        </div>
-        <SwitchRow
-          label={t("rule.enabled")}
-          description={t("rule.enabledDesc")}
-          checked={draft.enabled}
-          onChange={(enabled) => set({ enabled })}
-        />
-      </SectionCard>
-
-      <SectionCard title={t("rule.stun")} description={t("rule.stunDesc")}>
-        <div className="grid gap-4">
-          <SelectField<"inherit" | "custom">
-            label={t("rule.servers")}
-            className="@md:w-72"
-            value={customServers ? "custom" : "inherit"}
-            items={{ inherit: t("rule.inherit", { n: general?.stun_servers.length ?? 0 }), custom: t("rule.custom") }}
-            errors={customServers ? undefined : srvErr}
-            onChange={(v) => {
-              setCustomServers(v === "custom");
-              set({ stun_servers: v === "custom" ? [...(general?.stun_servers ?? [])] : [] });
-            }}
-          />
-          {customServers && (
-            <ListField
-              label={t("rule.serversList")}
-              value={draft.stun_servers}
-              errors={srvErr}
-              rows={5}
-              description={t("field.serversDesc")}
-              onChange={(stun_servers) => set({ stun_servers })}
-            />
-          )}
-          {draft.proto === "tcp" && (
-            <>
-              <SelectField<"inherit" | "custom">
-                label={t("rule.keepaliveHosts")}
-                className="@md:w-72"
-                value={customHosts ? "custom" : "inherit"}
-                items={{
-                  inherit: t("rule.inherit", { n: general?.keepalive_hosts.length ?? 0 }),
-                  custom: t("rule.custom"),
-                }}
-                errors={customHosts ? undefined : hostsErr}
-                onChange={(v) => {
-                  setCustomHosts(v === "custom");
-                  set({ keepalive_hosts: v === "custom" ? [...(general?.keepalive_hosts ?? [])] : [] });
-                }}
-              />
-              {customHosts && (
-                <ListField
-                  label={t("rule.keepaliveList")}
-                  value={draft.keepalive_hosts}
-                  errors={hostsErr}
-                  rows={3}
-                  description={t("field.keepaliveDesc")}
-                  onChange={(keepalive_hosts) => set({ keepalive_hosts })}
-                />
-              )}
-            </>
-          )}
-        </div>
-      </SectionCard>
-
-      <SectionCard title={t("rule.dnat")} description={t("rule.dnatDesc")}>
-        <div className="grid gap-4 @lg:grid-cols-[minmax(0,14rem)_minmax(0,1fr)_minmax(0,8rem)]">
-          <SelectField<DnatMode>
-            label={t("rule.dnatMode")}
-            value={draft.dnat.mode}
-            items={{
-              none: t("rule.dnat.none"),
-              fixed: t("rule.dnat.fixed"),
-              follow: t("rule.dnat.follow"),
-            }}
-            errors={dModeErr}
-            onChange={(mode) => set({ dnat: { ...draft.dnat, mode } })}
-          />
-          {draft.dnat.mode !== "none" && (
-            <TextField
-              label={t("rule.dnatHost")}
-              value={draft.dnat.host}
-              errors={dHostErr}
-              mono
-              placeholder="192.168.77.10"
-              onChange={(host) => set({ dnat: { ...draft.dnat, host: host.trim() } })}
-            />
-          )}
-          {draft.dnat.mode === "fixed" && (
-            <NumberField
-              label={t("rule.dnatPort")}
-              value={draft.dnat.port}
-              errors={dPortErr}
-              onChange={(port) => set({ dnat: { ...draft.dnat, port: Math.min(port, 65535) } })}
-            />
-          )}
-          {draft.dnat.mode === "follow" && (
-            <div className="grid content-start gap-1.5">
-              <span className="text-sm font-medium text-kumo-strong">{t("rule.dnatPort")}</span>
-              <span className="flex h-9 items-center text-sm text-kumo-subtle">{t("rule.dnatPortFollow")}</span>
-            </div>
-          )}
-        </div>
-        <p className="text-xs text-kumo-subtle">{t(`rule.dnat.${draft.dnat.mode}Desc`)}</p>
-      </SectionCard>
-
-      <SectionCard
-        title={t("rule.flow")}
-        description={t("rule.flowDesc")}
-        action={
-          <AddStepMenu
-            taken={draft.steps.map((x) => x.id)}
-            onAdd={(step) => {
-              set({ steps: [...draft.steps, step] });
-              toggle(step.$key!, true);
-            }}
-          />
-        }
-      >
-        <div ref={flowRef} className="grid gap-4">
-          <FlowDiagram
-            rule={draft}
-            live={live}
-            event={live?.last_event ?? null}
-            running={Object.values(tests).some((x) => x.running)}
-            onSelect={openStep}
-          />
-          {draft.steps.length === 0 && <p className="text-sm text-kumo-subtle">{t("rule.noSteps")}</p>}
-          {STAGES.map((stage) => {
-            const items = draft.steps.flatMap((x, i) => (x.stage === stage ? [i] : []));
-            if (items.length === 0) return null;
-            return (
-              <section key={stage} className="grid gap-2">
-                <div className="grid gap-0.5">
-                  <h3 className="text-sm font-medium text-kumo-strong">{t(`stage.${stage}`)}</h3>
-                  <p className="text-xs text-kumo-subtle">{t(`stage.${stage}Desc`)}</p>
-                </div>
-                <ol className="grid gap-3">
-                  {items.map((i, k) => {
-                    const a = draft.steps[i];
-                    const key = a.$key ?? String(i);
-                    return (
-                      <StepRow
-                        key={key}
-                        rowKey={key}
-                        step={a}
-                        first={k === 0}
-                        last={k === items.length - 1}
-                        expanded={open.has(key)}
-                        issues={issuesUnder(issues, `rules.${index}.steps.${i}`)}
-                        test={tests[a.id]}
-                        onEnabled={(enabled) => setStep(i, { ...a, enabled })}
-                        onToggle={() => toggle(key, !open.has(key))}
-                        onMove={(dir) => set({ steps: moveStep(draft.steps, i, dir) })}
-                        onDelete={() => set({ steps: draft.steps.filter((_, j) => j !== i) })}
-                        onTest={(anchor) => {
-                          if (dirty || !saved?.steps.some((x) => x.id === a.id)) {
-                            setConfirm({ kind: "saveTest", stepId: a.id, anchor });
-                          } else void runTest(a.id, a.timeout);
-                        }}
-                      >
-                        <StepEditor
-                          step={a}
-                          refs={stepSecrets(draft, a)}
-                          clear={clear}
-                          issues={issuesUnder(issues, `rules.${index}.steps.${i}`)}
-                          onChange={(next) => setStep(i, next)}
-                          onClear={addClear}
-                          onUndoClear={undoClear}
-                        />
-                      </StepRow>
-                    );
-                  })}
-                </ol>
-              </section>
-            );
-          })}
-          <AlertsField alerts={draft.alerts} issues={map} onChange={(alerts) => set({ alerts })} />
-        </div>
-      </SectionCard>
-
-      <SectionCard
-        title={t("rule.advanced")}
-        description={t("rule.advancedDesc")}
-        action={
-          <Button size="sm" variant="secondary" aria-expanded={advancedOpen} onClick={() => setAdvanced(!advancedOpen)}>
-            {advancedOpen ? t("common.collapse") : t("common.expand")}
-          </Button>
-        }
-      >
-        {advancedOpen && (
+      {/* Nothing can change while a save is on its way, so the reply never drops new input. */}
+      <fieldset disabled={saving} className="m-0 grid min-w-0 gap-4 border-0 p-0">
+        <SectionCard title={t("rule.basic")} description={t("rule.basicDesc")}>
           <div className="grid gap-4 @md:grid-cols-2">
             <TextField
-              label={t("rule.id")}
-              value={draft.id}
-              errors={idErr}
-              mono
-              description={saved ? t("rule.idChangeDesc") : t("field.idDesc")}
-              onChange={(id) => {
-                setIdTouched(true);
-                set({ id });
-              }}
+              label={t("rule.name")}
+              value={draft.name}
+              errors={nameErr}
+              placeholder="qBittorrent"
+              description={t("field.nameDesc")}
+              onChange={(name) =>
+                set(idTouched ? { name } : { name, id: uniqueId(slugify(name), takenIds, "rule") })
+              }
+            />
+            <SelectField<Proto>
+              label={t("rule.proto")}
+              value={draft.proto}
+              items={{ tcp: "TCP", udp: "UDP" }}
+              onChange={(proto) => set({ proto })}
             />
             <NumberField
-              label={t("rule.keepaliveInterval")}
-              value={draft.keepalive_interval}
-              errors={kaErr}
-              description={t(draft.proto === "tcp" ? "rule.keepaliveIntervalTcp" : "rule.keepaliveIntervalUdp")}
-              onChange={(keepalive_interval) => set({ keepalive_interval })}
+              label={t("rule.localPort")}
+              value={draft.local_port}
+              errors={portErr}
+              min={1}
+              max={65535}
+              description={t("rule.localPortDesc")}
+              onChange={(local_port) => set({ local_port })}
             />
-            <NumberField
-              label={t("rule.probeInterval")}
-              value={draft.probe_interval}
-              errors={probeErr}
-              description={t("rule.probeIntervalDesc")}
-              onChange={(probe_interval) => set({ probe_interval })}
-            />
-            <NumberField
-              label={t("rule.timeout")}
-              value={draft.timeout}
-              errors={toErr}
-              description={t("rule.timeoutDesc")}
-              onChange={(timeout) => set({ timeout })}
-            />
-            <NumberField
-              label={t("rule.retryInterval")}
-              value={draft.retry_interval}
-              errors={retryErr}
-              description={t("rule.retryIntervalDesc")}
-              onChange={(retry_interval) => set({ retry_interval })}
+            <TextField
+              label={t("rule.note")}
+              value={draft.note}
+              errors={noteErr}
+              placeholder={t("rule.notePlaceholder")}
+              description={t("rule.noteDesc", { n: [...draft.note].length })}
+              onChange={(note) => set({ note: note.replace(/[\u0000-\u001f\u007f]/g, "") })}
             />
           </div>
-        )}
-      </SectionCard>
+          <SwitchRow
+            label={t("rule.enabled")}
+            description={t("rule.enabledDesc")}
+            checked={draft.enabled}
+            onChange={(enabled) => set({ enabled })}
+          />
+          <div className="grid gap-3 border-t border-kumo-line pt-4">
+            <div className="grid gap-0.5">
+              <h3 className="text-sm font-medium text-kumo-strong">{t("rule.dnat")}</h3>
+              <p className="text-xs text-kumo-subtle">{t("rule.dnatDesc")}</p>
+            </div>
+            <div className="grid gap-4 @lg:grid-cols-[minmax(0,14rem)_minmax(0,1fr)_minmax(0,8rem)]">
+              <SelectField<DnatMode>
+                label={t("rule.dnatMode")}
+                value={draft.dnat.mode}
+                items={{
+                  none: t("dnat.mode.none"),
+                  fixed: t("dnat.mode.fixed"),
+                  follow: t("dnat.mode.follow"),
+                }}
+                errors={dModeErr}
+                onChange={(mode) => set({ dnat: { ...draft.dnat, mode } })}
+              />
+              {draft.dnat.mode !== "none" && (
+                <TextField
+                  label={t("rule.dnatHost")}
+                  value={draft.dnat.host}
+                  errors={dHostErr}
+                  mono
+                  placeholder="192.168.77.10"
+                  onChange={(host) => set({ dnat: { ...draft.dnat, host: host.trim() } })}
+                />
+              )}
+              {draft.dnat.mode === "fixed" && (
+                <NumberField
+                  label={t("rule.dnatPort")}
+                  value={draft.dnat.port}
+                  errors={dPortErr}
+                  min={1}
+                  max={65535}
+                  onChange={(port) => set({ dnat: { ...draft.dnat, port } })}
+                />
+              )}
+              {draft.dnat.mode === "follow" && (
+                <div className="grid content-start gap-1.5">
+                  <span className="text-sm font-medium text-kumo-strong">{t("rule.dnatPort")}</span>
+                  <span className="flex h-9 items-center text-sm text-kumo-subtle">{t("rule.dnatPortFollow")}</span>
+                </div>
+              )}
+            </div>
+            <p className="text-xs text-kumo-subtle">{t(`rule.dnat.${draft.dnat.mode}Desc`)}</p>
+          </div>
+        </SectionCard>
 
-      {saved && <EventsCard ruleId={saved.id} />}
+        <SectionCard
+          title={t("rule.actions")}
+          description={t("rule.actionsDesc")}
+          action={
+            <AddStepMenu
+              taken={takenSteps}
+              onAdd={(step) => {
+                set({ steps: [...draft.steps, step] });
+                toggle(step.$key!, true);
+              }}
+            />
+          }
+        >
+          {work.length === 0 ? (
+            <p className="text-sm text-kumo-subtle">{t("rule.noActions")}</p>
+          ) : sync.length > 0 && publish.length > 0 ? (
+            <div className="grid gap-4">
+              <section className="grid gap-2">
+                <h3 className="text-sm font-medium text-kumo-strong">
+                  {draft.dnat.mode === "none" ? t("rule.group.sync") : t("rule.group.beforeDnat")}
+                </h3>
+                <ol className="grid gap-3">{sync.map((i) => row(i, sync))}</ol>
+              </section>
+              <p className="text-xs text-kumo-subtle">{t(`rule.between.${draft.dnat.mode}` as MessageKey)}</p>
+              <section className="grid gap-2">
+                <h3 className="text-sm font-medium text-kumo-strong">{t("rule.group.publish")}</h3>
+                <ol className="grid gap-3">{publish.map((i) => row(i, publish))}</ol>
+              </section>
+            </div>
+          ) : (
+            <ol className="grid gap-3">{(sync.length > 0 ? sync : publish).map((i) => row(i, sync.length > 0 ? sync : publish))}</ol>
+          )}
+        </SectionCard>
+
+        <SectionCard title={t("rule.notifySection")} description={t("rule.notifySectionDesc")}>
+          <div className="grid gap-6 @2xl:grid-cols-2">
+            <section className="grid content-start gap-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="grid min-w-0 gap-0.5">
+                  <h3 className="text-sm font-medium text-kumo-strong">{t("rule.success")}</h3>
+                  <p className="text-xs text-kumo-subtle">{t("rule.successDesc")}</p>
+                </div>
+                <Button
+                  variant="secondary"
+                  onClick={() => {
+                    // Without default channels the user picks one in the opened step.
+                    const step = newStep("notify", "notify", takenSteps);
+                    set({ steps: [...draft.steps, step] });
+                    toggle(step.$key!, true);
+                  }}
+                >
+                  {t("rule.addNotify")}
+                </Button>
+              </div>
+              {!notifySteps.some((i) => draft.steps[i].enabled) && draft.alerts.mode !== "off" && (
+                <p className="text-xs text-kumo-subtle">{t("rule.successOffAlertsOn")}</p>
+              )}
+              {notifySteps.length === 0 ? (
+                <p className="text-sm text-kumo-subtle">{t("rule.successOff")}</p>
+              ) : (
+                <ol className="grid gap-3">{notifySteps.map((i) => row(i, notifySteps))}</ol>
+              )}
+            </section>
+            <section className="grid content-start gap-3">
+              <div className="grid gap-0.5">
+                <h3 className="text-sm font-medium text-kumo-strong">{t("rule.alertsTitle")}</h3>
+                        </div>
+              <AlertsField alerts={draft.alerts} issues={map} onChange={(alerts) => set({ alerts })} />
+            </section>
+          </div>
+        </SectionCard>
+
+        <SectionCard
+          title={t("rule.advanced")}
+          description={t("rule.advancedDesc")}
+          action={
+            <Button size="sm" variant="secondary" aria-expanded={advancedOpen} onClick={() => setAdvanced(!advancedOpen)}>
+              {advancedOpen ? t("common.collapse") : t("common.expand")}
+            </Button>
+          }
+        >
+          {advancedOpen && (
+            <div className="grid gap-4">
+              <div className="grid gap-4 @md:grid-cols-2">
+                <TextField
+                  label={t("rule.interface")}
+                  value={draft.interface}
+                  errors={ifErr}
+                  mono
+                  placeholder={t("rule.interfacePlaceholder")}
+                  description={t("rule.interfaceDesc")}
+                  onChange={(v) => set({ interface: v.trim() })}
+                />
+                <TextField
+                  label={t("rule.id")}
+                  value={draft.id}
+                  errors={idErr}
+                  mono
+                  description={saved ? t("rule.idChangeDesc") : t("field.idDesc")}
+                  onChange={(id) => {
+                    setIdTouched(true);
+                    set({ id });
+                  }}
+                />
+              </div>
+              <SelectField<"inherit" | "custom">
+                label={t("rule.servers")}
+                className="@md:w-72"
+                value={customServers ? "custom" : "inherit"}
+                items={{ inherit: t("rule.inherit", { n: general?.stun_servers.length ?? 0 }), custom: t("rule.custom") }}
+                errors={customServers ? undefined : srvErr}
+                onChange={(v) => {
+                  setCustomServers(v === "custom");
+                  set({ stun_servers: v === "custom" ? [...(general?.stun_servers ?? [])] : [] });
+                }}
+              />
+              {customServers && (
+                <ListField
+                  label={t("rule.serversList")}
+                  value={draft.stun_servers}
+                  errors={srvErr}
+                  rows={5}
+                  description={t("field.serversDesc")}
+                  onChange={(stun_servers) => set({ stun_servers })}
+                />
+              )}
+              {draft.proto === "tcp" && (
+                <>
+                  <SelectField<"inherit" | "custom">
+                    label={t("rule.keepaliveHosts")}
+                    className="@md:w-72"
+                    value={customHosts ? "custom" : "inherit"}
+                    items={{
+                      inherit: t("rule.inherit", { n: general?.keepalive_hosts.length ?? 0 }),
+                      custom: t("rule.custom"),
+                    }}
+                    errors={customHosts ? undefined : hostsErr}
+                    onChange={(v) => {
+                      setCustomHosts(v === "custom");
+                      set({ keepalive_hosts: v === "custom" ? [...(general?.keepalive_hosts ?? [])] : [] });
+                    }}
+                  />
+                  {customHosts && (
+                    <ListField
+                      label={t("rule.keepaliveList")}
+                      value={draft.keepalive_hosts}
+                      errors={hostsErr}
+                      rows={3}
+                      description={t("field.keepaliveDesc")}
+                      onChange={(keepalive_hosts) => set({ keepalive_hosts })}
+                    />
+                  )}
+                </>
+              )}
+              <div className="grid gap-4 @md:grid-cols-2">
+                <NumberField
+                  label={t("rule.keepaliveInterval")}
+                  value={draft.keepalive_interval}
+                  errors={kaErr}
+                  min={1}
+                  max={3600}
+                  description={t(draft.proto === "tcp" ? "rule.keepaliveIntervalTcp" : "rule.keepaliveIntervalUdp")}
+                  onChange={(keepalive_interval) => set({ keepalive_interval })}
+                />
+                <NumberField
+                  label={t("rule.probeInterval")}
+                  value={draft.probe_interval}
+                  errors={probeErr}
+                  min={30}
+                  max={86400}
+                  description={t("rule.probeIntervalDesc")}
+                  onChange={(probe_interval) => set({ probe_interval })}
+                />
+                <NumberField
+                  label={t("rule.timeout")}
+                  value={draft.timeout}
+                  errors={toErr}
+                  min={1}
+                  max={30}
+                  description={t("rule.timeoutDesc")}
+                  onChange={(timeout) => set({ timeout })}
+                />
+                <NumberField
+                  label={t("rule.retryInterval")}
+                  value={draft.retry_interval}
+                  errors={retryErr}
+                  min={1}
+                  max={3600}
+                  description={t("rule.retryIntervalDesc")}
+                  onChange={(retry_interval) => set({ retry_interval })}
+                />
+              </div>
+            </div>
+          )}
+        </SectionCard>
+      </fieldset>
 
       <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-kumo-line bg-kumo-base p-4">
         <div className="grid min-w-0 flex-1 gap-1">
+          {(conflict || configConflict) && (
+            <Banner
+              variant="error"
+              role="alert"
+              size="sm"
+              title={t("save.conflict")}
+              description={
+                <Button size="sm" variant="secondary" onClick={() => void reload().then((d) => d && setConflict(false))}>
+                  {t("save.reloadConfig")}
+                </Button>
+              }
+            />
+          )}
           {issues.length > 0 ? (
             <>
               <span role="alert" className="text-sm text-kumo-danger">{t("save.failed", { n: issues.length })}</span>
@@ -505,10 +715,15 @@ export function RuleEditor({ initial, onClose }: { initial: Rule; onClose: () =>
           )}
         </div>
         <div className="flex flex-wrap items-center gap-2">
-          <Button variant="secondary" onClick={onClose}>
+          <Button variant="secondary" onClick={() => leave(onClose)}>
             {dirty ? t("common.cancel") : t("common.close")}
           </Button>
-          <Button variant="primary" loading={saving} disabled={saving || !dirty} onClick={() => void save()}>
+          <Button
+            variant="primary"
+            loading={saving}
+            disabled={saving || !dirty || configStale}
+            onClick={() => void save()}
+          >
             {t("common.save")}
           </Button>
         </div>
@@ -520,29 +735,42 @@ export function RuleEditor({ initial, onClose }: { initial: Rule; onClose: () =>
         onOpenChange={(o) => {
           if (!o) setConfirm(null);
         }}
-        title={t("rule.saveFirst")}
-        description={t("rule.saveFirstDesc")}
-        confirmLabel={t("rule.saveAndTest")}
-        onConfirm={async () => {
+        title={
+          confirm?.write
+            ? t("rule.runOnceConfirm", { name: confirmStep ? stepLabel(confirmStep, config, lang) : "" })
+            : confirm?.save ? t("rule.saveFirst") : t("rule.sendTestConfirm")
+        }
+        description={
+          confirm?.write && confirmStep
+            ? `${t(`rule.effect.${confirmStep.type}` as MessageKey)} ${t("rule.runOnceDesc", { addr: live?.current ?? "—" })}${confirm.save ? ` ${t("rule.saveFirstDesc")}` : ""}`
+            : confirm?.save ? t("rule.saveFirstDesc") : warnText
+        }
+        confirmLabel={confirm?.save ? (confirm.write ? t("rule.saveAndRun") : t("rule.saveAndTest")) : confirm?.write ? t("rule.runOnce") : t("rule.sendTest")}
+        onConfirm={() => {
           const c = confirm;
           setConfirm(null);
           if (!c) return;
-          const step = draft.steps.find((x) => x.id === c.stepId);
-          if (await save()) void runTest(c.stepId, step?.timeout ?? 20);
+          const step = draft.steps.find((x) => x.$key === c.stepKey);
+          if (!step) return;
+          if (c.save) void saveThenTest(c.stepKey);
+          else void runTest(step, c.version);
         }}
-      />
+      >
+        {confirm?.save && warnText && <p className="text-xs text-kumo-warning">{warnText}</p>}
+      </ConfirmDialog>
     </div>
   );
 }
 
 function StepRow({
-  rowKey,
   step: a,
+  canMove,
   first,
   last,
   expanded,
   issues,
   test,
+  blocked,
   onEnabled,
   onToggle,
   onMove,
@@ -550,13 +778,16 @@ function StepRow({
   onTest,
   children,
 }: {
-  rowKey: string;
   step: Step;
+  /** More than one step in this stage: the order can change. */
+  canMove: boolean;
   first: boolean;
   last: boolean;
   expanded: boolean;
   issues: Map<string, string[]>;
   test: Test | undefined;
+  /** Why the step cannot be tested now (`err.*` code). */
+  blocked: string | null;
   onEnabled: (on: boolean) => void;
   onToggle: () => void;
   onMove: (dir: -1 | 1) => void;
@@ -565,11 +796,26 @@ function StepRow({
   children: ReactNode;
 }) {
   const { config, lang, t } = useApp();
+  const policy = usePolicySummary()(a);
   const name = stepLabel(a, config, lang);
+  const meta: string[] = [];
+  if (a.type === "notify") {
+    meta.push(a.channel ? channelNames(config, [a.channel]) : t("rule.notifyDefault", { names: channelNames(config, config?.notify.channels ?? []) || "—" }));
+    if (a.title || a.body) meta.push(t("rule.notifyCustom"));
+  } else if (a.type === "app") {
+    const app = config?.apps.find((x) => x.id === a.app);
+    if (app && (app.name || app.id) !== translateOr(lang, "apps.type", app.type)) meta.push(translateOr(lang, "apps.type", app.type));
+  } else if (isCustom(a)) {
+    if (a.name) meta.push(translateOr(lang, "step.type", a.type));
+    meta.push(t(`step.stage.${a.stage === "sync" ? "sync" : "publish"}`));
+  }
+  if (policy) meta.push(policy);
+  const writes = WRITES.has(a.type);
+  const reasonKey = blocked ? `err.${blocked}` : "";
   return (
-    <li data-step={rowKey} className="grid gap-3 rounded-lg border border-kumo-line p-3 @md:p-4">
+    <li className="grid gap-3 rounded-lg border border-kumo-line p-3 @md:p-4">
       <div className="flex flex-wrap items-center justify-between gap-2">
-        <div className="flex min-w-0 items-center gap-3">
+        <div className="flex min-w-[min(100%,14rem)] flex-1 items-center gap-3">
           <Switch
             aria-label={t("rule.stepEnabled", { name })}
             checked={a.enabled}
@@ -578,44 +824,52 @@ function StepRow({
           />
           <div className="grid min-w-0 gap-0.5">
             <span className="flex flex-wrap items-center gap-2">
-              <span data-raw-value="true" className="truncate font-medium text-kumo-strong">{name}</span>
+              <span data-raw-value="true" className="min-w-0 font-medium break-words text-kumo-strong">{name}</span>
               {a.review && <Badge variant="warning">{t("step.review.badge")}</Badge>}
               {issues.size > 0 && <Badge variant="error">{t("rule.stepHasIssues")}</Badge>}
             </span>
-            <span className="text-xs text-kumo-subtle">
-              {translateOr(lang, "step.type", a.type)} · <span data-raw-value="true" className="font-mono">{a.id}</span>
-            </span>
+            {meta.length > 0 && (
+              <span className="flex flex-wrap gap-x-3 gap-y-0.5 text-xs text-kumo-subtle">
+                {meta.map((m, i) => (
+                  <span key={i} data-raw-value="true" className="min-w-0 break-words">{m}</span>
+                ))}
+              </span>
+            )}
           </div>
         </div>
         <div className="flex flex-wrap items-center gap-1.5">
-          <Button
-            size="sm"
-            shape="square"
-            variant="ghost"
-            aria-label={t("rule.moveUp", { name })}
-            disabled={first}
-            onClick={() => onMove(-1)}
-          >
-            <ArrowUpIcon size={14} aria-hidden />
-          </Button>
-          <Button
-            size="sm"
-            shape="square"
-            variant="ghost"
-            aria-label={t("rule.moveDown", { name })}
-            disabled={last}
-            onClick={() => onMove(1)}
-          >
-            <ArrowDownIcon size={14} aria-hidden />
-          </Button>
+          {canMove && (
+            <>
+              <Button
+                size="sm"
+                shape="square"
+                variant="ghost"
+                aria-label={t("rule.moveUp", { name })}
+                disabled={first}
+                onClick={() => onMove(-1)}
+              >
+                <ArrowUpIcon size={14} aria-hidden />
+              </Button>
+              <Button
+                size="sm"
+                shape="square"
+                variant="ghost"
+                aria-label={t("rule.moveDown", { name })}
+                disabled={last}
+                onClick={() => onMove(1)}
+              >
+                <ArrowDownIcon size={14} aria-hidden />
+              </Button>
+            </>
+          )}
           <Button
             size="sm"
             variant="secondary"
             loading={test?.running}
-            disabled={test?.running || a.review}
+            disabled={test?.running || blocked !== null}
             onClick={(e) => onTest(e.currentTarget)}
           >
-            {t("rule.test")}
+            {writes ? t("rule.runOnce") : t("rule.sendTest")}
           </Button>
           <Button size="sm" variant="secondary" aria-expanded={expanded} onClick={onToggle}>
             {expanded ? t("common.collapse") : t("common.edit")}
@@ -625,6 +879,9 @@ function StepRow({
           </Button>
         </div>
       </div>
+      {blocked && expanded && hasKey(reasonKey) && (
+        <p className="text-xs text-kumo-subtle">{t("rule.testBlocked", { reason: t(reasonKey as MessageKey) })}</p>
+      )}
       {test && !test.running && (test.result || test.error) && (
         <div className="grid gap-1 rounded-lg border border-kumo-line bg-kumo-recessed px-3 py-2 text-sm">
           {test.result ? (
@@ -632,15 +889,13 @@ function StepRow({
               <span className="flex flex-wrap items-center gap-2">
                 <span className="font-medium text-kumo-strong">{t("rule.testResult")}</span>
                 <StatusBadge status={test.result.status} />
-                <span className="text-xs text-kumo-subtle">
-                  {t("events.attempts", { n: test.result.attempts, ms: test.result.ms })}
-                </span>
+                {test.result.timed === true && (
+                  <span className="text-xs text-kumo-subtle">
+                    {t("events.timed", { n: test.result.attempts, ms: test.result.ms })}
+                  </span>
+                )}
               </span>
-              {test.result.message && (
-                <span data-raw-value="true" className="text-xs break-all text-kumo-default">
-                  {test.result.message}
-                </span>
-              )}
+              <StepReason step={test.result} />
             </>
           ) : (
             <span role="alert" className="text-kumo-danger">{test.error}</span>
@@ -652,8 +907,9 @@ function StepRow({
   );
 }
 
-/** "添加步骤": steps grouped by the stage they run in. A popover of buttons, not
- * a Kumo DropdownMenu, which would add about 40 KB of menu code. */
+/** "添加步骤": app connections, Gist and one custom entry. A popover of
+ * buttons, not a Kumo DropdownMenu, which would add about 40 KB of menu code.
+ * Notifications are added in their own section. */
 function AddStepMenu({ taken, onAdd }: { taken: string[]; onAdd: (step: Step) => void }) {
   const { config, lang, overlays, setTab, t } = useApp();
   const [open, setOpen] = useState(false);
@@ -666,39 +922,18 @@ function AddStepMenu({ taken, onAdd }: { taken: string[]; onAdd: (step: Step) =>
     <li key={key}>
       <button
         type="button"
-        className="flex w-full cursor-pointer items-baseline gap-2 rounded-md px-2 py-1.5 text-start text-sm text-kumo-default hover:bg-kumo-tint focus-visible:bg-kumo-tint focus-visible:outline-none"
+        className="flex w-full cursor-pointer flex-wrap items-baseline gap-x-2 rounded-md px-2 py-1.5 text-start text-sm text-kumo-default hover:bg-kumo-tint focus-visible:bg-kumo-tint focus-visible:outline-none"
         onClick={onClick}
       >
         {label}
       </button>
     </li>
   );
-  const appItems = (stage: "sync" | "publish") =>
-    apps
-      .filter((a) => appStage(a.type) === stage)
-      .map((app) =>
-        item(
-          app.$key ?? app.id,
-          <>
-            <span data-raw-value="true">{app.name || app.id}</span>
-            {(app.name || app.id) !== translateOr(lang, "apps.type", app.type) && (
-              <span className="text-xs text-kumo-subtle">{translateOr(lang, "apps.type", app.type)}</span>
-            )}
-          </>,
-          () => add({ ...newStep("app", stage, taken, app.id), id: uniqueId(app.id, taken, "app") }),
-        ),
-      );
-  const group = (stage: Step["stage"], items: ReactNode[]) => (
-    <div className="grid gap-0.5">
-      <span className="px-2 text-xs text-kumo-subtle">{t(`stage.${stage}`)}</span>
-      <ul className="grid">{items}</ul>
-    </div>
-  );
   return (
     <Popover.Root modal={false} open={open} onOpenChange={setOpen}>
       <Popover.Trigger
         render={(props) => (
-          <Button {...props} size="sm" variant="secondary">
+          <Button {...props} variant="secondary">
             {t("rule.addStep")}
           </Button>
         )}
@@ -707,20 +942,36 @@ function AddStepMenu({ taken, onAdd }: { taken: string[]; onAdd: (step: Step) =>
         container={overlays}
         positionMethod="fixed"
         side="bottom"
-        align="start"
-        className="z-50 w-64 max-w-[calc(100vw-2rem)] p-2"
+        align="end"
+        className="z-50 w-72 max-w-[calc(100vw-2rem)] p-2"
       >
         <div className="grid gap-2">
-          {group("sync", [
-            ...appItems("sync"),
-            item("custom-sync", t("rule.addStep.customSync"), () => add(newStep("http", "sync", taken))),
-          ])}
-          {group("publish", [
-            ...appItems("publish"),
-            item("gist", t("step.type.gist"), () => add(newStep("gist", "publish", taken))),
-            item("custom-publish", t("rule.addStep.customPublish"), () => add(newStep("http", "publish", taken))),
-          ])}
-          {group("notify", [item("notify", t("step.type.notify"), () => add(newStep("notify", "notify", taken)))])}
+          {apps.length > 0 && (
+            <div className="grid gap-0.5">
+              <span className="px-2 text-xs text-kumo-subtle">{t("rule.addStep.apps")}</span>
+              <ul className="grid">
+                {apps.map((app) => {
+                  const stage = appStage(app.type);
+                  const type = translateOr(lang, "apps.type", app.type);
+                  return item(
+                    app.$key ?? app.id,
+                    <>
+                      <span data-raw-value="true">{app.name || app.id}</span>
+                      <span className="text-xs text-kumo-subtle">
+                        {(app.name || app.id) !== type ? `${type} · ` : ""}
+                        {t(`step.stage.${stage}`)}
+                      </span>
+                    </>,
+                    () => add({ ...newStep("app", stage, taken, app.id), id: uniqueId(app.id, taken, "app") }),
+                  );
+                })}
+              </ul>
+            </div>
+          )}
+          <ul className="grid">
+            {item("gist", t("step.type.gist"), () => add(newStep("gist", "publish", taken)))}
+            {item("custom", t("rule.addStep.custom"), () => add(newStep("http", "publish", taken)))}
+          </ul>
           <ul className="grid border-t border-kumo-line pt-2">
             {item("new-app", t("rule.addStep.newApp"), () => {
               setOpen(false);
@@ -747,13 +998,13 @@ function AlertsField({
   const modeErr = useIssueTexts(fieldIssues(issues, "alerts.mode"));
   const chErr = useIssueTexts(fieldIssues(issues, "alerts.channels"));
   const defaults = config?.notify.channels ?? [];
+  const kinds = (["failure", "down", "up"] as const).filter((k) => config?.notify[k]);
   const toggle = (id: string, on: boolean) =>
     onChange({ ...alerts, channels: on ? [...alerts.channels.filter((c) => c !== id), id] : alerts.channels.filter((c) => c !== id) });
   return (
-    <div className="grid gap-3 border-t border-kumo-line pt-4">
+    <div className="grid content-start gap-3">
       <SelectField<AlertMode>
         label={t("rule.alerts")}
-        className="@md:w-72"
         value={alerts.mode}
         items={{ global: t("rule.alerts.global"), custom: t("rule.alerts.custom"), off: t("rule.alerts.off") }}
         errors={modeErr}
@@ -761,10 +1012,17 @@ function AlertsField({
           onChange({ mode, channels: mode === "custom" && alerts.channels.length === 0 ? [...defaults] : alerts.channels })
         }
       />
-      <p className="text-xs text-kumo-subtle">{t("rule.alertsDesc")}</p>
       {alerts.mode === "global" && (
         <p className="text-sm text-kumo-default">
-          {defaults.length > 0 ? t("rule.alerts.globalDesc", { names: channelNames(config, defaults) }) : t("notify.off")}
+          {defaults.length > 0 ? t("rule.alerts.globalDesc", { names: channelNames(config, defaults) }) : t("rule.alerts.globalNone")}
+        </p>
+      )}
+      {/* Which system notifications exist at all is a global setting. */}
+      {alerts.mode !== "off" && config && (
+        <p className="text-xs text-kumo-subtle">
+          {kinds.length > 0
+            ? t("rule.alerts.kinds", { kinds: kinds.map((k) => t(`notify.event.${k}`)).join(" · ") })
+            : t("rule.alerts.kindsNone")}
         </p>
       )}
       {alerts.mode === "custom" && (
@@ -787,54 +1045,6 @@ function AlertsField({
         </Field>
       )}
     </div>
-  );
-}
-
-function EventsCard({ ruleId }: { ruleId: string }) {
-  const { call, status, t, tError } = useApp();
-  const [events, setEvents] = useState<EventRecord[] | null>(null);
-  const [loading, setLoading] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-  const lastEvent = status?.rules.find((r) => r.id === ruleId)?.last_event?.time ?? 0;
-
-  async function load() {
-    setLoading(true);
-    setError(null);
-    try {
-      const reply = await call<{ events: EventRecord[] }>("events", { rule: ruleId });
-      setEvents(reply.events);
-    } catch (e) {
-      setError(tError(e));
-    } finally {
-      setLoading(false);
-    }
-  }
-  // Reload when the daemon reports a newer event.
-  useEffect(() => {
-    void load();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [ruleId, lastEvent]);
-
-  return (
-    <SectionCard
-      title={t("events.title")}
-      description={t("events.desc")}
-      action={
-        <Button size="sm" variant="secondary" loading={loading} disabled={loading} onClick={() => void load()}>
-          {t("common.refresh")}
-        </Button>
-      }
-    >
-      {error && <Banner variant="error" size="sm" role="alert" title={error} />}
-      {events && events.length === 0 && <p className="text-sm text-kumo-subtle">{t("events.none")}</p>}
-      {events && events.length > 0 && (
-        <ol className="grid max-h-[32rem] divide-y divide-kumo-line overflow-y-auto rounded-lg border border-kumo-line bg-kumo-recessed p-3">
-          {events.map((ev, i) => (
-            <EventItem key={`${ev.time}-${i}`} ev={ev} />
-          ))}
-        </ol>
-      )}
-    </SectionCard>
   );
 }
 

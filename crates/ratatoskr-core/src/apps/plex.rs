@@ -2,12 +2,12 @@
 //! token from plex.tv for the linked router (see [`super::plextv`]), a
 //! token entered by hand, or the server's `allowedNetworks`.
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde_json::Value;
 
 use super::plextv::{self, Device};
-use super::{Check, Class, Failure, Session, base, offline, status_failure};
+use super::{Check, Class, Failure, Session, base, left, offline, status_failure};
 use crate::actions::{Http, Reply, Req};
 use crate::config::AppKind;
 
@@ -19,7 +19,9 @@ pub(super) struct Plex<'a> {
     device: Option<Device>,
     /// The token was fetched again after a 401 during this session.
     refreshed: bool,
-    timeout: Duration,
+    /// Every call of one attempt (server ID, plex.tv, reads, the write)
+    /// shares one deadline.
+    deadline: Instant,
 }
 
 pub(super) fn open<'a>(http: &'a Http, kind: &AppKind, timeout: Duration) -> Result<Plex<'a>, Failure> {
@@ -35,28 +37,28 @@ pub(super) fn open<'a>(http: &'a Http, kind: &AppKind, timeout: Duration) -> Res
         token: token.clone(),
         device: None,
         refreshed: false,
-        timeout,
+        deadline: Instant::now() + timeout,
     };
     if !device_key.is_empty() {
         let dev = Device::from_key(device_key)?;
-        p.token = plextv::access_token(http, &dev, &p.base, timeout, false)?;
+        p.token = plextv::access_token(http, &dev, &p.base, p.deadline, false)?;
         p.device = Some(dev);
     }
     Ok(p)
 }
 
 impl Plex<'_> {
-    fn req<'u>(&self, method: &'u str, url: &'u str) -> Req<'u> {
+    fn req<'u>(&self, method: &'u str, url: &'u str) -> Result<Req<'u>, Failure> {
         let mut h = vec![("Accept".to_owned(), "application/json".to_owned())];
         if !self.token.is_empty() {
             h.push(("X-Plex-Token".to_owned(), self.token.clone()));
         }
-        Req::new(method, url, self.timeout).headers(h)
+        Ok(Req::new(method, url, left(self.deadline)?).headers(h))
     }
 
     /// Sends; a 401 with a plex.tv token fetches a new one and tries once more.
     fn send(&mut self, method: &str, url: &str) -> Result<Reply, Failure> {
-        let r = self.http.send(&self.req(method, url)).map_err(offline)?;
+        let r = self.http.send(&self.req(method, url)?).map_err(offline)?;
         if r.status != 401 || self.refreshed {
             return Ok(r);
         }
@@ -64,8 +66,8 @@ impl Plex<'_> {
             return Ok(r);
         };
         self.refreshed = true;
-        self.token = plextv::access_token(self.http, dev, &self.base, self.timeout, true)?;
-        self.http.send(&self.req(method, url)).map_err(offline)
+        self.token = plextv::access_token(self.http, dev, &self.base, self.deadline, true)?;
+        self.http.send(&self.req(method, url)?).map_err(offline)
     }
 
     /// The two settings the adapter needs: manual mode and the port.

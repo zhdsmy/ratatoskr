@@ -16,6 +16,9 @@ export interface ConfirmDialogProps {
   confirmLabel?: string;
   confirmVariant?: "primary" | "destructive";
   onConfirm: () => void | Promise<void>;
+  /** The confirm button stays disabled (e.g. references must be removed first). */
+  confirmDisabled?: boolean;
+  confirmLoading?: boolean;
   // Extra controls between the description and the buttons.
   children?: ReactNode;
 }
@@ -29,6 +32,8 @@ export function ConfirmDialog({
   confirmLabel,
   confirmVariant = "primary",
   onConfirm,
+  confirmDisabled = false,
+  confirmLoading = false,
   children,
 }: ConfirmDialogProps) {
   const { overlays, t } = useApp();
@@ -71,6 +76,8 @@ export function ConfirmDialog({
             <Button
               size="sm"
               variant={confirmVariant}
+              disabled={confirmDisabled || confirmLoading}
+              loading={confirmLoading}
               onClick={() => {
                 void onConfirm();
               }}

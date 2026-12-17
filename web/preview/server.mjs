@@ -1,11 +1,14 @@
 // Adapted from bifrost (MIT): web/preview/server.mjs.
 // Preview server with a fake bridge for every target in docs/dev/ui-rpc.md.
 // All data is fake: LAN 192.168.77.x, public 203.0.113.0/24, ports 41000–41010.
+import { createHash } from "node:crypto";
 import { createServer } from "node:http";
+import { readFileSync } from "node:fs";
 import { readFile } from "node:fs/promises";
-import { restartedRules } from "../src/core/config.ts";
+import { endpoint, KEEPALIVE_PORT, restartedRules, splitHostPort, STUN_PORT } from "../src/core/config.ts";
 
 const pluginDir = new URL("../../plugin/ratatoskr/", import.meta.url);
+const VERSION = readFileSync(new URL("version", pluginDir), "utf8").trim();
 const staticFiles = new Map([
   ["/res/icon-ratatoskr.png", ["image/png", new URL("res/icon-ratatoskr.png", pluginDir)]],
   ["/index_style.css", ["text/css", new URL("./shell.css", import.meta.url)]],
@@ -36,7 +39,7 @@ const SAFE = ["rule", "proto", "local_port", "ip", "port", "addr", "old_ip", "ol
 const TEXT = ["name", "target"];
 const OUTCOME = ["result", "ok", "headline", "note", "down_for", "error"];
 const TEMPLATE_VARS = {
-  notify: [...SAFE, ...TEXT, ...OUTCOME],
+  notify: [...SAFE, ...TEXT, ...OUTCOME, "is_test"],
   url: [...SAFE, ...TEXT],
   text: [...SAFE, ...TEXT],
   gist: [...SAFE, ...TEXT, "secret"],
@@ -62,7 +65,14 @@ const step = (fields) => ({
   ...fields,
 });
 
-function sampleConfig() {
+// Long names for layout tests: every field at its 64-character limit.
+const LONG = {
+  rule: "qBittorrent 客厅下载机（NAS 上的长名称规则，用来检查换行、复制按钮和端口不被截断）",
+  step: "把 qBittorrent 的监听端口改成新的公网端口，并在改完之后回读确认（长名称）",
+  channel: "Bark 手机（客厅和卧室两台设备共用的一个很长很长的通知渠道名称）",
+};
+
+function sampleConfig(long = false) {
   return {
     schema: 2,
     general: { wan_interface: "", stun_servers: [...DEFAULT_STUN], keepalive_hosts: [...DEFAULT_KEEPALIVE], validate: true },
@@ -78,18 +88,18 @@ function sampleConfig() {
       { id: "ds", name: "Download Station", type: "downloadstation", url: "https://192.168.77.20:5001", username: "ratatoskr", password: "preview-ds-pass", tls_name: "", fingerprint: "", interval: 1800 },
     ],
     channels: [
-      { id: "bark", name: "Bark 手机", type: "bark", server: "https://api.day.app", key: "preview-bark-key", group: "ratatoskr", sound: "", level: "timeSensitive", copy: "", icon: "" },
+      { id: "bark", name: long ? LONG.channel : "Bark 手机", type: "bark", server: "https://api.day.app", key: "preview-bark-key", group: "ratatoskr", sound: "", level: "timeSensitive", copy: "", icon: "" },
       { id: "tg", name: "Telegram", type: "telegram", api: "https://api.telegram.org", token: "preview-tg-token", chat_id: "100200300" },
     ],
     rules: [
       {
-        id: "qb", name: "qBittorrent", enabled: true, proto: "tcp", local_port: 41001, interface: "",
+        id: "qb", name: long ? LONG.rule : "qBittorrent", enabled: true, proto: "tcp", local_port: 41001, interface: "",
         stun_servers: [], keepalive_hosts: [], keepalive_interval: 25, probe_interval: 300, timeout: 3, retry_interval: 10,
         dnat: { mode: "follow", host: "192.168.77.10", port: 0 },
         note: "", alerts: { mode: "global", channels: [] },
         steps: [
           step({
-            id: "qb-port", name: "更新 qB 监听端口", type: "http", stage: "sync", method: "POST",
+            id: "qb-port", name: long ? LONG.step : "更新 qB 监听端口", type: "http", stage: "sync", method: "POST",
             url: "http://192.168.77.10:8080/api/v2/app/setPreferences",
             headers: [{ name: "Cookie", value: "SID=preview", secret: true }],
             body: 'json={"listen_port":{{port}}}', expect: "",
@@ -121,36 +131,84 @@ function sampleConfig() {
 
 // ---- secrets (ui-rpc §4) ------------------------------------------------
 
-function secretSlots(cfg) {
+/** `scheme://host[:port]` of a URL or template, lowercase: the text up to the path (config.rs `origin`). */
+export function origin(url) {
+  const lower = url.trim().toLowerCase();
+  const at = lower.indexOf("://");
+  const [scheme, rest] = at < 0 ? ["", lower] : [lower.slice(0, at), lower.slice(at + 3)];
+  const end = rest.search(/[/?#]/);
+  return `${scheme}://${end < 0 ? rest : rest.slice(0, end)}`;
+}
+
+/**
+ * Secret slots: [path, object, field, dotted issue path, binding, header
+ * position, owner]. The binding is the entity type and the endpoint the
+ * secret goes to; a blank secret keeps its value only under the same
+ * binding (ui-rpc §4, config.rs `slots` and `merge_secrets`).
+ */
+export function secretSlots(cfg) {
   const out = [];
-  for (const ch of cfg.channels) {
+  const one = (base, at, obj, field, bind) => out.push([`${base}/${field}`, obj, field, `${at}.${field}`, bind, undefined, base]);
+  const headers = (base, at, list, bind) =>
+    list.forEach((h, k) => h.secret && out.push([`${base}/headers/${h.name}`, h, "value", `${at}.headers.${k}.value`, bind, k, base]));
+  cfg.channels.forEach((ch, i) => {
     const base = `channels/${ch.id}`;
-    if (ch.type === "bark") out.push([`${base}/key`, ch, "key"]);
-    if (ch.type === "telegram") out.push([`${base}/token`, ch, "token"]);
+    const at = `channels.${i}`;
+    if (ch.type === "bark") one(base, at, ch, "key", `bark|${origin(ch.server)}`);
+    if (ch.type === "telegram") one(base, at, ch, "token", `telegram|${origin(ch.api)}`);
     if (ch.type === "webhook") {
-      out.push([`${base}/url`, ch, "url"]);
-      for (const h of ch.headers) if (h.secret) out.push([`${base}/headers/${h.name}`, h, "value"]);
+      // The URL is the secret itself; the headers go to its origin.
+      one(base, at, ch, "url", "webhook");
+      headers(base, at, ch.headers, `webhook|${origin(ch.url)}`);
     }
-  }
-  const appFields = { qbittorrent: ["api_key", "password"], plex: ["token", "device_key"], downloadstation: ["password"] };
-  for (const app of cfg.apps) {
-    for (const field of appFields[app.type]) out.push([`apps/${app.id}/${field}`, app, field]);
-  }
-  for (const rule of cfg.rules) {
-    for (const a of rule.steps) {
+  });
+  cfg.apps.forEach((app, i) => {
+    const base = `apps/${app.id}`;
+    const at = `apps.${i}`;
+    const to = `${app.type}|${origin(app.url)}`;
+    if (app.type === "qbittorrent") {
+      one(base, at, app, "api_key", to);
+      one(base, at, app, "password", `${to}|${app.username}`);
+    }
+    if (app.type === "downloadstation") one(base, at, app, "password", `${to}|${app.username}`);
+    if (app.type === "plex") {
+      one(base, at, app, "token", to);
+      // Signs requests to plex.tv only.
+      one(base, at, app, "device_key", "plex|plex.tv");
+    }
+  });
+  cfg.rules.forEach((rule, i) => {
+    rule.steps.forEach((a, j) => {
       const base = `rules/${rule.id}/steps/${a.id}`;
-      if (a.type === "gist") out.push([`${base}/token`, a, "token"], [`${base}/secret`, a, "secret"]);
-      if (a.type === "http") for (const h of a.headers) if (h.secret) out.push([`${base}/headers/${h.name}`, h, "value"]);
-    }
-  }
+      const at = `rules.${i}.steps.${j}`;
+      const gist = `gist|${a.gist_id}|${a.file}`;
+      if (a.type === "gist") {
+        one(base, at, a, "token", gist);
+        one(base, at, a, "secret", gist);
+      }
+      if (a.type === "http") headers(base, at, a.headers, `http|${origin(a.url)}`);
+    });
+  });
   return out;
 }
 
 const clone = (v) => structuredClone(v);
 
-function forUi(cfg) {
+/** Every script step: path, stored size and review state (ui-rpc §3 load `scripts`). */
+function scripts(cfg) {
+  return cfg.rules.flatMap((r) =>
+    r.steps.filter((a) => a.type === "script").map((a) => ({ path: `rules/${r.id}/steps/${a.id}/script`, size: Buffer.byteLength(a.script), review: a.review })));
+}
+
+/** Scripts the page gets blank: every one with a text, reviewed or not (ui-rpc §3 load `redacted`). */
+function redacted(cfg) {
+  return scripts(cfg).filter((x) => x.size > 0).map((x) => x.path);
+}
+
+export function forUi(cfg) {
   const copy = clone(cfg);
   for (const [, obj, key] of secretSlots(copy)) obj[key] = "";
+  for (const a of copy.rules.flatMap((r) => r.steps)) if (a.type === "script") a.script = "";
   return copy;
 }
 
@@ -158,12 +216,78 @@ function savedPaths(cfg) {
   return secretSlots(cfg).filter(([, obj, key]) => obj[key] !== "").map(([path]) => path);
 }
 
-function mergeSecrets(next, old, clear) {
-  const saved = new Map(secretSlots(old).map(([path, obj, key]) => [path, obj[key]]));
-  for (const [path, obj, key] of secretSlots(next)) {
-    if (obj[key] === "" && !clear.includes(path) && saved.has(path)) obj[key] = saved.get(path);
+/**
+ * Puts stored secrets back into a config from the page (config.rs
+ * `merge_secrets`). A blank secret keeps its value only when it is not
+ * cleared, its entity is not `fresh`, and its binding is the same; another
+ * endpoint of the same type is `secret_reenter`. Secret header rows follow
+ * the page's word: in `keep` they keep the value stored under their name
+ * (`secret_reenter` when none is, or the origin changed); in `fresh` they
+ * keep nothing; in neither with a value under their name they are
+ * `secret_ambiguous`; renamed in place they are `secret_reenter`. A blank
+ * script keeps its text unless cleared or its step is fresh.
+ */
+export function mergeSecrets(next, old, { clear = [], fresh = [], keep = [], renamed = [] } = {}) {
+  const isFresh = (owner) => fresh.some((f) => owner === f || owner.startsWith(`${f}/`));
+  const stored = new Map(secretSlots(old).filter(([, obj, key]) => obj[key] !== "").map(([path, obj, key, , bind, pos]) => [path, { value: obj[key], bind, pos }]));
+  const oldHeaders = new Set([...stored].filter(([, k]) => k.pos !== undefined).map(([path]) => path.split("/headers/")[0]));
+  const type = (bind) => bind.split("|")[0];
+  const issues = [];
+  // Headers last: a webhook header is bound to the URL, itself a kept secret.
+  for (const headers of [false, true]) {
+    for (const [path, obj, key, at, bind, pos, owner] of secretSlots(next)) {
+      if ((pos !== undefined) !== headers || obj[key] !== "" || clear.includes(path) || isFresh(owner)) continue;
+      const kept = stored.get(path);
+      if (headers) {
+        if (renamed.includes(path)) {
+          issues.push({ path: at, code: "secret_reenter" });
+          continue;
+        }
+        if (fresh.includes(path)) continue;
+        if (keep.includes(path)) {
+          if (kept?.bind === bind) obj[key] = kept.value;
+          else issues.push({ path: at, code: "secret_reenter" });
+          continue;
+        }
+        if (kept) {
+          issues.push({ path: at, code: "secret_ambiguous" });
+          continue;
+        }
+      }
+      if (kept?.bind === bind) obj[key] = kept.value;
+      else if (kept && type(kept.bind) === type(bind)) issues.push({ path: at, code: "secret_reenter" });
+      else if (!kept && pos !== undefined && oldHeaders.has(owner)) {
+        issues.push({ path: at, code: "secret_reenter" });
+      }
+    }
   }
+  const hidden = redacted(old);
+  for (const rule of next.rules) {
+    for (const a of rule.steps) {
+      const path = `rules/${rule.id}/steps/${a.id}/script`;
+      if (a.type !== "script" || a.script || !hidden.includes(path) || isFresh(`rules/${rule.id}/steps/${a.id}`) || clear.includes(path)) continue;
+      a.script = old.rules.find((r) => r.id === rule.id).steps.find((s) => s.id === a.id).script;
+    }
+  }
+  return issues;
 }
+
+/** Text with every stored secret masked longest first (config.rs `scrub`). */
+export function scrub(text, cfg) {
+  const values = secretSlots(cfg).map(([, obj, key]) => obj[key]).filter((v) => v.length > 0).sort((a, b) => Buffer.byteLength(b) - Buffer.byteLength(a));
+  return values.reduce((out, v) => out.split(v).join("***"), text);
+}
+
+/** Input fields each target accepts; the backend rejects any other (ui-rpc §2). */
+const INPUT_FIELDS = {
+  save: ["config", "clear", "fresh", "keep", "renamed", "base_version"],
+  probe: ["rule"], resync: ["rule"], events: ["rule"], logs: ["lines"],
+  test_step: ["rule", "step", "config_version"], inspect_step: ["rule", "step"], test_channel: ["channel", "config_version"], app_check: ["app"], plex_link: ["app"],
+  nat_check: ["proto", "port"], ssh_keygen: ["force"], ssh_import: ["key_b64", "key"],
+  ssh_trust: ["target", "port", "fingerprint"], import_lucky: ["url", "token", "json", "include_scripts"], ui: ["lang", "mode"],
+};
+// During an install only these run (ui-rpc §3 "安装期间").
+const READ_ONLY = new Set(["load", "status", "logs", "events", "doctor"]);
 
 // ---- validation (port of config.rs validate) ----------------------------
 
@@ -175,12 +299,10 @@ const validIfname = (s) => s.length > 0 && s.length <= 15 && /^[A-Za-z0-9._-]+$/
 const validUrl = (s) => /^https?:\/\//.test(s) && !/\s/.test(s) && s.length <= 2048;
 const validHeaderName = (s) => /^[A-Za-z0-9_-]+$/.test(s);
 
-function validHostPort(s) {
-  const m = /^([^:\s]+)(?::(\d{1,5}))?$/.exec(s);
-  if (!m || !m[1]) return false;
-  if (m[2] !== undefined && (Number(m[2]) < 1 || Number(m[2]) > 65535)) return false;
-  return validHostname(m[1]);
-}
+const validHostPort = (s) => {
+  const hp = splitHostPort(s, 1);
+  return hp !== null && validHostname(hp[0]);
+};
 
 function validLanIpv4(s) {
   const m = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(s);
@@ -208,9 +330,16 @@ export function validate(cfg) {
   const issues = [];
   const push = (path, code) => issues.push({ path, code });
   const tpl = (path, text, ctx) => templateOk(text, ctx) || push(path, "invalid_template");
-  const servers = (path, list) => {
+  // One endpoint counts once: case, a final dot and the default port aside (config.rs servers).
+  const servers = (path, list, port) => {
     if (list.length > 32) push(path, "too_many");
-    list.forEach((s, i) => validHostPort(s) || push(`${path}.${i}`, "invalid_server"));
+    const seen = [];
+    list.forEach((s, i) => {
+      const key = validHostPort(s) ? endpoint(s, port) : null;
+      if (key === null) push(`${path}.${i}`, "invalid_server");
+      else if (seen.includes(key)) push(`${path}.${i}`, "duplicate_server");
+      else seen.push(key);
+    });
   };
   const headers = (p, list) =>
     list.forEach((h, i) => {
@@ -223,8 +352,8 @@ export function validate(cfg) {
   const g = cfg.general;
   if (g.wan_interface && !validIfname(g.wan_interface)) push("general.wan_interface", "invalid_interface");
   if (g.stun_servers.length === 0) push("general.stun_servers", "required");
-  servers("general.stun_servers", g.stun_servers);
-  servers("general.keepalive_hosts", g.keepalive_hosts);
+  servers("general.stun_servers", g.stun_servers, STUN_PORT);
+  servers("general.keepalive_hosts", g.keepalive_hosts, KEEPALIVE_PORT);
 
   const n = cfg.notify;
   n.channels.forEach((c, i) => cfg.channels.some((ch) => ch.id === c) || push(`notify.channels.${i}`, "unknown_channel"));
@@ -273,7 +402,7 @@ export function validate(cfg) {
       if (!validUrl(ch.url)) push(`${p}.url`, "invalid_url");
       if (!METHODS.includes(ch.method)) push(`${p}.method`, "invalid_value");
       headers(`${p}.headers`, ch.headers);
-      tpl(`${p}.body`, ch.body, "notify");
+      if (ch.body.trim()) tpl(`${p}.body`, ch.body, "notify");
     }
   });
 
@@ -292,8 +421,8 @@ export function validate(cfg) {
     else if (/[\u0000-\u001f\u007f]/.test(rule.note)) push(`${p}.note`, "invalid_value");
     if (!(rule.local_port >= 1 && rule.local_port <= 65535)) push(`${p}.local_port`, "invalid_port");
     if (rule.interface && !validIfname(rule.interface)) push(`${p}.interface`, "invalid_interface");
-    servers(`${p}.stun_servers`, rule.stun_servers);
-    servers(`${p}.keepalive_hosts`, rule.keepalive_hosts);
+    servers(`${p}.stun_servers`, rule.stun_servers, STUN_PORT);
+    servers(`${p}.keepalive_hosts`, rule.keepalive_hosts, KEEPALIVE_PORT);
     for (const [field, lo, hi] of [["keepalive_interval", 1, 3600], ["probe_interval", 30, 86400], ["timeout", 1, 30], ["retry_interval", 1, 3600]]) {
       if (!(rule[field] >= lo && rule[field] <= hi)) push(`${p}.${field}`, "out_of_range");
     }
@@ -373,7 +502,12 @@ function stageOk(a, cfg) {
 
 // ---- server ---------------------------------------------------------------
 
-class BackendError extends Error {}
+class BackendError extends Error {
+  constructor(message, code) {
+    super(message);
+    this.code = code;
+  }
+}
 
 function fakeKey(seed) {
   let s = "";
@@ -389,20 +523,59 @@ function fakeKey(seed) {
 export function createPreviewServer({
   enabled: initialEnabled = process.env.RATATOSKR_STATE !== "disabled",
   running: initialRunning = !["disabled", "stopped"].includes(process.env.RATATOSKR_STATE ?? ""),
+  // A failing rule, a failed channel, and a PREROUTING rule that may catch some traffic (fw.ok stays true).
   warning = process.env.RATATOSKR_STATE === "warning",
+  // A PREROUTING rule above the jump catches the follow rule's traffic: its DNAT step fails (fw.ok false).
+  shadowed = process.env.RATATOSKR_STATE === "shadowed",
+  // A custom Webhook channel among the default channels; its body has no {{is_test}}.
+  webhook = false,
   lang = "",
   mode = "",
   sshKey = true,
   asyncStepMs = 700,
   loginExpires = false,
+  // Install or uninstall in progress: write targets fail with bridge_maintenance.
+  maintenance = false,
+  // `enable`/`disable` report this failure code (ui-rpc §3).
+  toggleFail = "",
+  // `enable`/`disable` cannot take the lifecycle lock: bridge_busy.
+  lifeBusy = false,
+  // Names at their length limit, for layout tests.
+  longData = false,
   // Tests: sees every uploaded request body.
   onUpload,
+  // Tests: called when test_step or test_channel actually runs, with (target, input).
+  onRun,
+  // test_step answers config_stale this many times first (the daemon has not loaded the file yet).
+  staleTests = 0,
   pageFile = new URL("../dist/Module_ratatoskr.asp", import.meta.url),
   resources = new URL("../dist/res/", import.meta.url),
 } = {}) {
   const nowSec = () => Math.floor(Date.now() / 1000);
   const started = nowSec() - 3 * 3600 - 17 * 60;
-  let config = sampleConfig();
+  let config = sampleConfig(longData);
+  if (webhook || webhook === "") {
+    config.channels.push({
+      id: "hook", name: "Webhook", type: "webhook", url: "https://hooks.example.com/ratatoskr/preview-hook", method: "POST",
+      headers: [{ name: "X-Tenant", value: "home", secret: false }, { name: "Authorization", value: "Bearer preview-webhook-auth", secret: true }],
+      body: typeof webhook === "string" ? webhook : '{"text":"{{name}} {{headline}} {{addr}}"}',
+    });
+    config.notify.channels.push("hook");
+  }
+  // Opaque "<n>-<16 hex>" (config.rev): every write gets a new one, even with the same content.
+  let rev = 0;
+  let version = "";
+  const wrote = () => {
+    rev += 1;
+    version = `${rev}-${createHash("sha256").update(`${rev}:${JSON.stringify(config)}`).digest("hex").slice(0, 16)}`;
+  };
+  wrote();
+  const configVersion = () => version;
+  const bootId = `preview-${started}`;
+  let snapshotSeq = 0;
+  let eventSeq = 0;
+  // What the newest mapping report caused, by rule (RuleStatus.trigger).
+  const triggers = new Map();
   let enabled = initialEnabled;
   let running = initialEnabled && initialRunning;
   const ui = { lang, mode };
@@ -415,6 +588,8 @@ export function createPreviewServer({
   const mappings = new Map();
   const events = new Map();
   const busy = new Set();
+  // Bumped whenever a rule's history changes (RuleStatus.history_rev).
+  const historyRev = new Map();
   // STUN sessions: number and end of the "starting" phase, by rule.
   const sessions = new Map();
   const startingUntil = new Map();
@@ -423,45 +598,86 @@ export function createPreviewServer({
   const paused = new Map([["ds", { reason: "DSM 登录失败（错误码 400）：账号或密码错误", since: nowSec() - 3600 }]]);
   const FAKE_SPKI = "3f5a9c0e7b2d4f6a8c1e3b5d7f9a0c2e4b6d8f0a1c3e5b7d9f1a3c5e7b9d0f2a";
 
-  function mapRule(rule, kind = "mapped", old = null) {
+  function mapRule(rule, kind = "mapped", old = null, extra = {}) {
     const port = nextPort;
     nextPort = nextPort >= 41010 ? 41006 : nextPort + 1;
     const addr = `${PUBLIC_IP}:${port}`;
     const time = nowSec() - (kind === "mapped" ? 2 * 3600 : 0);
     const history = [...(mappings.get(rule.id)?.history ?? []), { addr, time }].slice(-5);
     mappings.set(rule.id, { addr, since: time, history });
-    const record = {
-      time,
-      kind,
-      addr,
-      old,
-      ok: true,
-      steps: stepResults(rule, addr),
-      finished: time + 1,
-      notice: "",
-    };
-    events.set(rule.id, [record, ...(events.get(rule.id) ?? [])].slice(0, 20));
+    triggers.set(rule.id, `queued:${kind === "mapped" ? "mapped" : kind}`);
+    record(rule, { time, kind, addr, old, steps: stepResults(rule, addr), ...extra });
   }
 
-  // Results in stage order, the DNAT switch between sync and publish (pipeline.rs).
+  /** Adds an event with the rule's snapshot fields (ui-rpc §8 EventRecord). */
+  function record(rule, fields) {
+    eventSeq += 1;
+    const ok = fields.steps.every((s) => s.status !== "failed");
+    const ev = {
+      seq: eventSeq,
+      gen: sessions.get(rule.id) ?? 0,
+      rev: 0,
+      ok,
+      finished: fields.time + 1,
+      notice: "",
+      proto: rule.proto,
+      local_port: rule.local_port,
+      dnat_mode: rule.dnat.mode,
+      alerts: rule.alerts.mode === "off" ? "off" : rule.alerts.mode === "custom" ? `custom:${rule.alerts.channels.length}` : "default",
+      ...fields,
+    };
+    events.set(rule.id, [ev, ...(events.get(rule.id) ?? [])].slice(0, 20));
+    historyRev.set(rule.id, (historyRev.get(rule.id) ?? 0) + 1);
+  }
+
+  // Results in stage order, the DNAT step between sync and publish (pipeline.rs).
   function stepResults(rule, addr) {
     const port = addr.split(":")[1];
     const ran = (stage) =>
-      rule.steps.filter((a) => a.stage === stage).map((a, i) => ({
-        id: a.id,
-        name: a.name,
-        type: a.type,
-        stage,
-        status: a.review || !a.enabled ? "skipped" : "ok",
-        message: a.review ? "导入的步骤需要确认后才会执行" : !a.enabled ? "已停用" : a.type === "http" ? "HTTP 200" : a.type === "notify" ? "已发送" : a.type === "app" ? `端口已改为 ${port}` : "完成",
-        attempts: a.review || !a.enabled ? 0 : 1,
-        ms: a.review || !a.enabled ? 0 : 180 + i * 140,
-        class: "",
-      }));
-    const dnat = rule.dnat.mode === "follow"
-      ? [{ id: "dnat", name: "DNAT", type: "dnat", stage: "dnat", status: "ok", message: `→ ${dnatTarget(rule, addr)}`, attempts: 1, ms: 40, class: "" }]
-      : [];
-    return [...ran("sync"), ...dnat, ...ran("publish"), ...ran("notify")];
+      rule.steps.filter((a) => a.stage === stage).map((a, i) => {
+        const skipped = a.review || !a.enabled;
+        const sent = a.type === "notify" && !skipped ? notifySent(a) : null;
+        return {
+          id: a.id,
+          name: a.name,
+          type: a.type,
+          stage,
+          status: skipped ? "skipped" : "ok",
+          message: a.review ? "导入的步骤需要确认后才会执行" : !a.enabled ? "已停用" : a.type === "http" ? "HTTP 200" : sent ? sent.message : a.type === "app" ? `端口已改为 ${port}` : "完成",
+          attempts: skipped ? 0 : 1,
+          ms: skipped ? 0 : 180 + i * 140,
+          class: "",
+          ...(a.review ? { reason: "review" } : {}),
+          ...(sent ? { reason: "sent", params: { sent: sent.ids } } : {}),
+          ...(skipped ? {} : { timed: true }),
+        };
+      });
+    const target = dnatTarget(rule, addr);
+    const dnat = { id: "dnat", name: "", type: "dnat", stage: "dnat", dnat_mode: rule.dnat.mode, attempts: 1, class: "" };
+    const blocked = shadowed && rule.dnat.mode === "follow";
+    const dnatResult = rule.dnat.mode === "none"
+      ? { ...dnat, status: "skipped", reason: "not_required", message: "无需转发", attempts: 0, ms: 0 }
+      : blocked
+        ? { ...dnat, status: "failed", reason: "shadowed", message: `转发被拦截：${shadowLine(rule)}`, target, ms: 40, timed: true }
+        : { ...dnat, status: "ok", reason: "switched", params: { target }, message: `→ ${target}`, target, ms: 40, timed: true };
+    // A failed step before the notify stage: notify steps do not send (pipeline.rs).
+    const notify = ran("notify").map((r) => blocked && r.status === "ok"
+      ? { id: r.id, name: r.name, type: r.type, stage: r.stage, status: "skipped", reason: "prior_failed", message: "前面的步骤没有全部成功，不发送", attempts: 0, ms: 0, class: "" }
+      : r);
+    return [...ran("sync"), dnatResult, ...ran("publish"), ...notify];
+  }
+
+  /** fw.rs `path`: the problem a rule above the jump makes for the follow forward. */
+  function shadowLine(rule) {
+    const iface = rule.interface || config.general.wan_interface || "ppp0";
+    return `PREROUTING 前面的规则拦下了 ${iface} ${rule.proto} ${rule.local_port} 的流量：-A PREROUTING -i ${iface} -p ${rule.proto} -m ${rule.proto} --dport ${rule.local_port} -j RETURN`;
+  }
+
+  /** The channels a notify step sends to: its own, else the defaults. */
+  function notifySent(a) {
+    const ids = a.channel ? [a.channel] : [...config.notify.channels];
+    const names = ids.map((id) => config.channels.find((c) => c.id === id)?.name ?? id);
+    return { ids, message: `已发送：${names.join("、")}` };
   }
 
   function dnatTarget(rule, addr) {
@@ -477,6 +693,7 @@ export function createPreviewServer({
   // An older offline failure of the Plex rule, retried before the mapping above.
   {
     const time = nowSec() - 3 * 3600;
+    // Recorded by an older version: no seq, no DNAT step, only a notice summary.
     events.set("plex", [...(events.get("plex") ?? []), {
       time, kind: "retry", addr: `${PUBLIC_IP}:41004`, old: null, ok: false,
       steps: [
@@ -494,6 +711,10 @@ export function createPreviewServer({
     const failing = warning && index === 1;
     const live = running && rule.enabled;
     const starting = (startingUntil.get(rule.id) ?? 0) > Date.now();
+    const current = live && m && !failing && !starting ? m.addr : null;
+    const servers = new Set(rule.stun_servers.length ? rule.stun_servers : config.general.stun_servers).size;
+    const need = config.general.validate && servers >= 2 ? 2 : 1;
+    const evs = events.get(rule.id) ?? [];
     return {
       id: rule.id,
       name: rule.name,
@@ -501,19 +722,27 @@ export function createPreviewServer({
       proto: rule.proto,
       local_port: rule.local_port,
       phase: !live ? "" : failing ? "failing" : m && !starting ? "mapped" : "starting",
-      mapped: live && m && !failing && !starting ? m.addr : null,
+      mapped: current,
+      current,
+      last_mapped: m?.addr ?? null,
       servers: live ? (rule.stun_servers.length ? rule.stun_servers : config.general.stun_servers).slice(0, 2) : [],
       last_probe: live ? nowSec() - 40 : 0,
       error: failing ? "所有 STUN 服务器都没有响应（3 秒超时）" : "",
       keepalive: failing ? "www.example.com:80 连接超时" : "",
       busy: busy.has(rule.id),
       target_ok: live && rule.dnat.mode !== "none" ? !failing : null,
+      target_checked: live && rule.proto === "tcp" && rule.dnat.mode !== "none" ? nowSec() - 30 : 0,
       since: live && m ? m.since : 0,
       dnat: live && m ? dnatTarget(rule, m.addr) : null,
       history: m?.history ?? [],
-      last_event: events.get(rule.id)?.[0] ?? null,
+      last_event: evs[0] ?? null,
+      last_seq: evs.find((e) => e.seq)?.seq ?? 0,
+      trigger: live ? (triggers.get(rule.id) ?? "same") : "",
+      quorum: { need, servers, warning: config.general.validate && need < 2 ? "只配置了一台服务器，一台应答就采用" : "" },
       down_since: failing ? nowSec() - 12 * 60 - 30 : 0,
       session: live ? (sessions.get(rule.id) ?? 0) : 0,
+      history_rev: historyRev.get(rule.id) ?? 0,
+      conflict: "",
     };
   }
 
@@ -536,6 +765,10 @@ export function createPreviewServer({
       checked: p || app.interval === 0 ? 0 : nowSec() - (app.type === "plex" ? 300 : 120),
       port: p ? null : appPort(app),
       error: app.type === "plex" ? "读取 Plex 设置返回 401" : "",
+      // Download Station has no port API: the router checks the port over TCP.
+      source: p || app.interval === 0 ? "" : app.type === "downloadstation" ? "tcp" : "api",
+      tcp_checked: p || app.type !== "downloadstation" ? 0 : nowSec() - 90,
+      tcp_ok: p || app.type !== "downloadstation" ? null : true,
     };
   }
 
@@ -587,25 +820,52 @@ export function createPreviewServer({
 
   function status() {
     const rules = config.rules.map(ruleStatus);
+    // The follow rule whose last switch found its forward shadowed.
+    const follow = shadowed ? config.rules.find((r) => r.enabled && r.dnat.mode === "follow" && mappings.has(r.id)) : undefined;
+    snapshotSeq += 1;
     return {
-      version: "0.1.0",
+      version: VERSION,
       commit: "preview",
       pid: 4242,
+      boot_id: bootId,
+      snapshot_seq: snapshotSeq,
+      phase: "running",
       started,
       now: nowSec(),
-      wan: "ppp0",
+      wan: config.general.wan_interface || "ppp0",
       clock: true,
       fw: {
-        ok: true,
-        message: "",
+        ok: !follow,
+        message: follow ? `转发被拦截：${shadowLine(follow)}` : "",
+        warnings: warning
+          ? [`PREROUTING 前面的规则可能先处理 ppp0 的流量：-A PREROUTING -s 10.0.0.0/8 -i ppp0 -p tcp -m tcp --dport 41002 -j DNAT --to-destination 192.168.77.99:32400`]
+          : [],
         checked: fwChecked,
-        forwards: rules.filter((r) => r.dnat).length,
+        forwards: rules.filter((r) => r.dnat && r.id !== follow?.id).length,
         forward_dnat: true,
+        forward_detail: "",
       },
+      persist: { ok: true, message: "", degraded: "", quarantine_failed: false, held: 0 },
       rules,
       apps: config.apps.map(appStatus),
-      notify: config.notify.channels.length > 0 ? { time: nowSec() - 600, ok: true, message: "Bark 已接受" } : null,
+      notify: config.notify.channels.length > 0
+        ? {
+            time: nowSec() - 600, ok: !warning, message: warning ? "部分渠道发送失败" : "已发送", kind: "failure",
+            channels: [
+              { id: "bark", state: "delivered", attempts: 1, error: "" },
+              ...(warning ? [{ id: "tg", state: "failed", attempts: 4, error: "连接超时", code: "send_failed" }] : []),
+            ],
+          }
+        : null,
     };
+  }
+
+  /** Why a test must not run: no version, or not the version saved now (rpc.rs confirmed). */
+  function stale(input) {
+    const seen = input?.config_version;
+    if (typeof seen !== "string" || seen === "") return { conflict: true, code: "version_required", config_version: configVersion() };
+    if (seen !== configVersion()) return { conflict: true, code: "config_conflict", config_version: configVersion() };
+    return null;
   }
 
   function needRunning() {
@@ -622,10 +882,14 @@ export function createPreviewServer({
     load: () => ({
       config: forUi(config),
       secrets: savedPaths(config),
+      redacted: redacted(config),
+      scripts: scripts(config),
+      config_version: configVersion(),
       enabled,
       running,
-      version: "0.1.0",
-      wan: "ppp0",
+      version: VERSION,
+      wan: config.general.wan_interface || "ppp0",
+      auto_wan: "ppp0",
       ssh_pubkey: pubkey,
       ui: { ...ui },
       lan_ip: LAN_IP,
@@ -639,22 +903,39 @@ export function createPreviewServer({
     }),
     status: () => (running ? { running: true, status: status() } : { running: false }),
     save: (input) => {
-      if (!input?.config) throw new BackendError("缺少配置");
+      if (!input?.config) throw new BackendError("缺少配置", "bad_request");
+      // A save names the version it edited; another writer may have changed the file since.
+      if (typeof input.base_version !== "string" || input.base_version === "") {
+        return { saved: false, conflict: true, code: "version_required", config_version: configVersion() };
+      }
+      if (input.base_version !== configVersion()) {
+        return { saved: false, conflict: true, code: "config_conflict", config_version: configVersion() };
+      }
       const next = clone(input.config);
-      mergeSecrets(next, config, Array.isArray(input.clear) ? input.clear : []);
-      const issues = validate(next);
-      if (issues.length) return { saved: false, issues };
+      const list = (v) => (Array.isArray(v) ? v : []);
+      const reenter = mergeSecrets(next, config, { clear: list(input.clear), fresh: list(input.fresh), keep: list(input.keep), renamed: list(input.renamed) });
+      const issues = [...reenter, ...validate(next)];
+      next.apps.forEach((app, i) => {
+        // device_key is written by plex_link only.
+        const old = config.apps.find((a) => a.id === app.id);
+        if (app.type === "plex" && app.device_key && app.device_key !== old?.device_key) {
+          issues.push({ path: `apps.${i}.device_key`, code: "read_only" });
+        }
+      });
+      if (issues.length) return { saved: false, issues, config_version: configVersion() };
       const oldIds = new Set(config.rules.map((r) => r.id));
       const before = config;
       const starts = running
         ? [...restartedRules(before, next, "ppp0"), ...next.rules.filter((r) => r.enabled && !oldIds.has(r.id))]
         : [];
       const saved = new Map(starts.map((r) => [r.id, mappings.get(r.id)?.addr ?? null]));
+      const seqs = new Map(starts.map((r) => [r.id, events.get(r.id)?.find((e) => e.seq)?.seq ?? 0]));
       for (const app of next.apps) {
         const before = config.apps.find((a) => a.id === app.id);
         if (before && JSON.stringify(before) !== JSON.stringify(app)) paused.delete(app.id);
       }
       config = next;
+      wrote();
       for (const id of [...mappings.keys()]) if (!config.rules.some((r) => r.id === id && r.enabled)) mappings.delete(id);
       for (const id of [...events.keys()]) if (!config.rules.some((r) => r.id === id)) events.delete(id);
       if (running) for (const rule of config.rules) if (rule.enabled && !mappings.has(rule.id) && oldIds.has(rule.id)) mapRule(rule);
@@ -662,25 +943,29 @@ export function createPreviewServer({
       // A new local port gets a new public port; other restarts keep the address.
       const restarted = starts.map((rule) => {
         const old = before.rules.find((r) => r.id === rule.id);
+        sessions.set(rule.id, ++sessionSeq);
         if (old?.enabled && old.local_port !== rule.local_port && saved.get(rule.id)) {
           mapRule(rule, "changed", saved.get(rule.id));
+        } else {
+          triggers.set(rule.id, "same");
         }
-        sessions.set(rule.id, ++sessionSeq);
         startingUntil.set(rule.id, Date.now() + asyncStepMs * 3);
-        return { id: rule.id, session: sessionSeq, saved: saved.get(rule.id) };
+        return { id: rule.id, session: sessionSeq, saved: saved.get(rule.id), seq: seqs.get(rule.id) };
       });
-      return { saved: true, reloaded: running, restarted };
+      return { saved: true, config_version: configVersion(), reloaded: running, restarted };
     },
     enable: () => {
       enabled = true;
+      if (toggleFail) return { enabled, running, daemon: running ? "running" : "stopped", watchdog: false, ok: false, code: toggleFail };
       running = true;
       syncMappings();
-      return { enabled: true, running: true };
+      return { enabled: true, running: true, daemon: "running", watchdog: true, ok: true };
     },
     disable: () => {
       enabled = false;
+      if (toggleFail) return { enabled, running, daemon: running ? "running" : "stopped", watchdog: false, fw_cleared: false, ok: false, code: toggleFail };
       running = false;
-      return { enabled: false, running: false };
+      return { enabled: false, running: false, daemon: "stopped", watchdog: false, fw_cleared: true, ok: true };
     },
     probe: (input) => {
       needRunning();
@@ -690,6 +975,7 @@ export function createPreviewServer({
     resync: (input) => {
       needRunning();
       const rule = findRule(input?.rule);
+      if (!mappings.has(rule.id)) throw new BackendError("没有当前映射", "no_mapping");
       busy.add(rule.id);
       const t = setTimeout(() => {
         busy.delete(rule.id);
@@ -710,21 +996,50 @@ export function createPreviewServer({
     },
     events: (input) => ({ events: events.get(input?.rule) ?? [] }),
     test_step: (input) => {
-      const rule = findRule(input?.rule);
+      // Runs only the config the page confirmed (ui-rpc §3 test_step, rpc.rs confirmed).
+      const refused = stale(input);
+      if (refused) return { tested: false, ...refused };
+      if (staleTests > 0) {
+        staleTests -= 1;
+        throw new BackendError("守护进程还没有加载这份配置", "config_stale");
+      }
+      // The order of ui-rpc §3 test_step; the daemon runs it once on the rule's worker.
+      const rule = config.rules.find((r) => r.id === input?.rule);
+      if (!rule) throw new BackendError(`规则 ${input?.rule} 不存在`, "no_rule");
       const a = rule.steps.find((x) => x.id === input?.step);
-      if (!a) throw new BackendError(`步骤 ${input?.step} 不存在`);
-      if (!mappings.has(rule.id)) throw new BackendError("规则还没有公网映射");
+      if (!a) throw new BackendError(`步骤 ${input?.step} 不存在`, "no_step");
+      if (a.review) throw new BackendError("步骤待确认", "needs_review");
+      if (!rule.enabled || !a.enabled) throw new BackendError("规则或步骤已停用", "disabled");
+      if (!running) throw new BackendError("守护进程未运行", "not_running");
+      if (busy.has(rule.id)) throw new BackendError("正在执行流程", "busy");
+      // Notify steps need a current mapping too.
+      const addr = ruleStatus(rule, config.rules.indexOf(rule)).current;
+      if (!addr) throw new BackendError("没有当前映射", "no_mapping");
       const head = { id: a.id, name: a.name, type: a.type, stage: a.stage };
-      if (a.review) return { ...head, status: "skipped", message: "导入的步骤需要确认后才会执行", attempts: 0, ms: 0 };
-      if (a.type === "ssh" && !pubkey) return { ...head, status: "failed", message: "没有 SSH 密钥", attempts: 1, ms: 3 };
-      const port = mappings.get(rule.id).addr.split(":")[1];
-      const message = { notify: "已发送", http: "HTTP 200", gist: "已更新 Gist", ssh: "退出码 0", script: "退出码 0", app: `端口已是 ${port}` }[a.type];
-      return { ...head, status: "ok", message, attempts: 1, ms: 412 };
+      onRun?.("test_step", input);
+      if (a.type === "ssh" && !pubkey) return { ...head, status: "failed", message: "没有 SSH 密钥", attempts: 1, ms: 3, timed: true };
+      if (a.type === "notify") {
+        const sent = notifySent(a);
+        return { ...head, status: "ok", reason: "sent", params: { sent: sent.ids }, message: sent.message, attempts: 1, ms: 412, timed: true };
+      }
+      const port = addr.split(":")[1];
+      const message = { http: "HTTP 200", gist: "已更新 Gist", ssh: "完成（退出码 0）", script: "完成（退出码 0）", app: `端口已是 ${port}` }[a.type];
+      return { ...head, status: "ok", message, attempts: 1, ms: 412, timed: true };
+    },
+    inspect_step: (input) => {
+      const rule = config.rules.find((r) => r.id === input?.rule);
+      const a = rule?.steps.find((x) => x.id === input?.step);
+      if (!a) throw new BackendError(`步骤 ${input?.step} 不存在`, "no_step");
+      if (a.type !== "script") throw new BackendError("不是脚本步骤", "bad_request");
+      return { script: scrub(a.script, config), review: a.review, config_version: configVersion() };
     },
     test_channel: (input) => {
+      const refused = stale(input);
+      if (refused) return { sent: false, ...refused };
       const ch = config.channels.find((c) => c.id === input?.channel);
-      if (!ch) throw new BackendError(`渠道 ${input?.channel} 不存在`);
-      return { message: { bark: "Bark 已接受", telegram: "Telegram 已接受", webhook: "HTTP 200" }[ch.type] };
+      if (!ch) throw new BackendError(`渠道 ${input?.channel} 不存在`, "no_channel");
+      onRun?.("test_channel", input);
+      return { sent: true, message: { bark: "Bark 已接受", telegram: "Telegram 已接受", webhook: "HTTP 200" }[ch.type] };
     },
     app_check: (input) => {
       const app = config.apps.find((a) => a.id === input?.app);
@@ -757,6 +1072,7 @@ export function createPreviewServer({
         ],
         mapping: "independent",
         filtering: proto === "udp" ? "address_port" : "unknown",
+        filtering_detail: proto === "udp" ? "" : "TCP 不检测过滤行为",
         nat_type: proto === "udp" ? 3 : 0,
         mapped,
         summary: proto === "udp" ? "映射与目标无关，过滤与地址和端口有关：端口受限锥形 NAT。" : "TCP 只检测映射行为。",
@@ -768,23 +1084,30 @@ export function createPreviewServer({
       return { pubkey };
     },
     ssh_import: (input) => {
-      const key = String(input?.key ?? "");
-      if (!/PRIVATE KEY/.test(key)) throw new BackendError("无法识别的私钥格式");
-      pubkey = `ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAI${fakeKey(key.length)} imported`;
+      if ((input?.key_b64 === undefined) === (input?.key === undefined)) throw new BackendError("key_b64 和 key 二选一", "bad_request");
+      const bytes = input.key_b64 !== undefined ? Buffer.from(String(input.key_b64), "base64") : Buffer.from(String(input.key));
+      if (bytes.length < 1 || bytes.length > 16 * 1024) throw new BackendError("私钥大小应为 1 字节到 16 KiB");
+      // OpenSSH and PEM keys are text; a dropbear key starts with its key type.
+      const text = bytes.toString("latin1");
+      if (!/PRIVATE KEY/.test(text) && !text.includes("ssh-ed25519")) throw new BackendError("无法识别的私钥格式");
+      pubkey = `ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAI${fakeKey(bytes.length)} imported`;
       return { pubkey };
     },
+    // Two steps (ui-rpc §3 ssh_trust): read the host keys, then trust one and log in.
     ssh_trust: (input) => {
       if (!pubkey) throw new BackendError("没有 SSH 密钥");
       const target = String(input?.target ?? "");
+      const m = /^([A-Za-z0-9._][A-Za-z0-9._-]*)@([A-Za-z0-9.][A-Za-z0-9.-]*)$/.exec(target);
+      if (!m) throw new BackendError("目标格式应为 用户@主机", "bad_request");
+      const host = m[2];
       const port = Number(input?.port) || 22;
-      return {
-        lines: [
-          `已连接 ${target}，端口 ${port}`,
-          `主机密钥：ssh-ed25519 SHA256:${fakeKey(target.length + port).slice(0, 43)}`,
-          "已写入 known_hosts",
-          "登录检查：成功",
-        ],
-      };
+      const fingerprint = `SHA256:${fakeKey(host.length + port).slice(0, 43)}`;
+      if (input?.fingerprint === undefined) {
+        return { stage: "probe", host, port, fingerprints: [fingerprint], lines: [`${host} ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAI${fakeKey(port)}`] };
+      }
+      if (input.fingerprint !== fingerprint) throw new BackendError("主机密钥的指纹不符，没有写入");
+      const login = !host.includes("deny");
+      return { stage: "trusted", host, port, fingerprint, login, error: login ? "" : "认证失败：对方没有接受密钥" };
     },
     import_lucky: (input) => {
       if (input?.json !== undefined) {
@@ -799,16 +1122,27 @@ export function createPreviewServer({
       const taken = new Set(config.rules.map((r) => r.id));
       let id = "lucky-nas";
       for (let i = 2; taken.has(id); i++) id = `lucky-nas-${i}`;
+      // Callback scripts may hold credentials: they come along only when asked.
+      const scripts = input?.include_scripts === true;
       config.rules.push({
         id, name: "NAS 网页（Lucky）", enabled: false, proto: "tcp", local_port: 41003, interface: "",
         stun_servers: [], keepalive_hosts: [], keepalive_interval: 25, probe_interval: 300, timeout: 3, retry_interval: 10,
         dnat: { mode: "follow", host: "192.168.77.20", port: 0 },
         note: "", alerts: { mode: "global", channels: [] },
-        steps: [
-          step({ id: "hook", name: "Lucky 回调脚本", type: "script", stage: "publish", enabled: false, review: true, script: 'echo "$PUBLIC_ADDR" > /tmp/nas-addr\n' }),
-        ],
+        steps: scripts
+          ? [step({ id: "lucky-script", name: "Lucky 回调脚本", type: "script", stage: "publish", enabled: false, review: true, script: 'curl -s "https://example.com/hook?token=preview-hook-token&addr=$PUBLIC_ADDR"\n' })]
+          : [],
       });
-      return { imported: [id], skipped: [{ name: "IPv6 测试", reason: "不支持 IPv6 规则" }] };
+      wrote();
+      return {
+        imported: [id],
+        skipped: [{ name: "IPv6 测试", reason: "不支持 IPv6 规则" }],
+        found: 2,
+        over_limit: 0,
+        review: scripts ? [{ rule: id, step: "lucky-script" }] : [],
+        scripts_skipped: scripts ? [] : [{ rule: id, step: "lucky-script" }],
+        reloaded: running,
+      };
     },
     ui: (input) => {
       if (input?.lang !== undefined) ui.lang = input.lang;
@@ -821,7 +1155,7 @@ export function createPreviewServer({
     const base = nowSec() - 3 * 3600;
     const stamp = (s) => new Date((base + s) * 1000).toISOString().replace("T", " ").slice(0, 19);
     const out = [
-      `${stamp(0)} 守护进程启动，版本 0.1.0`,
+      `${stamp(0)} 守护进程启动，版本 ${VERSION}`,
       `${stamp(1)} 读取配置：${config.rules.length} 条规则`,
       `${stamp(2)} 写入 DNAT 链 RATATOSKR_PREROUTING`,
     ];
@@ -843,7 +1177,8 @@ export function createPreviewServer({
       results.set(rid, { v: 1, rid, target, state: "done", data: run() });
     } catch (error) {
       const message = error instanceof BackendError ? error.message : "内部错误";
-      results.set(rid, { v: 1, rid, target, state: "error", error: { message } });
+      const code = error instanceof BackendError ? error.code : undefined;
+      results.set(rid, { v: 1, rid, target, state: "error", error: { message, ...(code ? { code } : {}) } });
     }
   }
 
@@ -865,11 +1200,16 @@ export function createPreviewServer({
       return;
     }
     const pin = { code: "K7QX", url: "https://plex.tv/link/?pin=K7QX", expires_in: 900 };
+    const url = app.url;
     later(1, () => results.set(rid, { v: 1, rid, target, state: "running", data: pin }));
     later(8, () => finish(rid, target, () => {
+      // The connection changed while the code was out (ui-rpc §3 plex_link).
+      const now = config.apps.find((a) => a.id === app.id);
+      if (now !== app || now.url !== url) throw new BackendError("连接在关联期间被修改", "link_conflict");
       app.device_key = "preview-device-key";
       app.token = "";
-      return { linked: true };
+      wrote();
+      return { linked: true, config_version: configVersion(), reloaded: running };
     }));
   }
 
@@ -892,6 +1232,19 @@ export function createPreviewServer({
     }
     if (!handler || (kind === "a") !== ASYNC_TARGETS.has(target)) {
       results.set(rid, { v: 1, rid, target, state: "error", error: { code: "bridge_bad_request" } });
+      return true;
+    }
+    if (maintenance && !READ_ONLY.has(target)) {
+      results.set(rid, { v: 1, rid, target, state: "error", error: { code: "bridge_maintenance" } });
+      return true;
+    }
+    if (lifeBusy && (target === "enable" || target === "disable")) {
+      results.set(rid, { v: 1, rid, target, state: "error", error: { code: "bridge_busy" } });
+      return true;
+    }
+    const extra = input && typeof input === "object" ? Object.keys(input).filter((k) => !(INPUT_FIELDS[target] ?? []).includes(k)) : [];
+    if (extra.length > 0) {
+      results.set(rid, { v: 1, rid, target, state: "error", error: { code: "bad_request", message: `未知字段：${extra.join(", ")}` } });
       return true;
     }
     if (kind === "s") {
@@ -991,6 +1344,12 @@ export function createPreviewServer({
     for (const timer of timers) clearTimeout(timer);
     timers.clear();
   });
+  // Tests: a target's answer without the bridge, after its field check.
+  server.call = (target, input) => {
+    const extra = Object.keys(input ?? {}).filter((k) => !(INPUT_FIELDS[target] ?? []).includes(k));
+    if (extra.length > 0) throw new BackendError(`未知字段：${extra.join(", ")}`, "bad_request");
+    return handlers[target](input === undefined ? null : clone(input));
+  };
   return server;
 }
 
