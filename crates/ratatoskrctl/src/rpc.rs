@@ -461,11 +461,11 @@ fn load(paths: &Paths) -> Res {
         "enabled": enabled,
         "running": running(paths),
         "version": ratatoskr_core::VERSION,
-        "wan": router::wan_interface(&runner, &cfg.general.wan_interface),
-        "auto_wan": router::wan_interface(&runner, ""),
+        "wan": router::wan_interface(&runner, &cfg.general.wan_interface).unwrap_or_default(),
+        "auto_wan": router::wan_interface(&runner, "").unwrap_or_default(),
         "ssh_pubkey": pubkey,
         "ui": {"lang": dbus_get(&runner, "ratatoskr_ui_lang"), "mode": dbus_get(&runner, "ratatoskr_ui_mode")},
-        "lan_ip": router::nvram(&runner, "lan_ipaddr"),
+        "lan_ip": router::nvram(&runner, "lan_ipaddr").unwrap_or_default(),
         "defaults": {
             "stun_servers": config::DEFAULT_STUN_SERVERS,
             "keepalive_hosts": config::DEFAULT_KEEPALIVE_HOSTS,
@@ -859,7 +859,8 @@ fn inspect_step(paths: &Paths, a: &StepArg) -> Res {
 
 fn nat_check(paths: &Paths, a: NatArg) -> Res {
     let cfg = Config::load(&paths.config())?;
-    let wan = router::wan_interface(&SystemRunner, &cfg.general.wan_interface);
+    let wan = router::wan_interface(&SystemRunner, &cfg.general.wan_interface)
+        .map_err(|e| format!("无法读取 WAN 接口：{e}"))?;
     let rep = diag::nat_check(
         a.proto.unwrap_or(config::Proto::Udp),
         (!wan.is_empty()).then_some(wan),

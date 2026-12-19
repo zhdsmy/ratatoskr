@@ -765,15 +765,16 @@ pub fn upgrade_config(paths: &crate::paths::Paths, lock: &str) -> Result<(), Str
     let before = ratatoskr_sys::fsx::read_optional(&paths.config()).map_err(|e| format!("读取配置文件：{e}"))?;
     if let Some(notes) = upgrade_file(&paths.config(), &paths.config_v1())? {
         record(paths, "migrate", lock, before.as_deref(), read_rev(paths))?;
-        // The conversion runs once; its lines belong in the log the page shows.
-        crate::log::init(&paths.log());
-        crate::info!(
-            "config",
+        // The conversion runs once; its lines belong in the log the page
+        // shows, also when a command converts.
+        let log = paths.log();
+        let done = format!(
             "配置已升级到 schema {SCHEMA}，旧配置保存在 {}",
             paths.config_v1().display()
         );
+        crate::log::write_to(&log, crate::log::Level::Info, "config", &done);
         for n in notes {
-            crate::warn!("config", "{n}");
+            crate::log::write_to(&log, crate::log::Level::Warn, "config", &n);
         }
     }
     Ok(())
@@ -2600,12 +2601,13 @@ pub(crate) mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         let paths = crate::paths::Paths::under(&dir);
         std::fs::create_dir_all(&paths.config_dir).unwrap();
+        std::fs::create_dir_all(&paths.run_dir).unwrap();
         let (path, backup) = (paths.config(), paths.config_v1());
         let old = br#"{"schema": 1, "rules": [{"id": "r", "proto": "tcp", "local_port": 1, "actions": []}]}"#;
         std::fs::write(&path, old).unwrap();
-        // The log lines are not checked: the log sink is process-wide and
-        // the daemon tests move it while running in parallel.
         upgrade_config(&paths, "tok").unwrap();
+        let log = crate::log::tail(&paths.log(), 10);
+        assert!(log[0].contains(" info config 配置已升级到 schema 2"), "{log:?}");
         assert_eq!(std::fs::read(&backup).unwrap(), old);
         let rev = read_rev(&paths);
         assert_eq!((rev.by.as_str(), rev.lock.as_str()), ("migrate", "tok"));

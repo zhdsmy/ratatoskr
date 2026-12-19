@@ -4,6 +4,24 @@ All notable changes are listed here. Versions follow [Semantic Versioning](https
 
 ## [Unreleased]
 
+### Fixed
+
+- A failed `nvram` (for example while the router is out of memory) no
+  longer reads as "no WAN interface". The daemon keeps the WAN interface it
+  has and logs the error once. `doctor` shows the `nvram` error in its WAN
+  and firmware port forward checks, and `nat-check` and `fw-apply` without
+  the daemon stop with it.
+- In the rule editor, a custom step's type and stage sit side by side only
+  where the stage name fits; narrower pages stack them. A select no longer
+  grows past its column: a value too long ends with an ellipsis.
+
+### Changed
+
+- The daemon logs its WAN interface at start.
+- A command that converts a schema 1 config writes the conversion lines to
+  the service log and its other lines to stderr. Before, every later line
+  of that command also went to the service log.
+
 ## [0.5.1] - 2026-12-19
 
 ### Upgrade notes

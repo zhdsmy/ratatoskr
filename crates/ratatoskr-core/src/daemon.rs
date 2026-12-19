@@ -536,6 +536,8 @@ pub struct Shared {
     /// Rules not started because their port is taken: the reason.
     blocked: Mutex<BTreeMap<String, String>>,
     wan: Mutex<String>,
+    /// The last error reading the WAN interface; empty once it reads.
+    wan_error: Mutex<String>,
     fw: Mutex<FwStatus>,
     /// The plan last written and read back; `None` until the first.
     applied: Mutex<Option<fw::Plan>>,
@@ -829,8 +831,9 @@ pub fn port_conflict(runner: &dyn Runner, cfg: &Config, rule: &Rule) -> Option<S
             rule.local_port
         ));
     }
-    if router::nvram(runner, "vts_enable_x") == "1" {
-        let list = router::nvram(runner, "vts_rulelist");
+    // An unreadable nvram blocks no rule; `doctor` reports it.
+    if router::nvram(runner, "vts_enable_x").is_ok_and(|v| v == "1") {
+        let list = router::nvram(runner, "vts_rulelist").unwrap_or_default();
         if let Some(o) = crate::diag::vts_overlaps(cfg, &list)
             .into_iter()
             .find(|o| o.rule == rule.id)
@@ -858,7 +861,8 @@ pub fn apply_offline(runner: &dyn Runner, paths: &Paths) -> Result<(usize, Vec<S
     // A confirmation counts only for the record of this very file.
     let gens = Gens::next(&Gens::local("offline", &Config::default()), None, &cfg, paths, &sha);
     let st = State::load(&paths.state()).map_err(|e| format!("状态文件无法读取，不应用 DNAT：{e}"))?;
-    let wan = router::wan_interface(runner, &cfg.general.wan_interface);
+    let wan =
+        router::wan_interface(runner, &cfg.general.wan_interface).map_err(|e| format!("无法读取 WAN 接口：{e}"))?;
     let mut out = plan(&cfg, &st, &wan, &gens);
     let mut skipped = Vec::new();
     out.forwards.retain(|f| {
@@ -1258,6 +1262,7 @@ impl Shared {
             changing: Mutex::default(),
             blocked: Mutex::default(),
             wan: Mutex::default(),
+            wan_error: Mutex::default(),
             fw: Mutex::default(),
             applied: Mutex::default(),
             targets: Mutex::default(),
@@ -4476,9 +4481,26 @@ impl Shared {
         }
     }
 
-    /// Reads the WAN interface again; true when it changed.
+    /// Reads the WAN interface again; true when it changed. When nvram
+    /// cannot be read the interface stays as it was.
     fn refresh_wan(&self, cfg: &Config) -> bool {
-        let wan = router::wan_interface(self.runner.as_ref(), &cfg.general.wan_interface);
+        let wan = match router::wan_interface(self.runner.as_ref(), &cfg.general.wan_interface) {
+            Ok(w) => w,
+            Err(e) => {
+                let mut last = lock_of(&self.wan_error);
+                if *last != e {
+                    let cur = lock_of(&self.wan);
+                    if cur.is_empty() {
+                        warn!("daemon", "无法读取 WAN 接口：{e}");
+                    } else {
+                        warn!("daemon", "无法读取 WAN 接口，继续使用 {cur}：{e}");
+                    }
+                    *last = e;
+                }
+                return false;
+            }
+        };
+        lock_of(&self.wan_error).clear();
         let mut cur = lock_of(&self.wan);
         let changed = *cur != wan;
         if changed {
@@ -5113,7 +5135,7 @@ impl Shared {
     fn boot(self: &Arc<Self>) -> Result<(), String> {
         let _serial = lock_of(&self.reloading);
         let cfg = self.config();
-        *lock_of(&self.wan) = router::wan_interface(self.runner.as_ref(), &cfg.general.wan_interface);
+        self.refresh_wan(&cfg);
         self.clock
             .store(router::ntp_ready(self.runner.as_ref()), Ordering::Relaxed);
         self.start_outbox()?;
@@ -5227,7 +5249,6 @@ pub fn run(paths: Paths, runner: Arc<dyn Runner>, stop: Arc<AtomicBool>) -> Resu
     if let Err(e) = fsx::ensure_shared_dir(&paths.upload_dir, 0o755) {
         warn!("daemon", "状态目录不可写：{}：{e}", paths.upload_dir.display());
     }
-    crate::log::init(&paths.log());
     let _instance = lock::acquire(&paths.run_dir.join("ratatoskrd.lock"), Duration::ZERO)
         .map_err(|_| "守护进程已在运行".to_owned())?;
     upgrade_config(&paths)?;
@@ -5328,6 +5349,30 @@ mod tests {
         let root = std::env::temp_dir().join(format!("ratatoskr-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         root
+    }
+
+    #[test]
+    fn an_unreadable_nvram_keeps_the_wan() {
+        let root = temp_root("nvram-down");
+        let mut fake = bare_router();
+        fake.nvram.insert("wan0_proto".into(), "pppoe".into());
+        fake.nvram.insert("wan0_pppoe_ifname".into(), "ppp0".into());
+        let fake = Arc::new(fake);
+        let paths = Paths::under(&root);
+        let d = Shared::new(paths, fake.clone(), (Config::default(), String::new()), Arc::default());
+        let cfg = d.config();
+        assert!(d.refresh_wan(&cfg));
+        assert_eq!(*lock_of(&d.wan), "ppp0");
+        // Out of memory: `nvram` cannot start. The WAN stays.
+        fake.nvram_down.store(true, Ordering::SeqCst);
+        assert!(!d.refresh_wan(&cfg));
+        assert!(!d.refresh_wan(&cfg));
+        assert_eq!(*lock_of(&d.wan), "ppp0");
+        assert!(lock_of(&d.wan_error).contains("os error 12"));
+        fake.nvram_down.store(false, Ordering::SeqCst);
+        assert!(!d.refresh_wan(&cfg));
+        assert!(lock_of(&d.wan_error).is_empty());
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     fn done(a: SocketAddrV4, finished: u64) -> EventRecord {

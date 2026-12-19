@@ -215,7 +215,8 @@ export function StepEditor({
       )}
 
       {isCustom(action) && (
-        <div className="grid gap-4 @md:grid-cols-2">
+        // Side by side only where the longer stage name fits in a column.
+        <div className="grid gap-4 @2xl:grid-cols-2">
           <SelectField<CustomType>
             label={t("step.customType")}
             value={action.type as CustomType}

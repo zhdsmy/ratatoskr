@@ -331,7 +331,9 @@ export function SelectField<T extends string>({
         modal={false}
         container={overlays}
         disabled={disabled}
-        className="w-full"
+        // The trigger shrinks with its column and cuts a long value with
+        // an ellipsis, as a native select does, instead of leaving the page.
+        className="w-full min-w-0"
         {...describedBy(id, description, errors)}
         onValueChange={(next) => {
           if (next !== null && next !== undefined) onChange(next as T);

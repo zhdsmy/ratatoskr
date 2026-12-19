@@ -109,13 +109,13 @@ pub fn doctor(runner: &dyn Runner, paths: &Paths, daemon_running: bool) -> Vec<C
         ),
     });
     let wan = router::wan_interface(runner, &cfg.general.wan_interface);
-    out.push(if wan.is_empty() {
-        check("wan", "error", "未找到 WAN 接口")
-    } else if Path::new("/sys/class/net").join(&wan).exists() {
-        check("wan", "ok", wan.clone())
-    } else {
-        check("wan", "warn", format!("{wan} 当前不存在"))
+    out.push(match &wan {
+        Err(e) => check("wan", "error", format!("无法读取 WAN 接口：{e}")),
+        Ok(w) if w.is_empty() => check("wan", "error", "未找到 WAN 接口"),
+        Ok(w) if Path::new("/sys/class/net").join(w).exists() => check("wan", "ok", w.clone()),
+        Ok(w) => check("wan", "warn", format!("{w} 当前不存在")),
     });
+    let wan = wan.unwrap_or_default();
     out.push(if router::ntp_ready(runner) {
         check("clock", "ok", "已同步")
     } else {
@@ -147,16 +147,19 @@ pub fn doctor(runner: &dyn Runner, paths: &Paths, daemon_running: bool) -> Vec<C
 }
 
 fn rule_checks(runner: &dyn Runner, paths: &Paths, cfg: &Config, daemon_running: bool, out: &mut Vec<Check>) {
-    let overlaps = vts_overlaps(cfg, &router::nvram(runner, "vts_rulelist"));
-    let vts_on = router::nvram(runner, "vts_enable_x") == "1";
-    out.push(match overlaps.first() {
-        None => check("vts", "ok", "与固件端口转发无重叠"),
-        Some(o) if vts_on => check(
+    let vts = router::nvram(runner, "vts_rulelist").and_then(|list| {
+        let on = router::nvram(runner, "vts_enable_x")? == "1";
+        Ok((vts_overlaps(cfg, &list).into_iter().next(), on))
+    });
+    out.push(match vts {
+        Err(e) => check("vts", "warn", format!("无法读取固件端口转发：{e}")),
+        Ok((None, _)) => check("vts", "ok", "与固件端口转发无重叠"),
+        Ok((Some(o), true)) => check(
             "vts",
             "error",
             format!("规则 {} 的端口与固件端口转发「{}」重叠", o.rule, o.entry),
         ),
-        Some(o) => check(
+        Ok((Some(o), false)) => check(
             "vts",
             "warn",
             format!("规则 {} 与已停用的固件端口转发「{}」重叠", o.rule, o.entry),
@@ -441,6 +444,27 @@ fn summary(rep: &NatReport, answered: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn doctor_names_an_unreadable_nvram() {
+        let root = std::env::temp_dir().join(format!("ratatoskr-doctor-nvram-{}", std::process::id()));
+        let paths = Paths::under(&root);
+        std::fs::create_dir_all(&paths.config_dir).unwrap();
+        Config::default().save(&paths.config()).unwrap();
+        let r = crate::router::fake::FakeRunner::default();
+        r.nvram_down.store(true, std::sync::atomic::Ordering::SeqCst);
+        let checks = doctor(&r, &paths, true);
+        let _ = std::fs::remove_dir_all(&root);
+        let of = |name: &str| checks.iter().find(|c| c.name == name).unwrap();
+        assert_eq!(of("wan").level, "error");
+        assert!(
+            of("wan").detail.starts_with("无法读取 WAN 接口："),
+            "{}",
+            of("wan").detail
+        );
+        assert_eq!(of("vts").level, "warn");
+        assert!(of("vts").detail.contains("os error 12"), "{}", of("vts").detail);
+    }
 
     #[test]
     fn vts_overlap_parsing() {

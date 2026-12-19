@@ -237,6 +237,7 @@ fn config_restore(paths: &Paths, rest: &[String]) -> ExitCode {
 
 fn run_daemon(paths: Paths) -> Result<(), String> {
     rustix::process::umask(rustix::fs::Mode::from_raw_mode(0o077));
+    ratatoskr_core::log::init(&paths.log());
     let stop = Arc::new(AtomicBool::new(false));
     for sig in [signal_hook::consts::SIGTERM, signal_hook::consts::SIGINT] {
         signal_hook::flag::register(sig, Arc::clone(&stop)).map_err(|e| format!("信号：{e}"))?;
@@ -325,7 +326,8 @@ fn nat_check(paths: &Paths, rest: &[String], json: bool) -> Result<(), String> {
         }
     }
     let cfg = Config::load(&paths.config())?;
-    let wan = router::wan_interface(runner().as_ref(), &cfg.general.wan_interface);
+    let wan = router::wan_interface(runner().as_ref(), &cfg.general.wan_interface)
+        .map_err(|e| format!("无法读取 WAN 接口：{e}"))?;
     let device = (!wan.is_empty()).then_some(wan);
     let rep = diag::nat_check(proto, device, port, &cfg.general.stun_servers, Duration::from_secs(3));
     if json {
