@@ -464,11 +464,34 @@ sh "${SCRIPT}" start && fail "start reported a daemon that refuses the check as 
 ok "busy, starting, stopping and refused daemons are left alone"
 
 # No answer at all for 8 seconds: a hung daemon, confirmed as ours, ends.
+# Under qemu-user (an x86 CI host) /proc/<pid>/exe names the emulator, so
+# the daemon cannot be confirmed and the watchdog must leave it alone.
 echo 1 >"${FW}/ping.rc"
 echo '{"running":null,"code":"timeout"}' >"${FW}/ping.reply"
+pid=${before%% *}
+# shellcheck disable=SC2012
+exe=$(ls -l "/proc/${pid}/exe" 2>/dev/null | sed 's/.* -> //')
 sh "${SCRIPT}" watchdog
-"${REAL}" ping >/dev/null 2>&1
-[ $? -eq 3 ] || fail "a daemon that never answers was not ended"
+case "${exe}" in
+"${CTL}" | "${CTL} (deleted)")
+	"${REAL}" ping >/dev/null 2>&1
+	[ $? -eq 3 ] || fail "a daemon that never answers was not ended"
+	;;
+*)
+	[ "$(real_ident)" = "${before}" ] || fail "the watchdog ended a daemon it could not confirm (${exe})"
+	say "note - the daemon runs as ${exe}: emulated, so it must be left alone"
+	kill "${pid}"
+	i=0
+	until
+		"${REAL}" ping >/dev/null 2>&1
+		[ $? -eq 3 ]
+	do
+		[ "${i}" -lt 15 ] || fail "the daemon did not stop on TERM"
+		sleep 1
+		i=$((i + 1))
+	done
+	;;
+esac
 cp "${REAL}" "${CTL}.new" && mv -f "${CTL}.new" "${CTL}"
 rm -f "${FW}/ping.rc" "${FW}/ping.reply" "${REAL}"
 sh "${SCRIPT}" watchdog
