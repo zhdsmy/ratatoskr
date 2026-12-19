@@ -4,7 +4,28 @@ All notable changes are listed here. Versions follow [Semantic Versioning](https
 
 ## [Unreleased]
 
+## [0.5.1] - 2026-12-19
+
+### Upgrade notes
+
+- 0.5.0 was not published. Upgrading from 0.4.1 brings every 0.5.0 change
+  below, and its upgrade notes apply.
+
+### Fixed
+
+- The daemon's memory no longer grows without bound. Release builds up to
+  0.5.0 were linked with zig's own libc, whose `malloc` never returns memory
+  to the system and rarely reuses blocks freed on another thread. On a
+  router, 0.5.0 held about 650 MB (resident plus swap) after two days. The
+  router then could not start `iptables` or `nvram`, so DNAT steps failed
+  with "Out of memory" and "WAN interface not found". The binary is now
+  linked by `rust-lld` against the musl that ships with Rust (mallocng);
+  zig only compiles ring's C code. The build fails when the link map shows
+  `malloc` from anywhere else.
+
 ## [0.5.0] - 2026-12-17
+
+Not published; these changes were first released in 0.5.1.
 
 ### Upgrade notes
 
@@ -488,8 +509,9 @@ All notable changes are listed here. Versions follow [Semantic Versioning](https
   install and upgrade that keep the configuration and roll back on failure,
   uninstall, watchdog.
 
-[Unreleased]: https://github.com/zhdsmy/ratatoskr/compare/v0.5.0...HEAD
-[0.5.0]: https://github.com/zhdsmy/ratatoskr/compare/v0.4.1...v0.5.0
+[Unreleased]: https://github.com/zhdsmy/ratatoskr/compare/v0.5.1...HEAD
+[0.5.1]: https://github.com/zhdsmy/ratatoskr/compare/v0.4.1...v0.5.1
+[0.5.0]: https://github.com/zhdsmy/ratatoskr/commit/6b1763e375f99d556c690d69b4fe1ab3ef5f61db
 [0.4.1]: https://github.com/zhdsmy/ratatoskr/compare/v0.4.0...v0.4.1
 [0.4.0]: https://github.com/zhdsmy/ratatoskr/compare/v0.3.3...v0.4.0
 [0.3.3]: https://github.com/zhdsmy/ratatoskr/compare/v0.3.2...v0.3.3

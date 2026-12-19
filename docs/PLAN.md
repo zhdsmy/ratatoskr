@@ -67,7 +67,7 @@ cru watchdog ──────────────────────�
 
 ### Rust 约定（沿用 heimdall）
 
-- workspace `crates/*`，edition 2024，目标 `aarch64-unknown-linux-musl`，用 `cargo zigbuild --release --locked` 构建。
+- workspace `crates/*`，edition 2024，目标 `aarch64-unknown-linux-musl`，用 `scripts/build-ratatoskrctl.sh` 构建：`cargo zigbuild --release --locked`，zig 只编译 ring 的 C 代码，由 `rust-lld` 链接 Rust 自带的 musl（mallocng）。不能用 zig 链接：zig 0.17 的 libc 自带 malloc，不把内存还给系统，别的线程释放的内存也很少复用，0.5.0 在路由器上两天涨到 600 MB 以上。构建脚本用链接映射检查 malloc 的来源。
 - release profile：`opt-level="z"`、LTO、`panic=abort`、strip。依赖关闭默认 feature，TLS 用 rustls + ring + 内置根证书。
 - 体积预算先定为 4 MB 原始 / 2 MB gzip，M0 实测后再调整。
 - `unsafe_code=deny`，clippy 禁止 `unwrap`/`expect`，开 `-D warnings`，使用 cargo-deny。

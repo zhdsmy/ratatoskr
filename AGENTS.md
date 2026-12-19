@@ -10,7 +10,9 @@ and owns the follow-up actions (DNAT, notifications, app port sync). Read
 - Use `ratatoskr` as the module name and dbus prefix (no underscores). Do not
   reuse Lucky's module name, dbus keys, or file paths.
 - Rust: workspace `crates/*`, edition 2024, target
-  `aarch64-unknown-linux-musl`, `cargo zigbuild --release --locked`. Keep
+  `aarch64-unknown-linux-musl`, built by `scripts/build-ratatoskrctl.sh`
+  (`cargo zigbuild --release --locked`, linked by `rust-lld` against Rust's
+  musl). Never link with zig: its libc malloc does not return memory. Keep
   `unsafe_code = "deny"`, deny clippy `unwrap`/`expect`, and keep the release
   binary inside the size budget in `docs/PLAN.md`.
 - Router scripts run under BusyBox `/bin/sh` 1.25: no bashisms, use `type`
