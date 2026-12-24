@@ -1077,7 +1077,7 @@ export function createPreviewServer({
     },
     app_check: (input) => {
       const app = config.apps.find((a) => a.id === input?.app);
-      if (!app) throw new BackendError(`连接 ${input?.app} 不存在`);
+      if (!app) throw new BackendError("应用连接不存在，可能已经删除");
       return appCheck(app);
     },
     // Known here so that `dispatch` takes it; `linkPlex` answers.
@@ -1087,19 +1087,19 @@ export function createPreviewServer({
       { name: "config", level: "ok", detail: `${config.rules.length} 条规则` },
       { name: "wan", level: "ok", detail: "ppp0" },
       { name: "clock", level: "ok", detail: "已同步" },
-      { name: "tools", level: "ok", detail: "iptables curl dbclient" },
-      { name: "forward", level: "ok", detail: "防火墙放行转发的连接" },
-      { name: "dnat", level: "ok", detail: "2 条转发" },
+      { name: "tools", level: "ok", detail: "iptables iptables-restore conntrack dbclient dropbearkey" },
+      { name: "forward", level: "ok", detail: "防火墙已放行转发" },
+      { name: "dnat", level: "ok", detail: "2 条转发，排在 PREROUTING 表的第 1 条" },
       healthy
-        ? { name: "vts", level: "ok", detail: "与路由器自带的端口转发无重叠" }
-        : { name: "vts", level: "warn", detail: "规则 plex 与已停用的路由器端口转发「web」重叠" },
+        ? { name: "vts", level: "ok", detail: "和路由器自带的端口转发没有冲突" }
+        : { name: "vts", level: "warn", detail: "规则 plex 的端口和已关闭的端口转发「web」重复，重新打开它就会冲突" },
       // Listed only when a step needs the key (diag.rs).
-      ...(pubkey ? [] : [{ name: "ssh", level: "error", detail: "有 SSH 步骤但还没有密钥" }]),
+      ...(pubkey ? [] : [{ name: "ssh", level: "error", detail: "规则里有 SSH 步骤，但还没有密钥，到「设置」里生成或导入" }]),
     ],
     nat_check: (input) => {
       const proto = input?.proto === "tcp" ? "tcp" : "udp";
       const mapping = typeof nat === "string" ? nat : nat[proto];
-      if (mapping === "error") throw new BackendError("读不到外网接口（WAN）");
+      if (mapping === "error") throw new BackendError("读不出外网接口，到「设置」里填写：nvram get wan_primary：exit 1");
       // One answer cannot tell; a symmetric NAT shows every server another port.
       const answered = mapping === "unknown" ? 1 : 3;
       const answers = DEFAULT_STUN.slice(0, 3).map((server, i) =>
@@ -1114,8 +1114,10 @@ export function createPreviewServer({
         filtering_detail: "",
         nat_type: kind,
         mapped: answers[0][1],
-        summary: `${{ 3: "NAT3 端口受限锥形", 4: "NAT4 对称型" }[kind] ?? "类型未定"}：${
-          { independent: "公网地址不变，可用于穿透", dependent: "公网地址随服务器变化，无法穿透" }[mapping] ?? "应答的服务器不足两台，无法判断"}`,
+        summary: `${
+          { independent: "公网端口对所有目标都一样，可以穿透", dependent: "公网端口随目标变化，不能穿透" }[mapping] ?? "应答的服务器不到两台，没法判断能不能穿透"}。${
+          { 3: "NAT3 端口受限锥形", 4: "NAT4 对称型" }[kind] ?? "NAT 类型未定"}，${
+          proto === "tcp" ? "TCP 不检测过滤方式" : mapping === "unknown" ? "服务器不支持检测过滤方式" : "按地址和端口过滤外来的连接"}`,
       };
     },
     lan_hosts: () => {
@@ -1200,20 +1202,20 @@ export function createPreviewServer({
     const base = nowSec() - 3 * 3600;
     const stamp = (s) => new Date((base + s) * 1000).toISOString().replace("T", " ").slice(0, 19);
     const out = [
-      `${stamp(0)} 后台服务启动，版本 ${VERSION}`,
-      `${stamp(1)} 读取配置：${config.rules.length} 条规则`,
-      `${stamp(2)} 写入转发规则`,
+      `${stamp(0)} info daemon 启动 ${VERSION} (preview)`,
+      `${stamp(1)} info daemon WAN 接口：无 → ppp0`,
+      `${stamp(2)} info daemon 配置已重新加载`,
     ];
     let s = 3;
     for (const rule of config.rules) {
       const m = mappings.get(rule.id);
       if (!rule.enabled || !m) continue;
-      out.push(`${stamp(s++)} [${rule.id}] ${rule.proto} ${rule.local_port} 的公网地址是 ${m.addr}`);
+      out.push(`${stamp(s++)} info ${rule.id} 公网映射：${m.addr}`);
       const target = dnatTarget(rule, m.addr);
-      if (target) out.push(`${stamp(s++)} [${rule.id}] 转发到 ${target}`);
-      for (const a of rule.steps) if (a.enabled && !a.review) out.push(`${stamp(s++)} [${rule.id}] 步骤 ${a.id} 成功`);
+      if (target) out.push(`${stamp(s++)} info ${rule.id} DNAT → ${target}`);
+      for (const a of rule.steps) if (a.enabled && !a.review) out.push(`${stamp(s++)} info ${rule.id} 步骤 ${a.id} 成功`);
     }
-    for (let i = 0; i < 30; i++) out.push(`${stamp(60 + i * 300)} 自检：转发规则完整，防火墙放行`);
+    for (let i = 0; i < 30; i++) out.push(`${stamp(60 + i * 300)} info daemon 自检：转发规则完整，防火墙放行`);
     return out;
   }
 
@@ -1240,7 +1242,7 @@ export function createPreviewServer({
     const app = config.apps.find((a) => a.id === input?.app);
     if (!app || app.type !== "plex") {
       later(1, () => finish(rid, target, () => {
-        throw new BackendError(app ? "这个连接不是 Plex" : "连接不存在");
+        throw new BackendError(app ? "这个连接不是 Plex" : "应用连接不存在，可能已经删除");
       }));
       return;
     }
