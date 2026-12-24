@@ -1,7 +1,7 @@
 // The home page in a browser: the conclusion with what needs the user, the
 // rules, and how the add wizard and the rule editor take their place.
 import assert from "node:assert/strict";
-import { browserTest, choose, clickTab, openAddWizard, openBlankRule, openPreview, openRuleEditor, ready, tr, until, zh } from "./fixture.mjs";
+import { browserTest, choose, clickTab, en, layoutProblems, openAddWizard, openBlankRule, openPreview, openRuleEditor, ready, tr, until, zh } from "./fixture.mjs";
 
 async function open(t, options) {
   const preview = await openPreview(t, options);
@@ -216,3 +216,54 @@ browserTest("a service left running can be stopped again after its message is cl
   await button(main, "overview.disable").click();
   await page.getByRole("alertdialog", { name: zh["overview.disableConfirm"] }).waitFor();
 });
+
+// ---- Layout ------------------------------------------------------------------
+
+/** Everything the home page can complain about at once. */
+const TROUBLE = {
+  clock: false,
+  fw: {
+    ok: false, message: "转发被拦截：PREROUTING 前面的规则拦下了 ppp0 tcp 41001 的流量", forward_dnat: false,
+    warnings: ["-A PREROUTING -s 10.0.0.0/8 -i ppp0 -p tcp -m tcp --dport 41002 -j DNAT --to-destination 192.168.77.99:32400"],
+  },
+  persist: { ok: false, message: "写入 /koolshare/configs/ratatoskr/state.json 失败：设备上没有空间", degraded: "第 1 行不是 JSON", quarantine_failed: true, held: 3 },
+  rules: {
+    qb: { phase: "conflict", conflict: "external", current: null, error: "端口 41001 已被其他程序占用", busy: true },
+    plex: { target_ok: false, keepalive: "www.example.com:80 连接超时", quorum: { need: 1, servers: 1, warning: "只有 1 台服务器：一台应答即采用" } },
+  },
+};
+
+for (const lang of ["zh-CN", "en"]) {
+  const L = lang === "en" ? en : zh;
+  for (const colorScheme of ["light", "dark"]) {
+    browserTest(`the home page fits hosts of 754, 420, 360 and 320 px in every state (${lang}, ${colorScheme})`, async (t) => {
+      const states = [
+        ["trouble", { longData: true, statusPatch: TROUBLE }, "attention"],
+        ["off", { enabled: false, running: false }, "disabled"],
+        ["down", { running: false }, "stopped"],
+        ["new", { fresh: true }, "empty"],
+      ];
+      await Promise.all(states.map(async ([name, options, code]) => {
+        const { browser, url } = await openPreview(t, { lang, mode: colorScheme, ...options });
+        for (const width of [754, 420, 360, 320]) {
+          const page = await browser.newPage({ viewport: { width: width === 754 ? 1000 : width, height: 900 }, colorScheme, reducedMotion: "reduce" });
+          page.setDefaultTimeout(8000);
+          await page.goto(url);
+          await ready(page);
+          await page.evaluate((w) => (document.getElementById("ratatoskr-app").style.width = `${w}px`), width);
+          await page.getByRole("status").getByText(L[`overview.home.${code}`].split("{n}")[0]).waitFor();
+          if (name === "trouble") {
+            for (const details of await page.getByRole("button", { name: L["common.details"], exact: true }).all()) await details.click();
+          }
+          assert.deepEqual(await page.evaluate(layoutProblems), [], `${name} ${width}px`);
+          if (name === "new") {
+            await page.getByRole("button", { name: L["wizard.title"], exact: true }).click();
+            await page.getByRole("heading", { name: L["wizard.title"], exact: true }).waitFor();
+            assert.deepEqual(await page.evaluate(layoutProblems), [], `add wizard ${width}px`);
+          }
+          await page.close();
+        }
+      }));
+    });
+  }
+}

@@ -8,7 +8,7 @@ import { Button } from "@cloudflare/kumo/components/button";
 import { useApp, useHomeState } from "../../app/context";
 import { Advanced } from "../../components/Advanced";
 import { ConfirmDialog } from "../../components/ConfirmDialog";
-import { DetailItem, DetailList, SectionCard } from "../../components/SectionCard";
+import { DetailItem, SectionCard } from "../../components/SectionCard";
 import { formatTime, type HeaderState, type Problem } from "../../core/format";
 import { hasKey, translateOr } from "../../i18n";
 import type { ToggleReply } from "../../core/types";
@@ -193,7 +193,7 @@ function ServiceDetails() {
   const { fw, persist } = status ?? {};
   const unknown = <span className="text-kumo-subtle">{t("common.unknown")}</span>;
   return (
-    <DetailList>
+    <dl className="grid items-start gap-x-6 gap-y-3 @lg:grid-cols-2">
       <DetailItem label={t("overview.daemon")}>
         <span className="grid gap-1">
           <span className="flex flex-wrap items-center gap-2">
@@ -315,6 +315,6 @@ function ServiceDetails() {
           unknown
         )}
       </DetailItem>
-    </DetailList>
+    </dl>
   );
 }
