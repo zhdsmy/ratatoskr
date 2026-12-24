@@ -67,7 +67,7 @@ const verdict = (page, name) =>
   page.getByRole("status").locator("div").filter({ has: page.getByText(zh[`net.${name}`], { exact: true }) });
 
 /** Words a beginner must not meet before opening the details. */
-const JARGON = /DNAT|STUN|\bNAT\b|FORWARD|iptables|守护进程|映射|会话|探测|对账|流程|保活|联动|渠道|局域网主机|本地端口|目标端口|监听端口/;
+const JARGON = /DNAT|STUN|\bNAT\b|FORWARD|PREROUTING|iptables|conntrack|守护进程|映射|会话|探测|对账|流程|保活|联动|渠道|局域网主机|本地端口|目标端口|监听端口/;
 
 const button = (page, name) => page.getByRole("button", { name, exact: true });
 /** A choice of the add wizard: a button that starts with `title`. */
@@ -251,9 +251,11 @@ browserTest("without a device list the address is just typed", async (t) => {
 browserTest("from a new install to a rule without typing an address or meeting jargon", async (t) => {
   const { page, requests } = await open(t, { fresh: true, enabled: false, running: false });
   await openRules(page);
-  assert.doesNotMatch(await page.getByRole("list", { name: "开始使用" }).innerText(), JARGON);
+  // The whole page, not only what this test clicks.
+  const plain = async () => assert.doesNotMatch(await page.getByRole("main").innerText(), JARGON);
+  await plain();
   await button(page, "添加规则").click();
-  assert.doesNotMatch(await card(page, "添加规则").innerText(), JARGON);
+  await plain();
   await choice(page, "其他设备或服务").click();
   assert.equal(await focused(page.getByRole("heading", { name: "其他设备或服务", exact: true })), true);
   await choose(page, "选择设备", "NAS · 192.168.77.10");
@@ -262,11 +264,12 @@ browserTest("from a new install to a rule without typing an address or meeting j
   // Nobody to tell yet: no such choice, a hint instead.
   assert.equal(await page.getByRole("checkbox", { name: "地址变化时通知我" }).count(), 0);
   await page.getByText(/以后在「通知」页添加/).waitFor();
-  assert.doesNotMatch(await card(page, "其他设备或服务").innerText(), JARGON);
+  await plain();
   await button(page, "创建规则").click();
   await page.getByText(zh["wizard.off"], { exact: true }).waitFor();
   await page.getByRole("listitem").filter({ hasText: "192.168.77.10:5000" }).first().waitFor();
   assert.equal(await page.getByRole("heading", { name: "其他设备或服务" }).count(), 0);
+  await plain();
   assert.deepEqual(saves(requests).map((c) => c.rules.map(facts)), [[
     { name: "NAS", enabled: true, proto: "tcp", local_port: 41000, dnat: { mode: "fixed", host: "192.168.77.10", port: 5000 }, steps: [] },
   ]]);
