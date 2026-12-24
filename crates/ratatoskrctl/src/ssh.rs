@@ -36,7 +36,8 @@ fn scratch(dir: &Path, what: &str) -> PathBuf {
 
 fn ssh_lock(paths: &Paths) -> Result<lock::Lock, String> {
     fsx::ensure_dir(&paths.ssh_dir(), 0o700).map_err(|e| format!("创建 SSH 目录：{e}"))?;
-    lock::acquire(&paths.ssh_dir().join(".lock"), Duration::from_secs(10)).map_err(|e| format!("SSH 锁：{e}"))
+    lock::acquire(&paths.ssh_dir().join(".lock"), Duration::from_secs(10))
+        .map_err(|e| format!("SSH 密钥正被别的操作占用，稍后再试：{e}"))
 }
 
 fn exit_text(out: &Output) -> String {
@@ -52,13 +53,13 @@ fn public_of(runner: &dyn Runner, key: &Path) -> Result<String, String> {
     let arg = key.to_string_lossy().into_owned();
     let out = runner
         .run(&Cmd::new("dropbearkey", &["-y", "-f", &arg]).timeout(Duration::from_secs(10)))
-        .map_err(|e| format!("无法运行 dropbearkey：{}", e.kind()))?;
+        .map_err(|e| format!("没能运行密钥工具（dropbearkey）：{}", e.kind()))?;
     out.stdout
         .lines()
         .find(|l| l.starts_with("ssh-") || l.starts_with("ecdsa-"))
         .filter(|_| out.success())
         .map(|l| l.trim().replace("root@", "ratatoskr@"))
-        .ok_or_else(|| "dropbear 无法读取这个私钥（需要 dropbear 格式或未加密的 OpenSSH 格式）".to_owned())
+        .ok_or_else(|| "读不出这个私钥。只支持没有密码的 OpenSSH 私钥，或 Dropbear 格式".to_owned())
 }
 
 /// Puts the key at `tmp` in place of the stored key once dropbear reads
@@ -96,7 +97,7 @@ pub fn keygen(runner: &dyn Runner, paths: &Paths, force: bool) -> Result<String,
         }
         Err(e) => {
             let _ = std::fs::remove_file(&tmp);
-            Err(format!("无法运行 dropbearkey：{}", e.kind()))
+            Err(format!("没能运行密钥工具（dropbearkey）：{}", e.kind()))
         }
     }
 }
@@ -119,7 +120,7 @@ pub fn import(runner: &dyn Runner, paths: &Paths, data: &[u8]) -> Result<String,
         return Err(format!("密钥大小不对（应为 1 到 {KEY_LIMIT} 字节）"));
     }
     if !looks_like_key(data) {
-        return Err("这不是私钥文件（需要 dropbear 格式或未加密的 OpenSSH 格式）".into());
+        return Err("这不是私钥。只支持没有密码的 OpenSSH 私钥，或 Dropbear 格式".into());
     }
     let _guard = ssh_lock(paths)?;
     let tmp = scratch(&paths.ssh_dir(), "import");
@@ -223,7 +224,7 @@ pub fn probe(runner: &dyn Runner, paths: &Paths, target: &str, port: u16) -> Res
         .and_then(|()| {
             runner
                 .run(&dbclient(paths, &home, (&user, &host, port), true))
-                .map_err(|e| format!("无法运行 dbclient：{}", e.kind()))
+                .map_err(|e| format!("没能启动 SSH 客户端（dbclient）：{}", e.kind()))
         });
     let read = std::fs::read_to_string(home.join(".ssh/known_hosts")).unwrap_or_default();
     let _ = std::fs::remove_dir_all(&home);
@@ -236,7 +237,7 @@ pub fn probe(runner: &dyn Runner, paths: &Paths, target: &str, port: u16) -> Res
         .collect();
     if lines.is_empty() {
         let why = ssh_hint(&out.stderr).map_or_else(|| exit_text(&out), str::to_owned);
-        return Err(format!("没有读到主机密钥：{why}"));
+        return Err(format!("没有读到主机的指纹：{why}"));
     }
     let fingerprints = lines.iter().filter_map(|l| fingerprint(l)).collect();
     Ok(HostKeys {
@@ -277,7 +278,7 @@ pub fn confirm(
 ) -> Result<Trusted, String> {
     let keys = probe(runner, paths, target, port)?;
     if !keys.fingerprints.iter().any(|f| f == fingerprint) {
-        return Err("主机密钥与确认的指纹不一致，没有记录".into());
+        return Err("主机现在的指纹和你确认的不一样，没有信任它".into());
     }
     {
         let _guard = ssh_lock(paths)?;
@@ -288,7 +289,7 @@ pub fn confirm(
     let login = match runner.run(&dbclient(paths, &paths.ssh_home(), (&user, &host, port), false)) {
         Ok(out) if out.success() => Ok(()),
         Ok(out) => Err(ssh_hint(&out.stderr).map_or_else(|| exit_text(&out), str::to_owned)),
-        Err(e) => Err(format!("无法运行 dbclient：{}", e.kind())),
+        Err(e) => Err(format!("没能启动 SSH 客户端（dbclient）：{}", e.kind())),
     };
     Ok(Trusted {
         host: keys.host,

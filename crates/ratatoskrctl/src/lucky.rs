@@ -115,7 +115,7 @@ fn convert(v: &Value, taken: &HashSet<String>) -> Result<Rule, String> {
         .as_u64()
         .and_then(|p| u16::try_from(p).ok())
         .filter(|p| *p > 0)
-        .ok_or("没有本地端口")?;
+        .ok_or("规则里没有端口")?;
     let name = clean_name(v["Name"].as_str().unwrap_or(""));
     let name = if name.is_empty() {
         format!("Lucky {} {port}", proto.as_str())
@@ -225,7 +225,7 @@ pub fn merge(cfg: &mut Config, source: &Value, scripts: bool) -> Merged {
         {
             m.skipped.push((
                 label,
-                format!("已有规则使用 {} {}", rule.proto.as_str(), rule.local_port),
+                format!("已有规则用了 {} 端口 {}", rule.proto.as_str(), rule.local_port),
             ));
             continue;
         }
@@ -335,8 +335,8 @@ pub fn import(paths: &Paths, input: &LuckyArg) -> Result<Value, Fail> {
     };
     let m = {
         fsx::ensure_dir(&paths.config_dir, 0o700).map_err(|e| format!("创建配置目录：{e}"))?;
-        let _guard =
-            lock::acquire(&paths.config_lock(), Duration::from_secs(10)).map_err(|e| format!("配置锁：{e}"))?;
+        let _guard = lock::acquire(&paths.config_lock(), Duration::from_secs(10))
+            .map_err(|e| format!("配置正被别的操作占用，稍后再试：{e}"))?;
         if ratatoskr_core::maint::active(paths) {
             return Err(Fail::new(ratatoskr_core::maint::CODE, ratatoskr_core::maint::MESSAGE));
         }

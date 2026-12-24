@@ -208,20 +208,24 @@ fn accept(r: Round, need: usize) -> Result<Mapped, String> {
         });
     }
     if r.cut {
-        return Err("探测超出本轮时限，稍后重试".into());
+        return Err("这一轮没能在时限内查出公网地址，稍后重试".into());
     }
     if r.inconsistent() {
-        return Err("各 STUN 服务器返回的映射不同：NAT 按目标分配端口，无法用于入站".into());
+        return Err(
+            "各台 STUN 服务器看到的公网地址不一样：网络对每个目标用不同的端口（对称型 NAT），外网连不进来".into(),
+        );
     }
     if (1..need).contains(&r.endpoints) {
         return Err(format!(
-            "STUN 服务器解析后只有 {} 个不同的地址，少于需要一致的 {need} 个（同一地址只算一次）",
+            "STUN 服务器只有 {} 个不同的地址，核对公网地址至少要 {need} 个（同一地址只算一次）",
             r.endpoints
         ));
     }
     let answered = r.attempts.iter().filter(|a| a.result.is_ok()).count();
     if answered > 0 {
-        return Err(format!("只有 {answered} 台服务器应答，需要 {need} 台一致"));
+        return Err(format!(
+            "只有 {answered} 台 STUN 服务器应答，至少要 {need} 台的结果一致"
+        ));
     }
     let why: Vec<String> = r
         .attempts
@@ -230,9 +234,9 @@ fn accept(r: Round, need: usize) -> Result<Mapped, String> {
         .filter_map(|a| a.result.as_ref().err().map(|e| format!("{}：{e}", a.server)))
         .collect();
     if why.is_empty() {
-        Err("没有可用的 STUN 服务器".into())
+        Err("没有可以查询公网地址的 STUN 服务器".into())
     } else {
-        Err(format!("STUN 无应答（{}）", why.join("；")))
+        Err(format!("查询公网地址的 STUN 服务器都没有应答（{}）", why.join("；")))
     }
 }
 
@@ -276,7 +280,7 @@ impl TcpTransport {
 fn time_left(deadline: Instant) -> io::Result<Duration> {
     let d = deadline.saturating_duration_since(Instant::now());
     if d.is_zero() {
-        Err(io::Error::new(io::ErrorKind::TimedOut, "保活超时"))
+        Err(io::Error::new(io::ErrorKind::TimedOut, "请求超时"))
     } else {
         Ok(d)
     }
@@ -334,7 +338,7 @@ fn resolve_bounded(
             let _ = tx.send(resolve());
         }
     }))
-    .map_err(|_| io::Error::new(io::ErrorKind::WouldBlock, "无法启动域名解析线程"))?;
+    .map_err(|_| io::Error::new(io::ErrorKind::WouldBlock, "没能开始域名解析"))?;
     let answer = rx
         .recv_timeout(time_left(deadline)?)
         .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "域名解析超时"))?;
@@ -414,7 +418,7 @@ impl Transport for TcpTransport {
         // HEAD share it, each host at most one timeout of it. However many
         // hosts hang, the round ends by it.
         let deadline = round_deadline(budget.deadline, self.timeout);
-        let mut last = "没有保活主机".to_owned();
+        let mut last = "没有填写保活（keepalive）主机".to_owned();
         if let Some((stream, host)) = &mut self.conn {
             match ping(stream, host, deadline.min(Instant::now() + self.timeout)) {
                 Ok(()) => return Ka::Alive,
@@ -428,7 +432,7 @@ impl Transport for TcpTransport {
             }
             let now = Instant::now();
             if now >= deadline {
-                return Ka::Down(format!("{last}（本轮保活已超时）"));
+                return Ka::Down(format!("{last}（这一轮已经超时）"));
             }
             let idx = (self.next_host + i) % self.hosts.len();
             let host = self.hosts[idx].clone();
@@ -475,7 +479,7 @@ impl UdpTransport {
     /// interface may have been recreated).
     fn sock(&mut self) -> Result<&UdpSocket, String> {
         if self.sock.is_none() {
-            self.sock = Some(net::udp(&self.bind).map_err(|e| format!("绑定 UDP {}：{e}", self.bind.port))?);
+            self.sock = Some(net::udp(&self.bind).map_err(|e| format!("UDP 端口 {} 用不了：{e}", self.bind.port))?);
         }
         self.sock.as_ref().ok_or_else(String::new)
     }
@@ -805,7 +809,7 @@ mod tests {
         let start = Instant::now();
         let ka = t.keepalive(&Budget::until(Instant::now()));
         let took = start.elapsed();
-        assert!(matches!(ka, Ka::Down(ref e) if e.contains("本轮保活已超时")), "{ka:?}");
+        assert!(matches!(ka, Ka::Down(ref e) if e.contains("这一轮已经超时")), "{ka:?}");
         assert!(took < timeout + Duration::from_millis(150), "{took:?}");
         assert_eq!(
             count.load(std::sync::atomic::Ordering::SeqCst),
@@ -1027,10 +1031,7 @@ mod tests {
             endpoints: 1,
         };
         let e = accept(r, 2).unwrap_err();
-        assert!(
-            e.contains("只有 1 个不同的地址") && e.contains("需要一致的 2 个"),
-            "{e}"
-        );
+        assert!(e.contains("只有 1 个不同的地址") && e.contains("至少要 2 个"), "{e}");
     }
 
     #[test]

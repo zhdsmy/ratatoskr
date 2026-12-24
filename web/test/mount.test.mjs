@@ -433,7 +433,7 @@ browserTest("global notifications save the delay and restore a template", async 
   await unfold(page, "自定义通知内容");
   await page.getByRole("tab", { name: "同步失败", exact: true }).click();
   const title = page.getByLabel("标题", { exact: true });
-  assert.equal(await title.getAttribute("placeholder"), "{{name}} 联动失败");
+  assert.equal(await title.getAttribute("placeholder"), "{{name}} 同步失败");
   assert.match(await page.getByLabel("正文", { exact: true }).inputValue(), /请检查 NAS/);
   await page.getByRole("button", { name: "恢复默认", exact: true }).click();
   assert.equal(await page.getByLabel("正文", { exact: true }).inputValue(), "");

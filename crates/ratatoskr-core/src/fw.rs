@@ -104,9 +104,11 @@ fn transient(stderr: &str) -> bool {
 fn list(runner: &dyn Runner, chain: &str) -> Result<Option<String>, String> {
     let cmd = Cmd::new("iptables", &["-t", "nat", "-S", chain]);
     for attempt in 0..3 {
-        let out = runner.run(&cmd).map_err(|e| format!("无法运行 iptables：{e}"))?;
+        let out = runner
+            .run(&cmd)
+            .map_err(|e| format!("没能运行路由器的防火墙工具 iptables：{e}"))?;
         if out.truncated {
-            return Err(format!("{chain} 的列表过长被截断，不据此操作"));
+            return Err(format!("{chain} 里的规则太多，列表被截断，所以没有改动"));
         }
         if out.success() {
             return Ok(Some(out.stdout));
@@ -115,11 +117,11 @@ fn list(runner: &dyn Runner, chain: &str) -> Result<Option<String>, String> {
             return Ok(None);
         }
         if !(transient(&out.stderr) && attempt < 2) {
-            return Err(format!("读取 {chain} 失败：{}", out.summary()));
+            return Err(format!("读不出转发规则（{chain}）：{}", out.summary()));
         }
         std::thread::sleep(Duration::from_millis(300));
     }
-    Err(format!("读取 {chain} 失败"))
+    Err(format!("读不出转发规则（{chain}）"))
 }
 
 /// Reads our part of the nat table.
@@ -128,7 +130,7 @@ fn list(runner: &dyn Runner, chain: &str) -> Result<Option<String>, String> {
 /// `iptables -S` failed for another reason than a missing chain, or its
 /// output was cut.
 pub fn read_live(runner: &dyn Runner) -> Result<Live, String> {
-    let pre = list(runner, "PREROUTING")?.ok_or("PREROUTING 链不存在")?;
+    let pre = list(runner, "PREROUTING")?.ok_or("路由器里找不到转发表（PREROUTING）")?;
     let mut live = Live::default();
     for (i, line) in pre.lines().filter(|l| l.starts_with("-A PREROUTING")).enumerate() {
         live.prerouting.push(line.to_owned());
@@ -273,21 +275,21 @@ pub fn path(live: &Live, iface: &str, to: Option<(Proto, u16)>) -> (Vec<PathProb
     let mut warnings = Vec::new();
     let mut problem = |code, message: String| problems.push(PathProblem { code, message });
     if !live.chain_exists {
-        problem("missing", format!("{CHAIN} 链不存在"));
+        problem("missing", format!("插件的转发规则不见了（{CHAIN}）"));
     }
     if !live.unknown.is_empty() {
         problem(
             "mismatch",
-            format!("{CHAIN} 链中有 {} 条不认识的规则", live.unknown.len()),
+            format!("插件的转发规则里有 {} 条不认识的规则（{CHAIN}）", live.unknown.len()),
         );
     }
     if !live.odd_jumps.is_empty() {
-        problem("mismatch", "PREROUTING 跳转带有额外条件".into());
+        problem("mismatch", "插件的转发入口被加了额外条件".into());
     }
     let applies = |j: &str| j.is_empty() || j == iface;
     let jumps = live.jumps.iter().filter(|j| applies(j)).count();
     if jumps > 1 {
-        problem("mismatch", format!("{iface} 有重复的跳转"));
+        problem("mismatch", format!("{iface} 上的转发入口重复了"));
     }
     let first = live.prerouting.iter().position(|line| {
         let words: Vec<&str> = line.split_whitespace().collect();
@@ -298,12 +300,12 @@ pub fn path(live: &Live, iface: &str, to: Option<(Proto, u16)>) -> (Vec<PathProb
         }
     });
     let Some(first) = first else {
-        problem("missing", format!("{iface} 没有跳转到 DNAT 链"));
+        problem("missing", format!("{iface} 上缺少插件的转发入口"));
         return (problems, warnings);
     };
     let what = match to {
-        Some((proto, port)) => format!(" {iface} {} {port} 的流量", proto.as_str()),
-        None => format!(" {iface} 的流量"),
+        Some((proto, port)) => format!(" {iface} 上 {} {port} 的连接", proto.as_str()),
+        None => format!(" {iface} 上的连接"),
     };
     for line in &live.prerouting[..first] {
         if line
@@ -315,8 +317,8 @@ pub fn path(live: &Live, iface: &str, to: Option<(Proto, u16)>) -> (Vec<PathProb
             continue;
         }
         match shadows(line, iface, to) {
-            Some(true) => problem("shadowed", format!("PREROUTING 前面的规则拦下了{what}：{line}")),
-            Some(false) => warnings.push(format!("PREROUTING 前面的规则可能先处理 {iface} 的流量：{line}")),
+            Some(true) => problem("shadowed", format!("路由器上有别的规则先接走了{what}：{line}")),
+            Some(false) => warnings.push(format!("可能先接走 {iface} 上的连接：{line}")),
             None => {}
         }
     }
@@ -339,7 +341,7 @@ pub fn verify(plan: &Plan, live: &Live) -> Verdict {
         v.problems.push("转发规则与配置不一致".into());
     }
     if jumps != plan.interfaces() {
-        v.problems.push("PREROUTING 跳转缺失或重复".into());
+        v.problems.push("转发入口缺失或重复".into());
     }
     for f in &plan.forwards {
         let (problems, warnings) = path(live, &f.iface, Some((f.proto, f.port)));
@@ -415,7 +417,7 @@ fn jump(op: &str, iface: &str) -> String {
 /// last try.
 pub fn apply(runner: &dyn Runner, plan: &Plan) -> Result<(), String> {
     if plan.forwards.is_empty() || plan.forwards.iter().any(|f| f.iface.is_empty()) {
-        return Err("未找到 WAN 接口".to_owned());
+        return Err("没有找到外网接口，到「设置」里填写".to_owned());
     }
     let mut last = String::new();
     for attempt in 0..RESTORE_TRIES {
@@ -433,7 +435,7 @@ pub fn apply(runner: &dyn Runner, plan: &Plan) -> Result<(), String> {
                 if matches(plan, &read_live(runner)?) {
                     return Ok(());
                 }
-                last = "写入后回读不一致".to_owned();
+                last = "写入的转发规则和读回来的不一致".to_owned();
             }
             Ok(out) => last = format!("iptables-restore {}", out.summary()),
             Err(e) => last = format!("iptables-restore: {e}"),
@@ -543,9 +545,9 @@ pub struct ForwardCheck {
 pub fn forward_accepts_dnat(runner: &dyn Runner) -> ForwardCheck {
     let unknown = |detail: String| ForwardCheck { accepts: None, detail };
     let out = match runner.run(&Cmd::new("iptables", &["-S", "FORWARD"])) {
-        Err(e) => return unknown(format!("无法运行 iptables：{e}")),
-        Ok(out) if out.truncated => return unknown("FORWARD 列表过长被截断".into()),
-        Ok(out) if !out.success() => return unknown(format!("读取 FORWARD 失败：{}", out.summary())),
+        Err(e) => return unknown(format!("没能运行路由器的防火墙工具 iptables：{e}")),
+        Ok(out) if out.truncated => return unknown("防火墙规则太多，没有读全".into()),
+        Ok(out) if !out.success() => return unknown(format!("读不出防火墙规则：{}", out.summary())),
         Ok(out) => out.stdout,
     };
     let lines: Vec<&str> = out.lines().map(str::trim).collect();
@@ -567,12 +569,12 @@ pub fn forward_accepts_dnat(runner: &dyn Runner) -> ForwardCheck {
         detail: detail.to_owned(),
     };
     match (accept_at, first_other) {
-        (Some(a), Some(o)) if o < a => unknown(format!("放行规则前面还有规则：{}", lines[o])),
+        (Some(a), Some(o)) if o < a => unknown(format!("放行转发的规则前面还有别的规则：{}", lines[o])),
         (Some(_), _) => proven(true, "FORWARD 放行 DNAT 连接"),
         (None, None) if policy_accept => proven(true, "FORWARD 默认放行"),
         (None, None) => proven(false, "FORWARD 默认丢弃且没有放行 DNAT 连接"),
         (None, Some(o)) if lines[o] == "-A FORWARD -j DROP" => proven(false, "FORWARD 末尾丢弃且没有放行 DNAT 连接"),
-        (None, Some(o)) => unknown(format!("由其他规则决定：{}", lines[o])),
+        (None, Some(o)) => unknown(format!("由别的规则决定：{}", lines[o])),
     }
 }
 
@@ -713,7 +715,7 @@ mod tests {
             },
         ));
         let err = apply(&r, &plan()).unwrap_err();
-        assert_eq!(err, "写入后回读不一致");
+        assert_eq!(err, "写入的转发规则和读回来的不一致");
         let restores = r
             .commands()
             .into_iter()

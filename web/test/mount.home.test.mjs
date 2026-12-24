@@ -324,13 +324,13 @@ browserTest("a service left running can be stopped again after its message is cl
 const TROUBLE = {
   clock: false,
   fw: {
-    ok: false, message: "转发被拦截：PREROUTING 前面的规则拦下了 ppp0 tcp 41001 的流量", forward_dnat: false,
+    ok: false, message: "转发被拦截：路由器上有别的规则先接走了 ppp0 上 tcp 41001 的连接", forward_dnat: false,
     warnings: ["-A PREROUTING -s 10.0.0.0/8 -i ppp0 -p tcp -m tcp --dport 41002 -j DNAT --to-destination 192.168.77.99:32400"],
   },
   persist: { ok: false, message: "写入 /koolshare/configs/ratatoskr/state.json 失败：设备上没有空间", degraded: "第 1 行不是 JSON", quarantine_failed: true, held: 3 },
   rules: {
     qb: { phase: "conflict", conflict: "external", current: null, error: "端口 41001 已被其他程序占用", busy: true },
-    plex: { target_ok: false, keepalive: "www.example.com:80 连接超时", quorum: { need: 1, servers: 1, warning: "只有 1 台服务器：一台应答即采用" } },
+    plex: { target_ok: false, keepalive: "www.example.com:80：请求超时", quorum: { need: 1, servers: 1, warning: "开了「核对公网地址」，但只有 1 台 STUN 服务器，所以收到一个结果就采用" } },
   },
 };
 

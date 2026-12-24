@@ -305,7 +305,7 @@ mod tests {
     #[test]
     fn tracking_names_what_the_text_carries() {
         let mut v = vars();
-        v.set("headline", "联动已恢复").set("down_for", "");
+        v.set("headline", "同步已恢复").set("down_for", "");
         let (_, used) = render_tracked("{{headline}}\n中断：{{down_for}}\n{{port}}", &v, Context::Notify);
         assert_eq!(used, ["headline", "port"], "an empty value carries nothing");
         let (_, used) = render_tracked("{{name}} 好", &v, Context::Notify);

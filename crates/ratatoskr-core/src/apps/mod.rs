@@ -234,9 +234,12 @@ pub fn sync(
     s.write(port)?;
     let after = s.read()?;
     if after == port {
-        Ok(format!("端口 {before} → {port}，已回读确认"))
+        Ok(format!("端口已从 {before} 改成 {port}"))
     } else {
-        Err(Failure::new(Class::Mismatch, format!("写入 {port} 后读回 {after}")))
+        Err(Failure::new(
+            Class::Mismatch,
+            format!("已把端口改成 {port}，但读回来是 {after}"),
+        ))
     }
 }
 
@@ -398,7 +401,7 @@ mod tests {
         }));
         let got = sync(&Http::new(), &a, 40001, Duration::from_secs(5), &|| Ok(()));
         let seen = h.join().unwrap();
-        assert_eq!(got, Ok("端口 1000 → 40001，已回读确认".into()));
+        assert_eq!(got, Ok("端口已从 1000 改成 40001".into()));
         assert!(seen[4].starts_with("POST /api/v2/auth/logout"), "{}", seen[4]);
         for req in &seen[1..] {
             assert!(req.to_ascii_lowercase().contains("cookie: sid=abc"), "{req}");
@@ -430,7 +433,7 @@ mod tests {
         }));
         let got = sync(&Http::new(), &a, 40001, Duration::from_secs(5), &|| Ok(()));
         let seen = h.join().unwrap();
-        assert_eq!(got, Ok("端口 1000 → 40001，已回读确认".into()));
+        assert_eq!(got, Ok("端口已从 1000 改成 40001".into()));
         for req in &seen {
             let lower = req.to_ascii_lowercase();
             assert!(

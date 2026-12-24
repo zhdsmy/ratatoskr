@@ -416,7 +416,8 @@ fn set_ui(a: UiArg) -> Res {
 
 fn config_lock(paths: &Paths) -> Result<lock::Lock, Fail> {
     fsx::ensure_dir(&paths.config_dir, 0o700).map_err(|e| format!("创建配置目录：{e}"))?;
-    Ok(lock::acquire(&paths.config_lock(), Duration::from_secs(10)).map_err(|e| format!("配置锁：{e}"))?)
+    Ok(lock::acquire(&paths.config_lock(), Duration::from_secs(10))
+        .map_err(|e| format!("配置正被别的操作占用，稍后再试：{e}"))?)
 }
 
 /// Refuses a write while an install or uninstall runs (call it under the
@@ -636,13 +637,15 @@ fn test_channel(paths: &Paths, a: ChannelArg) -> Res {
         }
     };
     let id = a.channel.as_str();
-    let ch = cfg.channel(id).ok_or_else(|| Fail::new("no_channel", "渠道不存在"))?;
+    let ch = cfg
+        .channel(id)
+        .ok_or_else(|| Fail::new("no_channel", "通知方式不存在，可能已经删除"))?;
     let mut vars = template::Vars::default();
     vars.set("time", ratatoskr_core::time::rfc3339(ratatoskr_core::time::now()));
     let mut msg = Message {
         title: "Ratatoskr 测试通知".into(),
         body: format!(
-            "渠道「{}」可以收到通知。",
+            "收到这条，说明「{}」可以用了。",
             if ch.name.is_empty() { &ch.id } else { &ch.name }
         ),
         data: json!({"event": "test", "time": vars.get("time")}),
@@ -677,7 +680,9 @@ fn app_check(paths: &Paths, id: &str) -> Res {
         Config::load(&paths.config())?,
         config::app_gen(&config::read_rev(paths), id),
     );
-    let app = cfg.app(id).ok_or_else(|| Fail::new("no_app", "连接不存在"))?;
+    let app = cfg
+        .app(id)
+        .ok_or_else(|| Fail::new("no_app", "应用连接不存在，可能已经删除"))?;
     let paused = pause_gen(paths, id);
     let mut check = apps::check(&Http::new(), app, Duration::from_secs(10));
     let unchanged = || {
@@ -729,7 +734,9 @@ fn link_file(paths: &Paths, app: &str) -> std::path::PathBuf {
 fn start_link(paths: &Paths, id: &str) -> Result<LinkJob, Fail> {
     let _guard = config_lock(paths)?;
     let (cfg, _) = read_versioned(paths)?;
-    let app = cfg.app(id).ok_or_else(|| Fail::new("no_app", "连接不存在"))?;
+    let app = cfg
+        .app(id)
+        .ok_or_else(|| Fail::new("no_app", "应用连接不存在，可能已经删除"))?;
     let config::AppKind::Plex {
         url,
         device_key,
@@ -864,7 +871,7 @@ fn inspect_step(paths: &Paths, a: &StepArg) -> Res {
 fn nat_check(paths: &Paths, a: NatArg) -> Res {
     let cfg = Config::load(&paths.config())?;
     let wan = router::wan_interface(&SystemRunner, &cfg.general.wan_interface)
-        .map_err(|e| format!("无法读取 WAN 接口：{e}"))?;
+        .map_err(|e| format!("读不出外网接口，到「设置」里填写：{e}"))?;
     let rep = diag::nat_check(
         a.proto.unwrap_or(config::Proto::Udp),
         (!wan.is_empty()).then_some(wan),

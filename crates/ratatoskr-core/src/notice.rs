@@ -64,12 +64,15 @@ pub const fn default_template(kind: Kind) -> (&'static str, &'static str) {
             "{{name}} {{headline}}",
             "公网地址：{{addr}}\n原地址：{{old_addr}}\n转发到：{{target}}\n中断时长：{{down_for}}\n{{note}}\n{{result}}",
         ),
-        Kind::Failure => ("{{name}} 联动失败", "公网地址：{{addr}}\n{{result}}\n{{note}}"),
-        Kind::Down => (
-            "{{name}} STUN 中断",
-            "已中断 {{down_for}}\n上次的地址：{{addr}}\n错误：{{error}}",
+        Kind::Failure => (
+            "{{name}} 同步失败",
+            "公网地址：{{addr}}\n{{error}}\n{{result}}\n{{note}}",
         ),
-        Kind::Up => ("{{name}} STUN 已恢复", "公网地址：{{addr}}\n中断时长：{{down_for}}"),
+        Kind::Down => (
+            "{{name}} 穿透中断",
+            "已中断 {{down_for}}\n上次的公网地址：{{addr}}\n原因：{{error}}",
+        ),
+        Kind::Up => ("{{name}} 穿透已恢复", "公网地址：{{addr}}\n中断时长：{{down_for}}"),
     }
 }
 
@@ -80,7 +83,7 @@ pub fn active(cfg: &Config, rule: &Rule) -> bool {
 }
 
 /// The headline of a success after a failure notification.
-pub const RECOVERED: &str = "联动已恢复";
+pub const RECOVERED: &str = "同步已恢复";
 
 /// The one-line description of a successful event of this kind.
 #[must_use]
@@ -388,7 +391,7 @@ mod tests {
             ..Extra::default()
         };
         let m = message(&c, Kind::Down, &down, vars(&down, rule, &x));
-        assert_eq!(m.body, "已中断 7 分钟\n错误：超时");
+        assert_eq!(m.body, "已中断 7 分钟\n原因：超时");
         assert_eq!(duration_text(90_000), "1 天 1 小时");
         // A step's own title wins over the global and the built-in one.
         let m = message_with(

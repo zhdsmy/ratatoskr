@@ -98,8 +98,8 @@ test("readEnvelope waits, returns data, and maps errors", () => {
   assert.deepEqual(readEnvelope({ rid: "a", target: "load", state: "done", data: 1 }, "a", "load"), { state: "wait" });
   assert.deepEqual(readEnvelope(null, "a", "load"), { state: "wait" });
   assert.throws(
-    () => readEnvelope(env({ state: "error", error: { message: "守护进程未运行" } }), "a", "load"),
-    (e) => e instanceof RpcError && e.code === "backend" && e.message === "守护进程未运行",
+    () => readEnvelope(env({ state: "error", error: { message: "后台服务没有运行" } }), "a", "load"),
+    (e) => e instanceof RpcError && e.code === "backend" && e.message === "后台服务没有运行",
   );
   assert.throws(
     () => readEnvelope(env({ state: "error", error: { code: "bridge_crashed" } }), "a", "load"),
@@ -932,15 +932,15 @@ test("preview fixtures: a possible match warns, a shadowing rule fails the follo
   const fw = warn.call("status").status.fw;
   assert.equal(fw.ok, true);
   assert.equal(fw.forwards, 2);
-  assert.match(fw.warnings[0], /^PREROUTING 前面的规则可能先处理 ppp0 的流量：-A PREROUTING -s 10\.0\.0\.0\/8 /);
+  assert.match(fw.warnings[0], /^可能先接走 ppp0 上的连接：-A PREROUTING -s 10\.0\.0\.0\/8 /);
   warn.server.emit("close");
 
   const shadow = preview({ shadowed: true });
   const st = shadow.call("status").status;
   assert.equal(st.fw.ok, false);
-  assert.match(st.fw.message, /^转发被拦截：PREROUTING 前面的规则拦下了 ppp0 tcp \d+ 的流量：/);
+  assert.match(st.fw.message, /^转发被拦截：路由器上有别的规则先接走了 ppp0 上 tcp \d+ 的连接：/);
   assert.equal(st.fw.forwards, 1);
-  assert.match(st.fw.message, /ppp0 tcp 41001 .*--dport 41001 -j RETURN$/);
+  assert.match(st.fw.message, /ppp0 上 tcp 41001 .*--dport 41001 -j RETURN$/);
   const ev = st.rules.find((r) => r.id === "qb").last_event;
   assert.notEqual(ev.addr.split(":")[1], "41001");
   const dnat = ev.steps.find((s) => s.type === "dnat");

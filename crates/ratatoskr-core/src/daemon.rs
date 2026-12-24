@@ -89,7 +89,7 @@ const NOTE_VARS: [&str; 19] = [
     "is_test",
 ];
 /// The start of the error of a DNAT change whose state could not be saved.
-const PERSIST_FAILED: &str = "状态无法保存";
+const PERSIST_FAILED: &str = "状态没有保存下来";
 /// The start of the error of a forward that a rule above the jump stops.
 const SHADOWED: &str = "转发被拦截";
 /// How often one DNAT write follows inputs that changed while it wrote.
@@ -717,9 +717,9 @@ fn abandon_fixed(rs: &mut RuleState) {
             .filter(|r| r.stage == "notify" && r.reason == "prior_failed")
         {
             step.reason = "stale".into();
-            step.message = "配置或映射已变化，不再补发".into();
+            step.message = "设置或公网地址变了，不再补发".into();
         }
-        ev.notice = "配置或映射已变化，不再补做固定转发核对".into();
+        ev.notice = "设置或公网地址变了，不再重新检查转发".into();
         ev.rev += 1;
         rs.history_rev += 1;
     }
@@ -838,7 +838,7 @@ pub fn port_conflict(runner: &dyn Runner, cfg: &Config, rule: &Rule) -> Option<S
             .into_iter()
             .find(|o| o.rule == rule.id)
         {
-            return Some(format!("端口与固件端口转发「{}」重叠", o.entry));
+            return Some(format!("端口和路由器自带的端口转发「{}」重复", o.entry));
         }
     }
     None
@@ -1202,7 +1202,7 @@ fn quorum(cfg: &Config, rule: &Rule) -> Quorum {
     let n = rule.servers(&cfg.general).len();
     let need = session::need(cfg.general.validate, n);
     let warning = if cfg.general.validate && n < 2 {
-        format!("已开启交叉验证，但只有 {n} 台 STUN 服务器：一台应答即采用")
+        format!("开了「核对公网地址」，但只有 {n} 台 STUN 服务器，所以收到一个结果就采用")
     } else {
         String::new()
     };
@@ -1367,7 +1367,7 @@ impl Shared {
     /// Writes `st` to the state file, retrying briefly (see [`SAVE_WAITS`]).
     fn write_state(&self, st: &State) -> Result<(), String> {
         if self.frozen {
-            return Err("状态文件损坏且无法另存，暂不写入，以免覆盖唯一的副本".into());
+            return Err("状态文件已损坏，又没能备份，所以暂时不写入，免得盖掉原文件".into());
         }
         #[cfg(test)]
         if self
@@ -1519,7 +1519,7 @@ impl Shared {
             if held.contains(&(rule.proto, rule.local_port)) {
                 // A second session would probe beside the old one; the next
                 // upkeep pass tries again.
-                self.block(&id, "旧会话尚未退出，稍后重试".into(), "self");
+                self.block(&id, "上一个连接还没有结束，稍后自动重试".into(), "self");
                 continue;
             }
             if let Some(why) = port_conflict(self.runner.as_ref(), &cfg, rule) {
@@ -1579,7 +1579,7 @@ impl Shared {
                 }
                 me.worker(&wid, &rx);
             })
-            .map_err(|e| format!("无法启动流程线程：{e}"))?;
+            .map_err(|e| format!("没能启动同步任务：{e}"))?;
         lock_of(&self.workers).insert(id.to_owned(), Worker { tx, handle });
         Ok(true)
     }
@@ -1639,7 +1639,7 @@ impl Shared {
                 if fresh_worker && let Some(w) = lock_of(&self.workers).remove(&id) {
                     lock_of(&self.retired).push((id.clone(), w.handle));
                 }
-                let e = format!("无法启动会话线程：{e}");
+                let e = format!("没能启动穿透任务：{e}");
                 self.start_failed(&id, &e);
                 Err(e)
             }
@@ -2225,7 +2225,7 @@ impl Shared {
             .iter()
             .find(|p| p.id == note.id && p.channels.contains(&ch.id))
         else {
-            return Some(("stale", "待发记录已结算"));
+            return Some(("stale", "这条通知已经处理过"));
         };
         let rs = state.rules.get(&p.rule);
         if !cfg.rule(&p.rule).is_some_and(|r| r.enabled) {
@@ -2246,7 +2246,7 @@ impl Shared {
             return Some(why);
         }
         if note.targets.get(&ch.id) != Some(&gens.channel(&ch.id)) {
-            return Some(("retargeted", "收件目标已更改"));
+            return Some(("retargeted", "接收地址变了"));
         }
         None
     }
@@ -2338,7 +2338,7 @@ impl Shared {
                 .sort_by_key(|c| crate::actions::channel_needs_clock(&c.kind));
             let job = |i: usize| self.deliver(&http, &note.channels[i], &note);
             let lost = |_: usize, e: String| Sent {
-                result: Err(format!("无法启动发送线程：{e}")),
+                result: Err(format!("没能开始发送：{e}")),
                 attempts: 0,
                 code: "spawn_failed",
             };
@@ -3147,9 +3147,9 @@ impl Shared {
         }
         let addr = lock_of(&self.state).rules.get(&rule.id).and_then(|s| s.mapped);
         let ev = notice::bare_event(rule, "check", addr);
-        let why = format!("连接「{name}」认证失败，已暂停：{error}");
+        let why = format!("「{name}」登录失败，已暂停同步：{error}");
         let x = notice::Extra {
-            headline: "应用连接认证失败",
+            headline: "应用登录失败",
             error: &why,
             ..notice::Extra::default()
         };
@@ -3913,7 +3913,7 @@ fn notice_status(kind: &str, deliveries: Vec<Delivery>, saved: bool) -> NoticeSt
         message: if saved {
             message
         } else {
-            format!("{message}（回执未能保存）")
+            format!("{message}（发送结果没有保存下来）")
         },
         kind: kind.to_owned(),
         channels: deliveries,
@@ -3931,19 +3931,16 @@ fn channel_verdict(
 ) -> Option<(&'static str, &'static str)> {
     let target = p.targets.get(c);
     if !exists {
-        Some(("gone", "渠道已删除"))
+        Some(("gone", "通知方式已删除"))
     } else if target.is_none_or(|t| !t.contains(['.', ':'])) {
-        Some((
-            "retargeted",
-            "旧版本的待发记录没有收件目标代次，无法确认收件目标，不发送",
-        ))
+        Some(("retargeted", "这条通知是旧版本留下的，没法确认该发给谁，所以没有发"))
     } else if target != Some(&gens.channel(c)) {
-        Some(("retargeted", "渠道的收件目标与排队时不同，不发往新目标"))
+        Some(("retargeted", "接收地址变了，没有发到新地址"))
     } else if p.wait.iter().any(|w| w == c) {
         match failure.filter(|f| f.id == p.incident).and_then(|f| f.channels.get(c)) {
             Some(s) if s == "delivered" => None,
             Some(s) if s == "pending" => Some(("", "")),
-            _ => Some(("not_eligible", "这个渠道没有收到故障通知，不发恢复通知")),
+            _ => Some(("not_eligible", "它没有收到出问题的通知，所以不发恢复通知")),
         }
     } else {
         None
@@ -4069,8 +4066,8 @@ impl Shared {
         still: Still<'_>,
         reach: Option<&fw::Forward>,
     ) -> Result<(), String> {
-        let guard =
-            lock::acquire(&self.paths.fw_lock(), Duration::from_secs(10)).map_err(|e| format!("防火墙锁：{e}"))?;
+        let guard = lock::acquire(&self.paths.fw_lock(), Duration::from_secs(10))
+            .map_err(|e| format!("防火墙正被别的操作占用：{e}"))?;
         if !self.looks(still, &self.config()) {
             return Err(pipeline::STALE.to_owned());
         }
@@ -4091,7 +4088,7 @@ impl Shared {
                 _ => Ok(()),
             },
             Wrote::Failed(e) => Err(e.clone()),
-            Wrote::Unsettled => Err("写入 DNAT 期间配置、WAN 或映射一再变化，表的状态未知".to_owned()),
+            Wrote::Unsettled => Err("写入转发规则时，设置、外网接口或公网地址一直在变，不确定有没有写对".to_owned()),
         };
         {
             let mut applied = lock_of(&self.applied);
@@ -4111,7 +4108,7 @@ impl Shared {
                         error!("daemon", "恢复上一份 DNAT 失败：{e}");
                         *applied = None;
                         if let Err(first) = &mut result {
-                            first.push_str(&format!("；恢复上一份也失败：{e}"));
+                            first.push_str(&format!("；恢复原来的转发规则也失败：{e}"));
                         }
                     }
                 }
@@ -4265,13 +4262,13 @@ impl Shared {
     /// above the jump catches it all; `Ok` has the rules that may catch
     /// some of it (warnings only).
     fn reach(&self, f: &fw::Forward) -> Result<Vec<String>, String> {
-        let live = fw::read_live(self.runner.as_ref()).map_err(|e| format!("写入后无法读回 DNAT：{e}"))?;
+        let live = fw::read_live(self.runner.as_ref()).map_err(|e| format!("转发规则写入后读不出来：{e}"))?;
         let mut matches = live
             .forwards
             .iter()
             .filter(|(iface, proto, port, _)| *iface == f.iface && *proto == f.proto && *port == f.port);
         if matches.next().map(|t| t.3) != Some(f.target) || matches.next().is_some() {
-            return Err("写入后回读 DNAT 与目标不符".into());
+            return Err("转发规则写入后，读回来的目标不对".into());
         }
         let (problems, warnings) = fw::path(&live, &f.iface, Some((f.proto, f.port)));
         if let Some(p) = problems.iter().find(|p| p.code == "shadowed") {
@@ -4338,9 +4335,9 @@ impl Shared {
             .dnat
             .host
             .parse()
-            .map_err(|_| Unverified::new("invalid_target", "DNAT 目标地址无效"))?;
+            .map_err(|_| Unverified::new("invalid_target", "设备地址或端口无效"))?;
         if let Some(why) = lock_of(&self.blocked).get(id) {
-            return Err(Unverified::new("conflict", format!("未转发：{why}")));
+            return Err(Unverified::new("conflict", format!("没有转发：{why}")));
         }
         let gens = self.gens();
         let change = |cfg: &Config, st: &mut State| {
@@ -4383,10 +4380,10 @@ impl Shared {
         let cfg = self.config();
         let rule = cfg.rule(id).ok_or_else(|| Unverified::new("missing", "规则已删除"))?;
         if let Some(why) = lock_of(&self.blocked).get(id) {
-            return Err(Unverified::new("conflict", format!("未转发：{why}")));
+            return Err(Unverified::new("conflict", format!("没有转发：{why}")));
         }
         let target = target_of(&cfg, rule, None, &self.gens())
-            .ok_or_else(|| Unverified::new("invalid_target", "DNAT 目标地址无效"))?;
+            .ok_or_else(|| Unverified::new("invalid_target", "设备地址或端口无效"))?;
         if self.applied_target(id) != Some(target) || !lock_of(&self.fw).ok {
             // Not written yet (a rule added just now), or the table drifted.
             self.fw_commit(None, &|_, live, st| self.healthy_in(live, st, id, w), None)
@@ -4395,9 +4392,9 @@ impl Shared {
         let iface = lock_of(&self.applied)
             .as_ref()
             .and_then(|p| p.forwards.iter().find(|f| f.rule == id).map(|f| f.iface.clone()))
-            .ok_or_else(|| Unverified::new("missing", "DNAT 计划里没有这条规则"))?;
+            .ok_or_else(|| Unverified::new("missing", "要写入的转发规则里没有这一条"))?;
         let live = fw::read_live(self.runner.as_ref())
-            .map_err(|e| Unverified::new("read_failed", format!("无法读取 DNAT：{e}")))?;
+            .map_err(|e| Unverified::new("read_failed", format!("读不出转发规则：{e}")))?;
         let found: Vec<SocketAddrV4> = live
             .forwards
             .iter()
@@ -4407,14 +4404,14 @@ impl Shared {
         if found.is_empty() {
             return Err(Unverified::new(
                 "missing",
-                format!("表里没有这条转发（应为 → {target}）"),
+                format!("转发规则里缺少这一条（应为 → {target}）"),
             ));
         }
         if found != [target] {
             let have: Vec<String> = found.iter().map(ToString::to_string).collect();
             return Err(Unverified::new(
                 "mismatch",
-                format!("表里的转发是 → {}，应为 → {target}", have.join("、")),
+                format!("转发指向了 → {}，应为 → {target}", have.join("、")),
             ));
         }
         let (problems, _) = fw::path(&live, &iface, Some((rule.proto, rule.local_port)));
@@ -4527,7 +4524,7 @@ impl Shared {
         };
         let guard = match lock::acquire(&self.paths.fw_lock(), Duration::from_secs(10)) {
             Ok(g) => g,
-            Err(e) => return fail(format!("防火墙锁：{e}")),
+            Err(e) => return fail(format!("防火墙正被别的操作占用：{e}")),
         };
         let cfg = self.config();
         let wan = lock_of(&self.wan).clone();
@@ -4863,7 +4860,12 @@ impl Shared {
         let (cfg, sha) = read_config(&self.paths)?;
         let issues = config::validate(&cfg);
         if let Some(i) = issues.first() {
-            return Err(format!("配置无效：{} {}（共 {} 处）", i.path, i.code, issues.len()));
+            return Err(format!(
+                "配置里有 {} 处不对，第一处是 {} {}",
+                issues.len(),
+                i.path,
+                i.code
+            ));
         }
         let old = self.config();
         let gens = self.gens_for(&cfg, &sha);
@@ -4907,7 +4909,9 @@ impl Shared {
             .collect();
         self.requeue_unfinished(&kept);
         self.write_status();
-        result.map(|()| started).map_err(|e| format!("DNAT：{e}"))
+        result
+            .map(|()| started)
+            .map_err(|e| format!("转发规则没有写入成功：{e}"))
     }
 
     /// Serves one control connection. One taken on the fast lane answers
@@ -4920,7 +4924,7 @@ impl Shared {
             Ok(l) => match serde_json::from_str::<Request>(&l) {
                 Err(e) => Response::fail("bad_request", format!("请求无法解析：{e}")),
                 Ok(req) if fast && !matches!(req, Request::Ping | Request::Stop) => {
-                    Response::fail("busy", "守护进程繁忙，请稍后再试")
+                    Response::fail("busy", "后台服务正忙，稍后再试")
                 }
                 Ok(req) => self.dispatch(req),
             },
@@ -5042,7 +5046,7 @@ impl Shared {
         let phase = *lock_of(&self.phase);
         let early = matches!(req, Request::Ping | Request::Status | Request::Stop);
         if phase != "running" && !early {
-            return Response::fail(phase, format!("守护进程{}，请稍后再试", phase_text(phase)));
+            return Response::fail(phase, format!("后台服务{}，稍后再试", phase_text(phase)));
         }
         match req {
             Request::Ping => Response::ok(Some(serde_json::json!({
@@ -5107,8 +5111,7 @@ impl Shared {
             };
             let Some(is_fast) = lane else {
                 let _ = stream.set_write_timeout(Some(Duration::from_secs(1)));
-                let busy =
-                    serde_json::to_string(&Response::fail("busy", "守护进程繁忙，请稍后再试")).unwrap_or_default();
+                let busy = serde_json::to_string(&Response::fail("busy", "后台服务正忙，稍后再试")).unwrap_or_default();
                 let _ = std::io::Write::write_all(&mut &stream, format!("{busy}\n").as_bytes());
                 continue;
             };
@@ -6076,7 +6079,7 @@ mod tests {
         assert!(lock_of(&d.fw).ok);
         let e = d.switch("plex", 40002, &w).unwrap_err();
         assert_eq!(e.reason, "apply_failed");
-        assert!(e.message.contains("回读不一致"), "{}", e.message);
+        assert!(e.message.contains("读回来的不一致"), "{}", e.message);
         assert_eq!(lock_of(&d.state).rules["plex"].confirmed_port, Some(40001));
         assert_eq!(d.applied_target("plex"), Some("192.168.77.8:40001".parse().unwrap()));
         assert!(!lock_of(&d.fw).ok);
@@ -6327,7 +6330,7 @@ mod tests {
         );
         d.run_event("r", &w);
         let step = server.join().unwrap();
-        assert!(step.contains("联动已恢复") && step.contains("10 分钟"), "{step}");
+        assert!(step.contains("同步已恢复") && step.contains("10 分钟"), "{step}");
         let notes: Vec<Note> = rx.try_iter().collect();
         let sent: Vec<(&str, Vec<&str>)> = notes
             .iter()
@@ -6339,7 +6342,7 @@ mod tests {
             })
             .collect();
         assert_eq!(sent, [("success", vec!["b"]), ("up", vec!["b"])]);
-        assert!(notes[0].msg.title.contains("联动已恢复"), "{}", notes[0].msg.title);
+        assert!(notes[0].msg.title.contains("同步已恢复"), "{}", notes[0].msg.title);
         assert!(
             notes[0].msg.body.contains(&old.to_string()),
             "the retried event's old address"
@@ -7468,7 +7471,7 @@ mod tests {
         d.fail_saves.store(u32::MAX, Ordering::SeqCst);
         d.note_done(&note, vec![sent_ok(1)]);
         let n = lock_of(&d.notice).clone().unwrap();
-        assert!(n.message.contains("回执未能保存"), "{}", n.message);
+        assert!(n.message.contains("发送结果没有保存下来"), "{}", n.message);
         d.fail_saves.store(0, Ordering::SeqCst);
         std::fs::remove_dir_all(&root).unwrap();
     }
@@ -7519,7 +7522,7 @@ mod tests {
         assert_eq!(e.reason, "apply_failed");
         assert!(lock_of(&d.applied).is_none(), "nothing is known to be in effect");
         assert!(!lock_of(&d.fw).ok);
-        assert!(lock_of(&d.fw).message.contains("恢复上一份也失败"));
+        assert!(lock_of(&d.fw).message.contains("恢复原来的转发规则也失败"));
         assert_eq!(lock_of(&d.state).rules["a"].confirmed_port, Some(40001));
         std::fs::remove_dir_all(&root).unwrap();
     }
@@ -8735,7 +8738,7 @@ mod tests {
         }));
         let e = d.switch("r", a.port(), &w).unwrap_err();
         assert_eq!(e.reason, "apply_failed", "{e:?}");
-        assert!(e.message.contains("恢复上一份也失败"), "{}", e.message);
+        assert!(e.message.contains("恢复原来的转发规则也失败"), "{}", e.message);
         assert_eq!(lock_of(&d.state).rules["r"].confirmed_port, None);
         assert!(lock_of(&d.applied).is_none(), "the table is unknown");
         assert_eq!(d.applied_target("r"), None);

@@ -140,12 +140,12 @@ impl CallError {
 impl fmt::Display for CallError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::NotRunning => f.write_str("守护进程未运行"),
-            Self::Unavailable(e) => write!(f, "守护进程不可用：{e}"),
-            Self::Permission(e) => write!(f, "没有权限连接守护进程：{e}"),
-            Self::Timeout => f.write_str("等待守护进程超时"),
-            Self::Protocol(e) => write!(f, "守护进程的响应无法解析：{e}"),
-            Self::Io(e) => write!(f, "与守护进程通信失败：{e}"),
+            Self::NotRunning => f.write_str("后台服务没有运行"),
+            Self::Unavailable(e) => write!(f, "连不上后台服务：{e}"),
+            Self::Permission(e) => write!(f, "没有权限连接后台服务：{e}"),
+            Self::Timeout => f.write_str("后台服务没有及时回应"),
+            Self::Protocol(e) => write!(f, "看不懂后台服务的回复：{e}"),
+            Self::Io(e) => write!(f, "和后台服务通信出错：{e}"),
             Self::Daemon { message, .. } => f.write_str(message),
         }
     }
@@ -172,7 +172,7 @@ fn connect(paths: &Paths) -> Result<UnixStream, CallError> {
         ErrorKind::PermissionDenied => CallError::Permission(e.to_string()),
         ErrorKind::NotFound | ErrorKind::ConnectionRefused => match pid_alive(paths) {
             None => CallError::NotRunning,
-            Some(pid) => CallError::Unavailable(format!("进程 {pid} 仍在运行，但控制套接字无法连接（{e}）")),
+            Some(pid) => CallError::Unavailable(format!("进程 {pid} 还在，但没有应答（{e}）")),
         },
         _ => CallError::Io(e.to_string()),
     })
@@ -312,7 +312,7 @@ mod tests {
         let p = paths("none");
         let e = call(&p, &Request::Ping, Duration::from_secs(1)).unwrap_err();
         assert_eq!(e, CallError::NotRunning);
-        assert_eq!(String::from(e), "守护进程未运行");
+        assert_eq!(String::from(e), "后台服务没有运行");
         done(&p);
     }
 

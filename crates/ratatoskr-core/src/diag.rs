@@ -105,21 +105,21 @@ pub fn doctor(runner: &dyn Runner, paths: &Paths, daemon_running: bool) -> Vec<C
         Some(i) => check(
             "config",
             "error",
-            format!("{} {}（共 {} 处）", i.path, i.code, issues.len()),
+            format!("有 {} 处不对，第一处是 {} {}", issues.len(), i.path, i.code),
         ),
     });
     let wan = router::wan_interface(runner, &cfg.general.wan_interface);
     out.push(match &wan {
-        Err(e) => check("wan", "error", format!("无法读取 WAN 接口：{e}")),
-        Ok(w) if w.is_empty() => check("wan", "error", "未找到 WAN 接口"),
+        Err(e) => check("wan", "error", format!("读不出外网接口，到「设置」里填写：{e}")),
+        Ok(w) if w.is_empty() => check("wan", "error", "没有找到外网接口，到「设置」里填写"),
         Ok(w) if Path::new("/sys/class/net").join(w).exists() => check("wan", "ok", w.clone()),
-        Ok(w) => check("wan", "warn", format!("{w} 当前不存在")),
+        Ok(w) => check("wan", "warn", format!("{w} 现在不存在，检查路由器有没有连上外网")),
     });
     let wan = wan.unwrap_or_default();
     out.push(if router::ntp_ready(runner) {
         check("clock", "ok", "已同步")
     } else {
-        check("clock", "warn", "尚未同步，HTTPS 步骤会等待")
+        check("clock", "warn", "还没有同步，有些步骤要等它同步")
     });
     let missing: Vec<&str> = TOOLS.iter().copied().filter(|t| !on_path(t)).collect();
     out.push(if missing.is_empty() {
@@ -129,16 +129,16 @@ pub fn doctor(runner: &dyn Runner, paths: &Paths, daemon_running: bool) -> Vec<C
     });
     let fc = fw::forward_accepts_dnat(runner);
     out.push(match fc.accepts {
-        Some(true) => check("forward", "ok", "FORWARD 放行 DNAT 连接"),
-        Some(false) => check("forward", "error", "FORWARD 没有放行 DNAT 连接，转发会被丢弃"),
+        Some(true) => check("forward", "ok", "防火墙已放行转发"),
+        Some(false) => check("forward", "error", "防火墙没有放行转发，从外网连不到你的设备"),
         None => check(
             "forward",
             "warn",
-            format!("无法确认 FORWARD 是否放行 DNAT：{}", fc.detail),
+            format!("没法确认防火墙有没有放行转发：{}", fc.detail),
         ),
     });
     let st = State::load(&paths.state()).unwrap_or_else(|e| {
-        out.push(check("state", "error", format!("状态文件无法读取：{e}")));
+        out.push(check("state", "error", e));
         State::default()
     });
     out.push(dnat_check(runner, paths, &cfg, &st, &wan));
@@ -152,17 +152,23 @@ fn rule_checks(runner: &dyn Runner, paths: &Paths, cfg: &Config, daemon_running:
         Ok((vts_overlaps(cfg, &list).into_iter().next(), on))
     });
     out.push(match vts {
-        Err(e) => check("vts", "warn", format!("无法读取固件端口转发：{e}")),
-        Ok((None, _)) => check("vts", "ok", "与固件端口转发无重叠"),
+        Err(e) => check("vts", "warn", format!("读不出路由器自带的端口转发：{e}")),
+        Ok((None, _)) => check("vts", "ok", "和路由器自带的端口转发没有冲突"),
         Ok((Some(o), true)) => check(
             "vts",
             "error",
-            format!("规则 {} 的端口与固件端口转发「{}」重叠", o.rule, o.entry),
+            format!(
+                "规则 {} 的端口和路由器自带的端口转发「{}」重复，换一个路由器端口",
+                o.rule, o.entry
+            ),
         ),
         Ok((Some(o), false)) => check(
             "vts",
             "warn",
-            format!("规则 {} 与已停用的固件端口转发「{}」重叠", o.rule, o.entry),
+            format!(
+                "规则 {} 的端口和已关闭的端口转发「{}」重复，重新打开它就会冲突",
+                o.rule, o.entry
+            ),
         ),
     });
     if !daemon_running {
@@ -175,7 +181,7 @@ fn rule_checks(runner: &dyn Runner, paths: &Paths, cfg: &Config, daemon_running:
                 out.push(check(
                     "port",
                     "error",
-                    format!("{} {} 无法绑定：{e}", r.proto.as_str(), r.local_port),
+                    format!("{} 端口 {} 用不了：{e}", r.proto.as_str(), r.local_port),
                 ));
             }
         }
@@ -186,7 +192,11 @@ fn rule_checks(runner: &dyn Runner, paths: &Paths, cfg: &Config, daemon_running:
         .flat_map(|r| &r.steps)
         .any(|a| a.kind.type_name() == "ssh");
     if wants_ssh && !paths.ssh_key().exists() {
-        out.push(check("ssh", "error", "有 SSH 步骤但还没有密钥"));
+        out.push(check(
+            "ssh",
+            "error",
+            "规则里有 SSH 步骤，但还没有密钥，到「设置」里生成或导入",
+        ));
     }
 }
 
@@ -209,7 +219,7 @@ fn dnat_check(runner: &dyn Runner, paths: &Paths, cfg: &Config, st: &State, wan:
         Err(e) => check("dnat", "warn", e),
         Ok(live) if plan.forwards.is_empty() => {
             if live.chain_exists {
-                check("dnat", "warn", "没有需要的转发，但链仍存在")
+                check("dnat", "warn", "现在不需要转发，但旧的转发规则还在")
             } else {
                 check("dnat", "ok", "没有转发")
             }
@@ -218,23 +228,23 @@ fn dnat_check(runner: &dyn Runner, paths: &Paths, cfg: &Config, st: &State, wan:
             let v = fw::verify(&plan, &live);
             let pos = live
                 .first_jump_at
-                .map_or(String::new(), |p| format!("，PREROUTING 第 {p} 条"));
+                .map_or(String::new(), |p| format!("，排在 PREROUTING 表的第 {p} 条"));
             if !v.problems.is_empty() {
                 check(
                     "dnat",
                     "error",
-                    format!("{}，执行 fw-apply 修复", v.problems.join("；")),
+                    format!("{}。到「概览」的「运行详情」里点「重新应用」", v.problems.join("；")),
                 )
             } else if !v.shadowed.is_empty() {
                 check(
                     "dnat",
                     "error",
-                    format!("{}：转发不会生效，请调整这条规则", v.shadowed.join("；")),
+                    format!("{}。转发不会生效，需要调整那条规则", v.shadowed.join("；")),
                 )
             } else if v.warnings.is_empty() {
                 check("dnat", "ok", format!("{} 条转发{pos}", plan.forwards.len()))
             } else {
-                check("dnat", "warn", v.warnings.join("；"))
+                check("dnat", "warn", format!("有别的规则排在前面，{}", v.warnings.join("；")))
             }
         }
     }
@@ -270,13 +280,13 @@ enum Local {
 
 fn open_local(proto: Proto, bind: Bind) -> Result<(Local, u16), String> {
     if proto == Proto::Udp {
-        let s = net::udp(&bind).map_err(|e| format!("无法绑定 UDP {}：{e}", bind.port))?;
+        let s = net::udp(&bind).map_err(|e| format!("UDP 端口 {} 用不了：{e}", bind.port))?;
         let port = s.local_addr().map_or(bind.port, |a| a.port());
         return Ok((Local::Udp(s), port));
     }
     // Port 0: take one concrete port and keep it for every server, so the
     // answers compare mappings of the same local endpoint.
-    let hold = net::hold_tcp_port(&bind).map_err(|e| format!("无法绑定 TCP {}：{e}", bind.port))?;
+    let hold = net::hold_tcp_port(&bind).map_err(|e| format!("TCP 端口 {} 用不了：{e}", bind.port))?;
     let port = hold.port;
     let bind = Bind {
         port,
@@ -317,7 +327,7 @@ pub fn nat_check(proto: Proto, device: Option<String>, port: u16, servers: &[Str
             (rep.filtering, rep.filtering_detail) = filtering(s, server, alt, timeout);
         } else if !mapped.is_empty() {
             rep.filtering = "unsupported";
-            "没有服务器返回备用地址（OTHER-ADDRESS）".clone_into(&mut rep.filtering_detail);
+            "没有服务器支持这项检测（没有返回备用地址 OTHER-ADDRESS）".clone_into(&mut rep.filtering_detail);
         }
     }
     rep.nat_type = match (rep.mapping, rep.filtering) {
@@ -396,7 +406,7 @@ fn ask_change(s: &UdpSocket, server: SocketAddrV4, alt: SocketAddrV4, ip: bool, 
     };
     match probe::udp_exchange(s, server, ChangeRequest { ip, port: true }, timeout) {
         Ok(r) if r.from == expect => Answer::Yes,
-        Ok(r) => Answer::Unsupported(format!("应答来自 {}，预期 {expect}", r.from)),
+        Ok(r) => Answer::Unsupported(format!("应答来自 {}，应该来自 {expect}", r.from)),
         Err(ProbeError::Timeout) => Answer::No,
         Err(ProbeError::Decode(e)) => Answer::Unsupported(e.to_string()),
         Err(e) => Answer::Local(e.to_string()),
@@ -418,27 +428,27 @@ fn filtering(s: &UdpSocket, server: SocketAddrV4, alt: SocketAddrV4, timeout: Du
 
 fn summary(rep: &NatReport, answered: usize) -> String {
     let mapping = match rep.mapping {
-        "independent" => "端点无关映射（可用于穿透）",
-        "dependent" => "依赖目标的映射（对称型，无法穿透）",
-        _ if answered < 2 => "应答的服务器不足两台，无法判断映射行为",
-        _ => "映射行为未知",
+        "independent" => "公网端口对所有目标都一样，可以穿透",
+        "dependent" => "公网端口随目标变化，不能穿透",
+        _ if answered < 2 => "应答的服务器不到两台，没法判断能不能穿透",
+        _ => "没法判断能不能穿透",
     };
     let filtering = match (rep.proto, rep.filtering) {
-        ("tcp", _) => "TCP 不检测过滤行为",
-        (_, "independent") => "端点无关过滤",
-        (_, "address") => "地址相关过滤",
-        (_, "address_port") => "地址和端口相关过滤",
-        (_, "unknown") if !rep.filtering_detail.is_empty() => "本地网络错误，过滤行为未知",
-        _ => "服务器不支持 CHANGE-REQUEST，过滤行为未知",
+        ("tcp", _) => "TCP 不检测过滤方式",
+        (_, "independent") => "不过滤外来的连接",
+        (_, "address") => "按地址过滤外来的连接",
+        (_, "address_port") => "按地址和端口过滤外来的连接",
+        (_, "unknown") if !rep.filtering_detail.is_empty() => "路由器自己的网络出错，过滤方式未知",
+        _ => "服务器不支持检测过滤方式",
     };
     let kind = match rep.nat_type {
         1 => "NAT1 全锥形",
         2 => "NAT2 受限锥形",
         3 => "NAT3 端口受限锥形",
         4 => "NAT4 对称型",
-        _ => "类型未定",
+        _ => "NAT 类型未定",
     };
-    format!("{kind}：{mapping}；{filtering}")
+    format!("{mapping}。{kind}，{filtering}")
 }
 
 #[cfg(test)]
@@ -457,11 +467,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
         let of = |name: &str| checks.iter().find(|c| c.name == name).unwrap();
         assert_eq!(of("wan").level, "error");
-        assert!(
-            of("wan").detail.starts_with("无法读取 WAN 接口："),
-            "{}",
-            of("wan").detail
-        );
+        assert!(of("wan").detail.starts_with("读不出外网接口"), "{}", of("wan").detail);
         assert_eq!(of("vts").level, "warn");
         assert!(of("vts").detail.contains("os error 12"), "{}", of("vts").detail);
     }
@@ -495,7 +501,7 @@ mod tests {
         };
         assert_eq!(
             summary(&rep, 3),
-            "NAT3 端口受限锥形：端点无关映射（可用于穿透）；地址和端口相关过滤"
+            "公网端口对所有目标都一样，可以穿透。NAT3 端口受限锥形，按地址和端口过滤外来的连接"
         );
     }
 
@@ -583,7 +589,7 @@ mod tests {
             liar.filtering, "unsupported",
             "an answer from the primary address proves nothing"
         );
-        assert!(liar.filtering_detail.contains("预期"), "{}", liar.filtering_detail);
+        assert!(liar.filtering_detail.contains("应该来自"), "{}", liar.filtering_detail);
         assert_eq!(liar.nat_type, 0);
     }
 

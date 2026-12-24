@@ -265,7 +265,7 @@ impl Gate<'static> {
 }
 
 /// The message of a step cut short because its run went stale.
-pub const STALE_STEP: &str = "映射或设置已变化，本步骤没有继续";
+pub const STALE_STEP: &str = "地址或规则变了，这一步没有继续";
 
 /// A step cut short because its run went stale (code `stale`).
 #[must_use]
@@ -439,7 +439,7 @@ impl Exec<'_> {
             let ch = self.cfg.channel(ids[i]);
             let mut attempts = 0;
             let r = match ch {
-                None => Err(Failure::from("渠道不存在")),
+                None => Err(Failure::from("通知方式不存在，可能已经删除")),
                 Some(c) if channel_needs_clock(&c.kind) && !gate.wait_clock() => Err(if (gate.stop)() {
                     interrupted()
                 } else {
@@ -455,7 +455,7 @@ impl Exec<'_> {
             };
             (attempts, r)
         };
-        let lost = |_: usize, e: String| (0, Err(Failure::from(format!("无法启动发送线程：{e}"))));
+        let lost = |_: usize, e: String| (0, Err(Failure::from(format!("没能开始发送：{e}"))));
         let outcomes = fan_out(ids.len(), SEND_THREADS, &job, &lost);
         let (mut sent, mut failed) = (Vec::new(), Vec::new());
         let (mut sent_ids, mut failed_ids) = (Vec::new(), Vec::new());
@@ -534,7 +534,8 @@ impl Exec<'_> {
                 expect,
             } => {
                 let url = at.render(url, Context::Url);
-                crate::url::parse(&url).map_err(|e| Failure::new(Class::Setup, format!("渲染后的 URL 无效：{e}")))?;
+                crate::url::parse(&url)
+                    .map_err(|e| Failure::new(Class::Setup, format!("填入变量后的网址无效：{e}")))?;
                 let body = at.render(body, Context::Text);
                 let mut req = Req::new(method, &url, timeout).headers(render_headers(headers, &at.vars));
                 req.body = (!body.is_empty()).then_some(body);
@@ -557,12 +558,12 @@ impl Exec<'_> {
             StepKind::App { app } => {
                 let conn = self.cfg.app(app).ok_or("应用连接不存在")?;
                 if ev.addr.port() == 0 {
-                    return Err("还没有公网映射，不能同步端口".into());
+                    return Err("还没有公网地址，不能同步端口".into());
                 }
                 if self.paused.contains(app) {
                     return Err(Failure::new(
                         Class::Auth,
-                        format!("连接「{}」已暂停（认证失败），请在「应用」页检查连接", conn.name),
+                        format!("「{}」因为登录失败已暂停，到「应用」页检查连接", conn.name),
                     ));
                 }
                 crate::apps::sync(self.http, conn, ev.addr.port(), timeout, &|| gate.still())
@@ -747,26 +748,29 @@ pub fn send(http: &Http, kind: &ChannelKind, msg: &Message, timeout: Duration) -
             }
             let url = format!("{}/push", server.trim_end_matches('/'));
             let reply = http.send(&Req::new("POST", &url, timeout).json(&payload))?;
+            let status = reply.status;
             let code = serde_json::from_str::<serde_json::Value>(&reply.body)
                 .ok()
                 .and_then(|v| v["code"].as_i64());
-            if (200..300).contains(&reply.status) && code == Some(200) {
+            if (200..300).contains(&status) && code == Some(200) {
                 Ok("Bark 已接受".into())
             } else {
-                Err(format!("Bark HTTP {} code {:?}", reply.status, code))
+                let code = code.map_or_else(String::new, |c| format!("，返回码 {c}"));
+                Err(format!("Bark 没有收下，检查设备密钥和服务器（HTTP {status}{code}）"))
             }
         }
         ChannelKind::Telegram { api, token, chat_id } => {
             let url = format!("{}/bot{}/sendMessage", api.trim_end_matches('/'), token);
             let payload = json!({"chat_id": chat_id, "text": format!("{title}\n{body}")});
             let reply = http.send(&Req::new("POST", &url, timeout).json(&payload))?;
+            let status = reply.status;
             let ok = serde_json::from_str::<serde_json::Value>(&reply.body)
                 .ok()
                 .and_then(|v| v["ok"].as_bool());
-            if (200..300).contains(&reply.status) && ok == Some(true) {
+            if (200..300).contains(&status) && ok == Some(true) {
                 Ok("Telegram 已接受".into())
             } else {
-                Err(format!("Telegram HTTP {}", reply.status))
+                Err(format!("Telegram 没有收下，检查机器人令牌和 Chat ID（HTTP {status}）"))
             }
         }
         ChannelKind::Webhook {
@@ -831,10 +835,10 @@ impl Attempt<'_, '_> {
         let current = |when: &str| -> Result<Option<String>, String> {
             let reply = http.send(&Req::new("GET", &url, left()).headers(headers.clone()).limit(GIST_LIMIT))?;
             if reply.status != 200 {
-                return Err(format!("{when}读取 gist HTTP {}", reply.status));
+                return Err(format!("{when}读取 Gist 失败（HTTP {}）", reply.status));
             }
             let v: serde_json::Value =
-                serde_json::from_str(&reply.body).map_err(|_| "gist 响应不是 JSON".to_owned())?;
+                serde_json::from_str(&reply.body).map_err(|_| "看不懂 GitHub 返回的内容".to_owned())?;
             Ok(v["files"][file]["content"].as_str().map(str::to_owned))
         };
         if current("")?.as_deref() == Some(content) {
@@ -844,12 +848,12 @@ impl Attempt<'_, '_> {
         let body = json!({"files": {file: {"content": content}}});
         let reply = http.send(&Req::new("PATCH", &url, left()).headers(headers.clone()).json(&body))?;
         if reply.status != 200 {
-            return Err(format!("更新 gist HTTP {}", reply.status).into());
+            return Err(format!("更新 Gist 失败（HTTP {}）", reply.status).into());
         }
-        if current("回读时")?.as_deref() == Some(content) {
-            Ok("已更新并回读一致".into())
+        if current("更新后")?.as_deref() == Some(content) {
+            Ok("已更新，读回来的内容一致".into())
         } else {
-            Err("回读内容不一致".into())
+            Err("更新后读回来的内容不一致".into())
         }
     }
 
@@ -857,7 +861,7 @@ impl Attempt<'_, '_> {
         let paths = self.exec.paths;
         let key = paths.ssh_key();
         if !key.exists() {
-            return Err("还没有 SSH 密钥".into());
+            return Err("还没有 SSH 密钥，到「设置」里生成或导入".into());
         }
         let secs = self.timeout.as_secs().max(1).to_string();
         let port = port.to_string();
@@ -873,7 +877,7 @@ impl Attempt<'_, '_> {
             .exec
             .runner
             .run(&cmd)
-            .map_err(|e| format!("无法启动 dbclient：{}", e.kind()))?;
+            .map_err(|e| format!("没能启动 SSH 客户端（dbclient）：{}", e.kind()))?;
         done(&out, true)
     }
 
@@ -930,21 +934,27 @@ fn done(out: &ratatoskr_sys::Output, ssh: bool) -> Result<String, String> {
 /// A fixed description of a known `dbclient` connection failure.
 pub fn ssh_hint(stderr: &str) -> Option<&'static str> {
     const HINTS: [(&str, &str); 8] = [
-        ("remote host identification has changed", "主机密钥与已信任的不一致"),
-        ("host key mismatch", "主机密钥与已信任的不一致"),
-        ("not in the trusted hosts", "主机尚未信任，先在「SSH」中信任主机"),
+        (
+            "remote host identification has changed",
+            "主机的指纹和以前信任的不一样，到「设置」里重新核对",
+        ),
+        (
+            "host key mismatch",
+            "主机的指纹和以前信任的不一样，到「设置」里重新核对",
+        ),
+        ("not in the trusted hosts", "还没有信任这台主机，到「设置」里信任它"),
         ("no auth methods could be used", "认证失败：对方没有接受密钥"),
         ("connection refused", "连接被拒绝"),
         ("timed out", "连接超时"),
         ("no route to host", "无法到达主机"),
-        ("error resolving", "主机名无法解析"),
+        ("error resolving", "找不到这个主机名，检查有没有写错"),
     ];
     let lower = stderr.to_ascii_lowercase();
     HINTS.iter().find(|(k, _)| lower.contains(k)).map(|(_, v)| *v)
 }
 
 fn interrupted() -> Failure {
-    Failure::from("守护进程正在停止").code("interrupted")
+    Failure::from("后台服务正在停止").code("interrupted")
 }
 
 /// Runs `f` up to `tries` times with backoff between attempts; a failure
@@ -1012,7 +1022,7 @@ fn check_reply(reply: &Reply, expect: &str) -> Result<String, String> {
         return Err(format!("HTTP {}", reply.status));
     }
     if !expect.is_empty() && !reply.body.contains(expect) {
-        return Err(format!("HTTP {}，响应中没有预期内容", reply.status));
+        return Err(format!("HTTP {}，但回应里没有要求的内容", reply.status));
     }
     Ok(format!("HTTP {}", reply.status))
 }

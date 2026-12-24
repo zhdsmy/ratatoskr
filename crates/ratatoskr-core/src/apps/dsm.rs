@@ -56,7 +56,7 @@ pub(super) fn open(kind: &AppKind, timeout: Duration) -> Result<Dsm, Failure> {
     let sid = data["sid"]
         .as_str()
         .filter(|s| !s.is_empty())
-        .ok_or("DSM 登录成功，但没有返回会话")?;
+        .ok_or("DSM 登录成功，但没有返回登录凭据")?;
     d.sid = Some(sid.to_owned());
     Ok(d)
 }
@@ -133,7 +133,7 @@ fn api_error(code: i64) -> Failure {
         403 | 404 | 406 => auth("DSM 要求两步验证：专用账号不能开两步验证"),
         407 => Failure::new(Class::Auth, "DSM 已封锁路由器 IP（登录失败次数过多）").code("banned"),
         408..=410 => auth("DSM 账号的密码已过期或必须修改"),
-        106 | 107 | 119 => auth("DSM 会话无效"),
+        106 | 107 | 119 => auth("DSM 的登录已失效"),
         105 => Failure::new(Class::Setup, "DSM 账号权限不足：需要管理员").code("not_admin"),
         102..=104 => Failure::new(
             Class::Setup,

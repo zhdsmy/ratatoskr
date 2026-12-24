@@ -57,9 +57,9 @@ const TEMPLATE_VARS = {
 // Built-in global notification templates (the backend ships the same).
 const TEMPLATES = {
   success: { title: "{{name}} {{headline}}", body: "公网地址：{{addr}}\n原地址：{{old_addr}}\n转发到：{{target}}\n中断时长：{{down_for}}\n{{note}}\n{{result}}" },
-  failure: { title: "{{name}} 联动失败", body: "公网地址：{{addr}}\n{{result}}\n{{note}}" },
-  down: { title: "{{name}} STUN 中断", body: "已中断 {{down_for}}\n上次的地址：{{addr}}\n错误：{{error}}" },
-  up: { title: "{{name}} STUN 已恢复", body: "公网地址：{{addr}}\n中断时长：{{down_for}}" },
+  failure: { title: "{{name}} 同步失败", body: "公网地址：{{addr}}\n{{error}}\n{{result}}\n{{note}}" },
+  down: { title: "{{name}} 穿透中断", body: "已中断 {{down_for}}\n上次的公网地址：{{addr}}\n原因：{{error}}" },
+  up: { title: "{{name}} 穿透已恢复", body: "公网地址：{{addr}}\n中断时长：{{down_for}}" },
 };
 const APP_INTERVAL = { qbittorrent: 600, plex: 600, downloadstation: 1800 };
 const emptyTemplates = () => Object.fromEntries(Object.keys(TEMPLATES).map((k) => [k, { title: "", body: "" }]));
@@ -671,7 +671,7 @@ export function createPreviewServer({
           type: a.type,
           stage,
           status: skipped ? "skipped" : "ok",
-          message: a.review ? "导入的步骤需要确认后才会执行" : !a.enabled ? "已停用" : a.type === "http" ? "HTTP 200" : sent ? sent.message : a.type === "app" ? `端口已改为 ${port}` : "完成",
+          message: a.review ? "等你确认，没有执行" : !a.enabled ? "已停用" : a.type === "http" ? "HTTP 200" : sent ? sent.message : a.type === "app" ? `端口已从 41005 改成 ${port}` : "完成",
           attempts: skipped ? 0 : 1,
           ms: skipped ? 0 : 180 + i * 140,
           class: "",
@@ -698,7 +698,7 @@ export function createPreviewServer({
   /** fw.rs `path`: the problem a rule above the jump makes for the follow forward. */
   function shadowLine(rule) {
     const iface = rule.interface || config.general.wan_interface || "ppp0";
-    return `PREROUTING 前面的规则拦下了 ${iface} ${rule.proto} ${rule.local_port} 的流量：-A PREROUTING -i ${iface} -p ${rule.proto} -m ${rule.proto} --dport ${rule.local_port} -j RETURN`;
+    return `路由器上有别的规则先接走了 ${iface} 上 ${rule.proto} ${rule.local_port} 的连接：-A PREROUTING -i ${iface} -p ${rule.proto} -m ${rule.proto} --dport ${rule.local_port} -j RETURN`;
   }
 
   /** The channels a notify step sends to: its own, else the defaults. */
@@ -755,8 +755,8 @@ export function createPreviewServer({
       last_mapped: m?.addr ?? null,
       servers: live ? (rule.stun_servers.length ? rule.stun_servers : config.general.stun_servers).slice(0, 2) : [],
       last_probe: live ? nowSec() - 40 : 0,
-      error: failing ? "所有 STUN 服务器都没有响应（3 秒超时）" : "",
-      keepalive: failing ? "www.example.com:80 连接超时" : "",
+      error: failing ? `查询公网地址的 STUN 服务器都没有应答（${DEFAULT_STUN[0]}：超时；${DEFAULT_STUN[1]}：超时）` : "",
+      keepalive: failing ? "www.example.com:80：请求超时" : "",
       busy: busy.has(rule.id),
       target_ok: live && rule.dnat.mode !== "none" ? !failing : null,
       target_checked: live && rule.proto === "tcp" && rule.dnat.mode !== "none" ? nowSec() - 30 : 0,
@@ -766,7 +766,7 @@ export function createPreviewServer({
       last_event: evs[0] ?? null,
       last_seq: evs.find((e) => e.seq)?.seq ?? 0,
       trigger: live ? (triggers.get(rule.id) ?? "same") : "",
-      quorum: { need, servers, warning: config.general.validate && need < 2 ? "只配置了一台服务器，一台应答就采用" : "" },
+      quorum: { need, servers, warning: config.general.validate && need < 2 ? "开了「核对公网地址」，但只有 1 台 STUN 服务器，所以收到一个结果就采用" : "" },
       down_since: failing ? nowSec() - 12 * 60 - 30 : 0,
       session: live ? (sessions.get(rule.id) ?? 0) : 0,
       history_rev: historyRev.get(rule.id) ?? 0,
@@ -867,7 +867,7 @@ export function createPreviewServer({
         ok: !follow,
         message: follow ? `转发被拦截：${shadowLine(follow)}` : "",
         warnings: warning
-          ? [`PREROUTING 前面的规则可能先处理 ppp0 的流量：-A PREROUTING -s 10.0.0.0/8 -i ppp0 -p tcp -m tcp --dport 41002 -j DNAT --to-destination 192.168.77.99:32400`]
+          ? [`可能先接走 ppp0 上的连接：-A PREROUTING -s 10.0.0.0/8 -i ppp0 -p tcp -m tcp --dport 41002 -j DNAT --to-destination 192.168.77.99:32400`]
           : [],
         checked: fwChecked,
         forwards: rules.filter((r) => r.dnat && r.id !== follow?.id).length,
@@ -880,7 +880,7 @@ export function createPreviewServer({
       apps: config.apps.map(appStatus),
       notify: config.notify.channels.length > 0
         ? {
-            time: nowSec() - 600, ok: !warning, message: warning ? "部分渠道发送失败" : "已发送", kind: "failure",
+            time: nowSec() - 600, ok: !warning, message: warning ? "tg：连接超时" : "已发送", kind: "failure",
             channels: [
               { id: "bark", state: "delivered", attempts: 1, error: "" },
               ...(warning ? [{ id: "tg", state: "failed", attempts: 4, error: "连接超时", code: "send_failed" }] : []),
@@ -899,7 +899,7 @@ export function createPreviewServer({
   }
 
   function needRunning() {
-    if (!running) throw new BackendError("守护进程未运行");
+    if (!running) throw new BackendError("后台服务没有运行");
   }
 
   function findRule(id) {
@@ -1040,20 +1040,20 @@ export function createPreviewServer({
       if (!a) throw new BackendError(`步骤 ${input?.step} 不存在`, "no_step");
       if (a.review) throw new BackendError("步骤待确认", "needs_review");
       if (!rule.enabled || !a.enabled) throw new BackendError("规则或步骤已停用", "disabled");
-      if (!running) throw new BackendError("守护进程未运行", "not_running");
+      if (!running) throw new BackendError("后台服务没有运行", "not_running");
       if (busy.has(rule.id)) throw new BackendError("正在执行流程", "busy");
       // Notify steps need a current mapping too.
       const addr = ruleStatus(rule, config.rules.indexOf(rule)).current;
       if (!addr) throw new BackendError("没有当前映射", "no_mapping");
       const head = { id: a.id, name: a.name, type: a.type, stage: a.stage };
       onRun?.("test_step", input);
-      if (a.type === "ssh" && !pubkey) return { ...head, status: "failed", message: "没有 SSH 密钥", attempts: 1, ms: 3, timed: true };
+      if (a.type === "ssh" && !pubkey) return { ...head, status: "failed", message: "还没有 SSH 密钥，到「设置」里生成或导入", attempts: 1, ms: 3, timed: true };
       if (a.type === "notify") {
         const sent = notifySent(a);
         return { ...head, status: "ok", reason: "sent", params: { sent: sent.ids }, message: sent.message, attempts: 1, ms: 412, timed: true };
       }
       const port = addr.split(":")[1];
-      const message = { http: "HTTP 200", gist: "已更新 Gist", ssh: "完成（退出码 0）", script: "完成（退出码 0）", app: `端口已是 ${port}` }[a.type];
+      const message = { http: "HTTP 200", gist: "已更新，读回来的内容一致", ssh: "完成（退出码 0）", script: "完成（退出码 0）", app: `端口已是 ${port}` }[a.type];
       return { ...head, status: "ok", message, attempts: 1, ms: 412, timed: true };
     },
     inspect_step: (input) => {
@@ -1067,7 +1067,7 @@ export function createPreviewServer({
       const refused = stale(input);
       if (refused) return { sent: false, ...refused };
       const ch = config.channels.find((c) => c.id === input?.channel);
-      if (!ch) throw new BackendError(`渠道 ${input?.channel} 不存在`, "no_channel");
+      if (!ch) throw new BackendError("通知方式不存在，可能已经删除", "no_channel");
       onRun?.("test_channel", input);
       return { sent: true, message: { bark: "Bark 已接受", telegram: "Telegram 已接受", webhook: "HTTP 200" }[ch.type] };
     },
@@ -1120,13 +1120,13 @@ export function createPreviewServer({
       if (bytes.length < 1 || bytes.length > 16 * 1024) throw new BackendError("私钥大小应为 1 字节到 16 KiB");
       // OpenSSH and PEM keys are text; a dropbear key starts with its key type.
       const text = bytes.toString("latin1");
-      if (!/PRIVATE KEY/.test(text) && !text.includes("ssh-ed25519")) throw new BackendError("无法识别的私钥格式");
+      if (!/PRIVATE KEY/.test(text) && !text.includes("ssh-ed25519")) throw new BackendError("这不是私钥。只支持没有密码的 OpenSSH 私钥，或 Dropbear 格式");
       pubkey = `ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAI${fakeKey(bytes.length)} imported`;
       return { pubkey };
     },
     // Two steps (ui-rpc §3 ssh_trust): read the host keys, then trust one and log in.
     ssh_trust: (input) => {
-      if (!pubkey) throw new BackendError("没有 SSH 密钥");
+      if (!pubkey) throw new BackendError("还没有 SSH 密钥，先生成或导入密钥");
       const target = String(input?.target ?? "");
       const m = /^([A-Za-z0-9._][A-Za-z0-9._-]*)@([A-Za-z0-9.][A-Za-z0-9.-]*)$/.exec(target);
       if (!m) throw new BackendError("目标格式应为 用户@主机", "bad_request");
@@ -1136,7 +1136,7 @@ export function createPreviewServer({
       if (input?.fingerprint === undefined) {
         return { stage: "probe", host, port, fingerprints: [fingerprint], lines: [`${host} ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAI${fakeKey(port)}`] };
       }
-      if (input.fingerprint !== fingerprint) throw new BackendError("主机密钥的指纹不符，没有写入");
+      if (input.fingerprint !== fingerprint) throw new BackendError("主机现在的指纹和你确认的不一样，没有信任它");
       const login = !host.includes("deny");
       return { stage: "trusted", host, port, fingerprint, login, error: login ? "" : "认证失败：对方没有接受密钥" };
     },

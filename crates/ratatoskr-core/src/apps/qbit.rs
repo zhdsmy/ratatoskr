@@ -79,7 +79,7 @@ impl Qbit<'_> {
         match r.status {
             200 if r.body.trim() == "Ok." => {
                 if r.cookies.is_empty() {
-                    return Err("登录成功，但没有返回会话 Cookie".into());
+                    return Err("登录成功，但没有返回登录 Cookie".into());
                 }
                 self.cookie = Some(r.cookies.join("; "));
                 Ok(())
@@ -111,7 +111,7 @@ impl Qbit<'_> {
             403 => Err(Failure::new(
                 Class::Auth,
                 if self.cookie.is_some() {
-                    "qBittorrent 拒绝了会话（HTTP 403）"
+                    "qBittorrent 的登录已失效（HTTP 403）"
                 } else {
                     "qBittorrent 要求登录：路由器 IP 不在免认证白名单里（HTTP 403）"
                 },

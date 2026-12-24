@@ -42,9 +42,9 @@ pub enum ProbeError {
 impl fmt::Display for ProbeError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Resolve(e) => write!(f, "resolve: {e}"),
+            Self::Resolve(e) => write!(f, "域名解析失败：{e}"),
             Self::Io(e) => write!(f, "{e}"),
-            Self::Timeout => f.write_str("timed out"),
+            Self::Timeout => f.write_str("超时"),
             Self::Decode(e) => write!(f, "{e}"),
         }
     }

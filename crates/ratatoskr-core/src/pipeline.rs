@@ -111,7 +111,7 @@ struct Run<'a, 'h> {
 }
 
 /// Steps skipped because the mapping changed mid-run say this.
-pub const STALE: &str = "映射已变化，本次运行作废";
+pub const STALE: &str = "地址或规则变了，这次同步作废";
 
 /// Runs the pipeline for one event. `extra` is what the notify steps say
 /// beyond the event; the pipeline adds the outcome.
@@ -159,7 +159,7 @@ fn enabled(rule: &Rule) -> Vec<&Step> {
     rule.steps.iter().filter(|s| s.enabled).collect()
 }
 
-const REVIEW: &str = "导入的步骤需要确认后才会执行";
+const REVIEW: &str = "等你确认，没有执行";
 
 impl<'a, 'h> Run<'a, 'h> {
     const fn new(exec: &'a Exec<'a>, hooks: &'a Hooks<'h>, ev: &'a Event) -> Self {
@@ -193,7 +193,7 @@ impl<'a, 'h> Run<'a, 'h> {
         } else if !self.still_current() {
             skipped(s, "stale", STALE)
         } else if (self.hooks.gate.stop)() {
-            skipped(s, "stopped", "守护进程正在停止")
+            skipped(s, "stopped", "后台服务正在停止")
         } else if self.exec.needs_clock(s) && !self.hooks.gate.wait_clock() {
             failed(s, "clock", "系统时间尚未同步")
         } else {
@@ -204,7 +204,7 @@ impl<'a, 'h> Run<'a, 'h> {
             self.stale = true;
         }
         if result.status == "failed" && s.stop_on_failure {
-            self.halted = Some("前面的步骤失败，已停止");
+            self.halted = Some("前面的步骤失败，所以没有执行");
         }
         self.results.push(result);
         ok
@@ -217,7 +217,7 @@ impl<'a, 'h> Run<'a, 'h> {
         let started = Instant::now();
         let mut r = StepResult {
             id: "dnat".into(),
-            name: "DNAT".into(),
+            name: "转发".into(),
             kind: "dnat".into(),
             stage: "dnat".into(),
             dnat_mode: mode.as_str().into(),
@@ -252,17 +252,17 @@ impl<'a, 'h> Run<'a, 'h> {
                 r.reason = "stale".into();
                 r.message = STALE.into();
             }
-            DnatMode::Fixed => checked(&mut r, (self.hooks.fixed)(), ("verified", "固定转发已核对 → ")),
+            DnatMode::Fixed => checked(&mut r, (self.hooks.fixed)(), ("verified", "已确认 → ")),
             DnatMode::Follow if !sync_ok => {
                 r.status = "skipped".into();
                 r.reason = "sync_failed".into();
                 match (self.hooks.kept)() {
                     Some(t) => {
-                        r.message = format!("同步失败，未切换：沿用上次目标 {t}");
+                        r.message = format!("切换前的步骤没有全部成功，继续转发到 {t}");
                         r.params.insert("target".into(), t.clone().into());
                         r.target = t;
                     }
-                    None => r.message = "同步失败，未切换：尚无已确认的目标".into(),
+                    None => r.message = "切换前的步骤没有全部成功，所以还没有转发".into(),
                 }
             }
             DnatMode::Follow if !self.still_current() => {
@@ -469,7 +469,7 @@ fn failed(s: &Step, reason: &str, why: &str) -> StepResult {
 
 fn line(r: &StepResult) -> String {
     match r.status.as_str() {
-        "ok" if r.kind == "dnat" => format!("✓ DNAT {}", r.message),
+        "ok" if r.kind == "dnat" => format!("✓ 转发 {}", r.message),
         "ok" => format!("✓ {}", r.name),
         "skipped" => format!("– {}：{}", r.name, r.message),
         _ => format!("✗ {}：{}", r.name, r.message),
@@ -698,7 +698,7 @@ mod tests {
             (r.status.as_str(), r.reason.as_str(), r.target.as_str(), r.timed),
             ("skipped", "sync_failed", "", false)
         );
-        assert!(r.message.contains("尚无已确认的目标"), "{}", r.message);
+        assert!(r.message.contains("还没有转发"), "{}", r.message);
         // fixed, not found: failed with its reason.
         cfg.rules[0].dnat.mode = DnatMode::Fixed;
         let r = dnat(&go(&FakeRunner::default(), &cfg, &ev, &switched));
@@ -743,7 +743,7 @@ mod tests {
             (r.reason.as_str(), r.target.as_str()),
             ("sync_failed", "192.168.77.8:40000")
         );
-        assert!(r.message.contains("沿用上次目标"), "{}", r.message);
+        assert!(r.message.contains("继续转发到"), "{}", r.message);
     }
 
     fn statuses(rec: &EventRecord) -> Vec<(&str, &str, &str)> {
@@ -780,7 +780,7 @@ mod tests {
         assert!(done.record.steps.iter().all(|r| r.timed), "every step ran");
         assert!(done.record.ok);
         assert!(done.delivered.is_empty());
-        assert_eq!(done.outcome.lines[1], "✓ DNAT → 192.168.77.8:40001");
+        assert_eq!(done.outcome.lines[1], "✓ 转发 → 192.168.77.8:40001");
     }
 
     #[test]

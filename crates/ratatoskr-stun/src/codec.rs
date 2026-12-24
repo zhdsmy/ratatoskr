@@ -50,14 +50,14 @@ pub enum DecodeError {
 impl fmt::Display for DecodeError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Short => f.write_str("truncated STUN message"),
-            Self::NotStun => f.write_str("not a STUN message"),
-            Self::TooLong => f.write_str("STUN message too long"),
-            Self::Unrelated => f.write_str("unrelated STUN message"),
-            Self::ServerError(code) => write!(f, "STUN error response {code}"),
-            Self::NoMappedAddress => f.write_str("response has no mapped address"),
-            Self::NotIpv4 => f.write_str("mapped address is not IPv4"),
-            Self::Unusable => f.write_str("mapped address is unusable"),
+            Self::Short => f.write_str("回应不完整"),
+            Self::NotStun => f.write_str("回应不是 STUN 格式"),
+            Self::TooLong => f.write_str("回应太长"),
+            Self::Unrelated => f.write_str("回应和请求对不上"),
+            Self::ServerError(code) => write!(f, "服务器返回错误 {code}"),
+            Self::NoMappedAddress => f.write_str("回应里没有公网地址"),
+            Self::NotIpv4 => f.write_str("回应里的公网地址不是 IPv4"),
+            Self::Unusable => f.write_str("回应里的公网地址不能用"),
         }
     }
 }
