@@ -266,10 +266,10 @@ export function NotifyCard() {
               <Badge variant={last.ok ? "success" : "error"}>{last.ok ? t("result.ok") : t("result.failed")}</Badge>
               {last.kind && <span>{translateOr(lang, "notify.kind", last.kind)}</span>}
               <Ago secs={last.time} now={now} />
-              {last.message && !last.ok && <span data-raw-value="true" lang="zh-CN">{last.message}</span>}
+              {last.message && !last.ok && !last.channels?.length && <span data-raw-value="true" lang="zh-CN">{last.message}</span>}
               {(last.channels ?? []).filter((c) => c.state !== "delivered").map((c) => (
                 <span key={c.id}>
-                  <span data-raw-value="true">{c.id}</span>
+                  <span data-raw-value="true">{channelNames(config, [c.id])}</span>
                   {t("punct.colon")}
                   {translateOr(lang, "delivery.channel", c.state)}
                   <DeliveryCode code={c.code} detail={c.error} />
