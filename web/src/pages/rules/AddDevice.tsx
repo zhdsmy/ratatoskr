@@ -63,9 +63,9 @@ export function AddDevice({
       <div ref={form.box} className="grid gap-4">
         <fieldset disabled={form.saving} className="m-0 grid min-w-0 gap-4 border-0 p-0">
         <fieldset disabled={router} className="m-0 grid min-w-0 gap-4 border-0 p-0 disabled:opacity-50 @md:grid-cols-2">
-          <HostPicker label={t("wizard.host")} value={host} errors={hostErr} onChange={setHost} />
+          <HostPicker label={t("rule.dnatHost")} value={host} errors={hostErr} onChange={setHost} />
           <TextField
-            label={t("wizard.port")}
+            label={t("rule.dnatPort")}
             value={port}
             errors={portErr}
             inputMode="numeric"

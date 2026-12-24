@@ -170,7 +170,7 @@ function Ready({
             )}
             {!known && (
               <HostPicker
-                label={t("wizard.host")}
+                label={t("rule.dnatHost")}
                 value={host}
                 errors={hostErr}
                 description={t("wizard.hostDesc")}

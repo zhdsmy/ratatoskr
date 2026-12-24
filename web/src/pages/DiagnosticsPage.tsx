@@ -90,7 +90,7 @@ function NetCard() {
             items={{ udp: "UDP", tcp: "TCP" }}
             onChange={setProto}
           />
-          <NumberField label={t("diag.natPort")} min={0} max={65535} value={port} onChange={setPort} />
+          <NumberField label={t("rule.localPort")} min={0} max={65535} value={port} onChange={setPort} />
           <p className="-mt-2.5 text-xs text-kumo-subtle @lg:col-start-2 @lg:row-start-2 @lg:mt-0">{t("diag.natPortDesc")}</p>
           <span className="@lg:col-start-3 @lg:row-start-1">
             <Button

@@ -22,6 +22,9 @@ import {
 } from "./fixture.mjs";
 
 const DICTIONARY = { "zh-CN": zh, en };
+// The device form calls its fields like the rule editor.
+const DEVICE = zh["rule.dnatHost"];
+const PORT = zh["rule.dnatPort"];
 
 /** Opens the preview's page. `requests` are the bodies it uploaded, as `{ target?, ...input }`. */
 async function open(t, options = {}) {
@@ -112,7 +115,7 @@ browserTest("one protocol and port can be tested; the details keep every finding
   await clickTab(page, zh["tab.diagnostics"]);
   assert.doesNotMatch(await card(page, "网络检测").innerText(), /NAT/, "no NAT before the details");
   await unfold(page, "检测选项和详情");
-  await page.getByLabel("路由器端口", { exact: true }).fill("41005");
+  await page.getByLabel(zh["rule.localPort"], { exact: true }).fill("41005");
   await page.getByRole("button", { name: "只测这种协议", exact: true }).click();
   await verdict(page, "yes").waitFor();
   assert.deepEqual(requests.filter((r) => "proto" in r), [{ proto: "udp", port: 41005 }]);
@@ -216,7 +219,7 @@ browserTest("the list of devices is read once; refresh reads it again", async (t
 
   lanHosts.push({ ip: "192.168.77.20", name: "媒体主机", online: true });
   await page.getByRole("button", { name: "刷新设备列表", exact: true }).click();
-  await page.getByLabel("设备", { exact: true }).fill("192.168.77.20");
+  await page.getByLabel(DEVICE, { exact: true }).fill("192.168.77.20");
   await picker(page).getByText("媒体主机 · 192.168.77.20", { exact: true }).waitFor();
   assert.equal(calls(), 2);
 });
@@ -254,7 +257,7 @@ browserTest("from a new install to a rule without typing an address or meeting j
   await choice(page, "其他设备或服务").click();
   assert.equal(await focused(page.getByRole("heading", { name: "其他设备或服务", exact: true })), true);
   await choose(page, "选择设备", "NAS · 192.168.77.10");
-  await page.getByLabel("设备上的端口", { exact: true }).fill("5000");
+  await page.getByLabel(PORT, { exact: true }).fill("5000");
   assert.equal(await page.getByLabel(zh["rule.name"], { exact: true }).inputValue(), "NAS");
   // Nobody to tell yet: no such choice, a hint instead.
   assert.equal(await page.getByRole("checkbox", { name: "地址变化时通知我" }).count(), 0);
@@ -274,8 +277,8 @@ browserTest("a rule from the wizard tells about a new address unless told not to
   for (const notify of [true, false]) {
     await openAddWizard(page);
     await choice(page, "其他设备或服务").click();
-    await page.getByLabel("设备", { exact: true }).fill("192.168.77.40");
-    await page.getByLabel("设备上的端口", { exact: true }).fill("3074");
+    await page.getByLabel(DEVICE, { exact: true }).fill("192.168.77.40");
+    await page.getByLabel(PORT, { exact: true }).fill("3074");
     await page.getByLabel(zh["rule.name"], { exact: true }).fill("主机联机");
     await choose(page, zh["rule.proto"], "UDP（部分游戏、语音和 VPN）");
     const box = page.getByRole("checkbox", { name: "地址变化时通知我", exact: true });
@@ -300,7 +303,7 @@ browserTest("a service on the router needs no device", async (t) => {
   await openAddWizard(page);
   await choice(page, "其他设备或服务").click();
   await page.getByRole("checkbox", { name: "服务就在路由器上，不用转发", exact: true }).click();
-  for (const label of ["设备", "设备上的端口"]) assert.equal(await page.getByLabel(label, { exact: true }).isDisabled(), true);
+  for (const label of [DEVICE, PORT]) assert.equal(await page.getByLabel(label, { exact: true }).isDisabled(), true);
   await page.getByText(/外网的连接会到路由器的 41000 端口/).waitFor();
   await button(page, "创建规则").click();
   await page.getByRole("heading", { name: "其他设备或服务" }).waitFor({ state: "detached" });
@@ -315,8 +318,8 @@ browserTest("what the wizard is refused shows at its field", async (t) => {
   await choice(page, "其他设备或服务").click();
   await button(page, "创建规则").click();
   await page.getByText(tr("save.failed", { n: 2 }), { exact: true }).waitFor();
-  const device = page.getByLabel("设备", { exact: true });
-  const port = page.getByLabel("设备上的端口", { exact: true });
+  const device = page.getByLabel(DEVICE, { exact: true });
+  const port = page.getByLabel(PORT, { exact: true });
   await until(() => focused(device), "the first field has the focus");
   for (const [field, issue] of [[device, "invalid_lan_ip"], [port, "invalid_port"]]) {
     assert.equal(await field.getAttribute("aria-invalid"), "true");
@@ -343,8 +346,8 @@ browserTest("a configuration changed elsewhere: the wizard keeps the form and as
   const { page, context, origin, url } = await open(t);
   await openAddWizard(page);
   await choice(page, "其他设备或服务").click();
-  await page.getByLabel("设备", { exact: true }).fill("192.168.77.10");
-  const port = page.getByLabel("设备上的端口", { exact: true });
+  await page.getByLabel(DEVICE, { exact: true }).fill("192.168.77.10");
+  const port = page.getByLabel(PORT, { exact: true });
   await port.fill("5000");
   await saveElsewhere(await otherPage(t, context, origin), url);
   await button(page, "创建规则").click();
@@ -373,7 +376,7 @@ browserTest("another page that opens a rule asks before it replaces a form of th
   };
   await openAddWizard(page);
   await choice(page, "其他设备或服务").click();
-  const port = page.getByLabel("设备上的端口", { exact: true });
+  const port = page.getByLabel(PORT, { exact: true });
   await port.fill("5000");
   await create("dismiss");
   assert.equal(await port.inputValue(), "5000");
@@ -392,8 +395,8 @@ browserTest("the wizard hands what was filled in to the full editor", async (t) 
   const { page } = await open(t);
   await openAddWizard(page);
   await choice(page, "其他设备或服务").click();
-  await page.getByLabel("设备", { exact: true }).fill("192.168.77.20");
-  await page.getByLabel("设备上的端口", { exact: true }).fill("8096");
+  await page.getByLabel(DEVICE, { exact: true }).fill("192.168.77.20");
+  await page.getByLabel(PORT, { exact: true }).fill("8096");
   await button(page, "更多设置").click();
   await page.getByRole("heading", { name: zh["rules.newTitle"], exact: true }).waitFor();
   for (const [key, value] of [["rule.name", "客厅电视盒子"], ["rule.dnatHost", "192.168.77.20"]]) {
@@ -549,7 +552,7 @@ browserTest("a connection by name asks which device it is", async (t) => {
   await button(page, "保存并检查").click();
   await page.getByText("连接正常，可以创建规则", { exact: true }).waitFor();
   await button(page, "创建规则").click();
-  const device = page.getByLabel("设备", { exact: true });
+  const device = page.getByLabel(DEVICE, { exact: true });
   await until(() => focused(device), "the device has the focus");
   await choose(page, "选择设备", "NAS · 192.168.77.10");
   await button(page, "创建规则").click();

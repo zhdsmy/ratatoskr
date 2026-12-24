@@ -6,15 +6,8 @@ const press = (page, name) => page.getByRole("button", { name, exact: true }).fi
 /** A choice of the add wizard: a button that starts with `title`. */
 const pick = (page, title) => page.getByRole("button", { name: new RegExp(`^${title}`) }).first().click();
 
-/** Goes to the list of rules: a tab of its own, or part of the overview. */
-async function rules(page, L) {
-  const tab = L["tab.rules"] && page.getByRole("tab", { name: L["tab.rules"], exact: true });
-  if (tab && (await tab.count()) > 0) await tab.click();
-}
-
 /** Opens the add wizard and picks `what` on its first screen. */
 async function wizard(page, L, what) {
-  await rules(page, L);
   await press(page, L["rules.new"]);
   if (what) await pick(page, what);
 }
@@ -23,11 +16,10 @@ const FRESH = { fresh: true, enabled: false, running: false };
 
 export default async function shots(capture) {
   // The first-run guide, before and after the network test.
-  await capture("onboarding-light-1000", { mode: "light", server: FRESH, after: (page) => rules(page, zhCN) });
+  await capture("onboarding-light-1000", { mode: "light", server: FRESH });
   await capture("onboarding-en-dark-360", {
     lang: "en", width: 360, host: 360, server: { ...FRESH, nat: "dependent" },
     after: async (page) => {
-      await rules(page, en);
       await press(page, en["diag.natRun"]);
       await page.getByText(en["net.no"], { exact: true }).first().waitFor();
     },
