@@ -6,6 +6,14 @@ import { useApp } from "../../app/context";
 import { Guide } from "../../components/Guide";
 import { NetVerdicts, useNetCheck } from "../../components/NetCheck";
 
+/** The wizard takes the guide's place. Left without a rule, the button that opened it has the focus again. */
+let left = false;
+const refocus = (button: HTMLButtonElement | null) => {
+  if (!left || !button) return;
+  left = false;
+  button.focus();
+};
+
 export function Onboarding({
   onAdd,
 }: {
@@ -46,7 +54,16 @@ export function Onboarding({
             body: t("onboard.ruleDesc"),
             detail: (
               <span>
-                <Button variant="primary" onClick={onAdd}>{t("wizard.title")}</Button>
+                <Button
+                  ref={refocus}
+                  variant="primary"
+                  onClick={() => {
+                    left = true;
+                    onAdd();
+                  }}
+                >
+                  {t("wizard.title")}
+                </Button>
               </span>
             ),
           },

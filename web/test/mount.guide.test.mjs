@@ -591,6 +591,16 @@ browserTest("the first-run guide sees that the plugin is enabled", async (t) => 
   assert.match(await last.innerText(), /启用插件[^]*已启用[^]*规则加好后马上开始工作/);
 });
 
+browserTest("the wizard left without a rule gives the focus back to the guide", async (t) => {
+  const { page } = await open(t, { fresh: true });
+  const add = button(page, "添加规则");
+  await add.waitFor();
+  assert.equal(await focused(add), false, "a page that just opened moves no focus");
+  await add.click();
+  await button(page, "取消").click();
+  await until(() => focused(add), "the guide's button has the focus");
+});
+
 for (const [lang, L] of Object.entries(DICTIONARY)) {
   const press = (page, name) => button(page, name).click();
   const wizard = async (page) => {
