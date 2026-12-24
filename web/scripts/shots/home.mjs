@@ -1,10 +1,26 @@
 // The status and the rules: the states of the home page, the rule editor and the details of a rule.
-const click = (name) => async (page) => {
-  await page.getByRole("button", { name }).first().click();
+import { en } from "../../src/i18n/en.ts";
+import { zhCN } from "../../src/i18n/zh-CN.ts";
+
+/** The first button that either language calls `name(dictionary)`. */
+const button = (page, name) => {
+  const of = (dict) => page.getByRole("button", { name: name(dict), exact: true });
+  return of(zhCN).or(of(en)).first();
 };
-const editRule = click(/^(编辑|Edit)$/);
-const openRecord = click(/^(详情|Details)$/);
-const openDetails = click(/^(展开 运行详情|Expand Service details)$/);
+const editRule = (page) => button(page, (d) => d["common.edit"]).click();
+const openRecord = (page) => button(page, (d) => d["common.details"]).click();
+const openDetails = (page) => button(page, (d) => `${d["common.expand"]} ${d["overview.details"]}`).click();
+/** The editor on a blank rule, from the add wizard. */
+const newRule = async (page) => {
+  await button(page, (d) => d["rules.new"]).click();
+  await button(page, (d) => d["wizard.blank"]).click();
+};
+/** The editor with every step and everything folded open. */
+const editAll = async (page) => {
+  await editRule(page);
+  const closed = page.getByRole("button", { name: /^(编辑$|Edit$|展开 |Expand )/ });
+  while (await closed.count()) await closed.first().click();
+};
 
 // Everything the home page can complain about at once.
 const trouble = {
@@ -21,6 +37,10 @@ export default async function shots(capture) {
   await capture("rule-editor-dark-1000", { after: editRule });
   await capture("rule-editor-light-420", { mode: "light", width: 420, after: editRule });
   await capture("rule-editor-en-1000", { lang: "en", after: editRule });
+  await capture("rule-editor-new-dark-1000", { after: newRule });
+  await capture("rule-editor-new-en-light-420", { lang: "en", mode: "light", width: 420, after: newRule });
+  await capture("rule-editor-open-dark-1000", { after: editAll });
+  await capture("rule-editor-open-en-light-420", { lang: "en", mode: "light", width: 420, after: editAll });
   await capture("run-record-dark-1000", { after: openRecord });
   await capture("run-record-light-754", { mode: "light", host: 754, after: openRecord });
   await capture("run-record-dark-420", { width: 420, after: openRecord });

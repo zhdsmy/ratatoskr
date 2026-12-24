@@ -1,8 +1,9 @@
-// Editor for one rule, organised by what the user wants to do: basics and
-// forwarding, what runs after the address changes, notifications, advanced
-// network settings. Saving submits the whole config with this rule replaced
-// (ui-rpc.md `save`). Run history lives in the rule list's run record.
-import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+// Editor for one rule, what most rules need first: the basics with the
+// forwarding, what runs after the address changes, notifications, and last,
+// folded, the settings that rarely change. Saving submits the whole config
+// with this rule replaced (ui-rpc.md `save`). Run history lives in the rule
+// list's run record.
+import { useEffect, useId, useMemo, useRef, useState, type ReactNode } from "react";
 import { ArrowDownIcon } from "@phosphor-icons/react/dist/csr/ArrowDown";
 import { ArrowLeftIcon } from "@phosphor-icons/react/dist/csr/ArrowLeft";
 import { ArrowUpIcon } from "@phosphor-icons/react/dist/csr/ArrowUp";
@@ -14,15 +15,18 @@ import { Popover } from "@cloudflare/kumo/components/popover";
 import { Switch } from "@cloudflare/kumo/components/switch";
 import { useApp, type SaveOutcome } from "../../app/context";
 import { RpcError } from "../../core/rpc";
+import { Advanced } from "../../components/Advanced";
 import { ConfirmDialog } from "../../components/ConfirmDialog";
 import { RestartHint, StatusBadge, StepReason } from "../../components/Bits";
 import { CHECKBOX_RING } from "../../components/checkbox";
 import { HostPicker } from "../../components/HostPicker";
 import {
+  describedBy,
   Field,
   IssueList,
   ListField,
   NumberField,
+  parseWhole,
   SelectField,
   SwitchRow,
   TextField,
@@ -49,13 +53,13 @@ import {
   unmarkedWebhook,
 } from "../../core/config";
 import { hasKey, translateOr, type MessageKey } from "../../i18n";
-import type { AlertMode, Alerts, DnatMode, Issue, Proto, Rule, Step, StepResult, TestRefused } from "../../core/types";
+import type { AlertMode, Alerts, Dnat, Issue, Proto, Rule, Stage, Step, StepResult, TestRefused } from "../../core/types";
 import { isCustom, STEP_FIELDS, StepEditor, usePolicySummary } from "./StepEditor";
 
 const RULE_FIELDS =
   /^(id|name|note|local_port|interface|stun_servers(\.\d+)?|keepalive_interval|probe_interval|timeout|retry_interval|dnat\.(mode|host|port)|alerts\.(mode|channels(\.\d+)?))$/;
 const ADVANCED_FIELDS =
-  /^(id|interface|stun_servers(\.\d+)?|keepalive_hosts(\.\d+)?|keepalive_interval|probe_interval|timeout|retry_interval)$/;
+  /^(id|local_port|interface|stun_servers(\.\d+)?|keepalive_hosts(\.\d+)?|keepalive_interval|probe_interval|timeout|retry_interval)$/;
 
 /**
  * Does the rule editor show this issue (path relative to `rules.<i>`)? Only
@@ -135,7 +139,6 @@ export function RuleEditor({
   });
   const [customServers, setCustomServers] = useState(initial.stun_servers.length > 0);
   const [customHosts, setCustomHosts] = useState(initial.keepalive_hosts.length > 0);
-  const [advanced, setAdvanced] = useState(false);
   const [tests, setTests] = useState<Record<string, Test>>({});
   const testSeq = useRef(0);
   const [confirm, setConfirm] = useState<Confirm>(null);
@@ -213,8 +216,8 @@ export function RuleEditor({
         if (out.reason === "conflict") setConflict(true);
         if (out.reason) return out;
         setIssues(out.issues);
-        // Open every step that has an issue (the advanced section opens by
-        // itself), then focus the first invalid field.
+        // Open every step that has an issue (the advanced settings open by
+        // themselves), then focus the first invalid field.
         const bad = new Set(open);
         for (const i of out.issues) {
           const m = new RegExp(`^rules\\.${index}\\.steps\\.(\\d+)\\.`).exec(i.path);
@@ -321,14 +324,12 @@ export function RuleEditor({
   const toErr = useIssueTexts(err("timeout"));
   const retryErr = useIssueTexts(err("retry_interval"));
   const noteErr = useIssueTexts(err("note"));
-  const dModeErr = useIssueTexts(err("dnat.mode"));
-  const dHostErr = useIssueTexts(err("dnat.host"));
-  const dPortErr = useIssueTexts(err("dnat.port"));
 
   const general = config?.general;
-  // Issues inside the folded section open it.
-  const advancedOpen =
-    advanced || [...map.keys()].some((k) => ADVANCED_FIELDS.test(k) && (k.startsWith("keepalive_hosts") ? draft.proto === "tcp" : true));
+  // A refused field, or a box without a number in range, keeps the advanced settings open.
+  const advancedIssue =
+    [...map.keys()].some((k) => ADVANCED_FIELDS.test(k) && (draft.proto === "tcp" || !k.startsWith("keepalive_hosts"))) ||
+    [draft.local_port, draft.keepalive_interval, draft.probe_interval, draft.timeout, draft.retry_interval].some(Number.isNaN);
   const takenIds = (config?.rules ?? []).filter((_, i) => i !== savedIndex).map((r) => r.id);
   const savedStepIds = new Set(saved?.steps.map((x) => x.$orig ?? x.id) ?? []);
   // A new step never takes the ID of a saved one, even after that one was removed from the draft.
@@ -384,10 +385,8 @@ export function RuleEditor({
     );
   };
 
-  const work = draft.steps.flatMap((x, i) => (x.stage !== "notify" ? [i] : []));
-  const sync = work.filter((i) => draft.steps[i].stage === "sync");
-  const publish = work.filter((i) => draft.steps[i].stage === "publish");
-  const notifySteps = draft.steps.flatMap((x, i) => (x.stage === "notify" ? [i] : []));
+  const stepsOf = (stage: Stage) => draft.steps.flatMap((x, i) => (x.stage === stage ? [i] : []));
+  const notifySteps = stepsOf("notify");
   const confirmStep = confirm ? draft.steps.find((x) => x.$key === confirm.stepKey) : undefined;
   const warnText = confirm?.warn ? t("channel.webhook.testWarn", { names: confirm.warn }) : "";
 
@@ -429,24 +428,8 @@ export function RuleEditor({
               label={t("rule.proto")}
               value={draft.proto}
               items={{ tcp: "TCP", udp: "UDP" }}
+              description={t("rule.protoDesc")}
               onChange={(proto) => set({ proto })}
-            />
-            <NumberField
-              label={t("rule.localPort")}
-              value={draft.local_port}
-              errors={portErr}
-              min={1}
-              max={65535}
-              description={t("rule.localPortDesc")}
-              onChange={(local_port) => set({ local_port })}
-            />
-            <TextField
-              label={t("rule.note")}
-              value={draft.note}
-              errors={noteErr}
-              placeholder={t("rule.notePlaceholder")}
-              description={t("rule.noteDesc", { n: [...draft.note].length })}
-              onChange={(note) => set({ note: note.replace(/[\u0000-\u001f\u007f]/g, "") })}
             />
           </div>
           <SwitchRow
@@ -455,50 +438,7 @@ export function RuleEditor({
             checked={draft.enabled}
             onChange={(enabled) => set({ enabled })}
           />
-          <div className="grid gap-3 border-t border-kumo-line pt-4">
-            <div className="grid gap-0.5">
-              <h3 className="text-sm font-medium text-kumo-strong">{t("rule.dnat")}</h3>
-              <p className="text-xs text-kumo-subtle">{t("rule.dnatDesc")}</p>
-            </div>
-            <div className="grid gap-4 @lg:grid-cols-[minmax(0,14rem)_minmax(0,1fr)_minmax(0,8rem)]">
-              <SelectField<DnatMode>
-                label={t("rule.dnatMode")}
-                value={draft.dnat.mode}
-                items={{
-                  none: t("dnat.mode.none"),
-                  fixed: t("dnat.mode.fixed"),
-                  follow: t("dnat.mode.follow"),
-                }}
-                errors={dModeErr}
-                onChange={(mode) => set({ dnat: { ...draft.dnat, mode } })}
-              />
-              {draft.dnat.mode !== "none" && (
-                <HostPicker
-                  label={t("rule.dnatHost")}
-                  value={draft.dnat.host}
-                  errors={dHostErr}
-                  onChange={(host) => set({ dnat: { ...draft.dnat, host } })}
-                />
-              )}
-              {draft.dnat.mode === "fixed" && (
-                <NumberField
-                  label={t("rule.dnatPort")}
-                  value={draft.dnat.port}
-                  errors={dPortErr}
-                  min={1}
-                  max={65535}
-                  onChange={(port) => set({ dnat: { ...draft.dnat, port } })}
-                />
-              )}
-              {draft.dnat.mode === "follow" && (
-                <div className="grid content-start gap-1.5">
-                  <span className="text-sm font-medium text-kumo-strong">{t("rule.dnatPort")}</span>
-                  <span className="flex h-9 items-center text-sm text-kumo-subtle">{t("rule.dnatPortFollow")}</span>
-                </div>
-              )}
-            </div>
-            <p className="text-xs text-kumo-subtle">{t(`rule.dnat.${draft.dnat.mode}Desc`)}</p>
-          </div>
+          <ForwardField dnat={draft.dnat} issues={map} onChange={(dnat) => set({ dnat })} />
         </SectionCard>
 
         <SectionCard
@@ -514,35 +454,25 @@ export function RuleEditor({
             />
           }
         >
-          {work.length === 0 ? (
-            <p className="text-sm text-kumo-subtle">{t("rule.noActions")}</p>
-          ) : sync.length > 0 && publish.length > 0 ? (
-            <div className="grid gap-4">
-              <section className="grid gap-2">
-                <h3 className="text-sm font-medium text-kumo-strong">
-                  {draft.dnat.mode === "none" ? t("rule.group.sync") : t("rule.group.beforeDnat")}
-                </h3>
-                <ol className="grid gap-3">{sync.map((i) => row(i, sync))}</ol>
-              </section>
-              <p className="text-xs text-kumo-subtle">{t(`rule.between.${draft.dnat.mode}` as MessageKey)}</p>
-              <section className="grid gap-2">
-                <h3 className="text-sm font-medium text-kumo-strong">{t("rule.group.publish")}</h3>
-                <ol className="grid gap-3">{publish.map((i) => row(i, publish))}</ol>
-              </section>
-            </div>
-          ) : (
-            <ol className="grid gap-3">{(sync.length > 0 ? sync : publish).map((i) => row(i, sync.length > 0 ? sync : publish))}</ol>
-          )}
+          {notifySteps.length === draft.steps.length && <p className="text-sm text-kumo-subtle">{t("rule.noActions")}</p>}
+          {(["sync", "publish"] as const).map((stage) => {
+            const steps = stepsOf(stage);
+            return (
+              steps.length > 0 && (
+                <section key={stage} className="grid gap-2">
+                  <PartTitle title={t(`stage.${stage}`)} desc={t(`stage.${stage}Desc`)} />
+                  <ol className="grid gap-3">{steps.map((i) => row(i, steps))}</ol>
+                </section>
+              )
+            );
+          })}
         </SectionCard>
 
         <SectionCard title={t("rule.notifySection")} description={t("rule.notifySectionDesc")}>
           <div className="grid gap-6 @2xl:grid-cols-2">
             <section className="grid content-start gap-3">
               <div className="flex flex-wrap items-center justify-between gap-2">
-                <div className="grid min-w-0 gap-0.5">
-                  <h3 className="text-sm font-medium text-kumo-strong">{t("rule.success")}</h3>
-                  <p className="text-xs text-kumo-subtle">{t("rule.successDesc")}</p>
-                </div>
+                <PartTitle title={t("rule.success")} desc={t("rule.successDesc")} />
                 <Button
                   variant="secondary"
                   onClick={() => {
@@ -565,137 +495,148 @@ export function RuleEditor({
               )}
             </section>
             <section className="grid content-start gap-3">
-              <div className="grid gap-0.5">
-                <h3 className="text-sm font-medium text-kumo-strong">{t("rule.alertsTitle")}</h3>
-                        </div>
+              <PartTitle title={t("rule.alertsTitle")} />
               <AlertsField alerts={draft.alerts} issues={map} onChange={(alerts) => set({ alerts })} />
             </section>
           </div>
+          <TextField
+            label={t("rule.note")}
+            value={draft.note}
+            errors={noteErr}
+            placeholder={t("rule.notePlaceholder")}
+            description={t("rule.noteDesc", { n: [...draft.note].length })}
+            onChange={(note) => set({ note: note.replace(/[\u0000-\u001f\u007f]/g, "") })}
+          />
         </SectionCard>
 
-        <SectionCard
-          title={t("rule.advanced")}
-          description={t("rule.advancedDesc")}
-          action={
-            <Button size="sm" variant="secondary" aria-expanded={advancedOpen} onClick={() => setAdvanced(!advancedOpen)}>
-              {advancedOpen ? t("common.collapse") : t("common.expand")}
-            </Button>
-          }
+        <Advanced
+          title={t("common.advanced")}
+          summary={t("common.advancedHint")}
+          // The home page sends a port in use and a missing second server here.
+          defaultOpen={live?.phase === "conflict" || !!live?.quorum?.warning}
+          forceOpen={advancedIssue}
         >
-          {advancedOpen && (
-            <div className="grid gap-4">
-              <div className="grid gap-4 @md:grid-cols-2">
-                <TextField
-                  label={t("rule.interface")}
-                  value={draft.interface}
-                  errors={ifErr}
-                  mono
-                  placeholder={t("rule.interfacePlaceholder")}
-                  description={t("rule.interfaceDesc")}
-                  onChange={(v) => set({ interface: v.trim() })}
-                />
-                <TextField
-                  label={t("rule.id")}
-                  value={draft.id}
-                  errors={idErr}
-                  mono
-                  description={saved ? t("rule.idChangeDesc") : t("field.idDesc")}
-                  onChange={(id) => {
-                    setIdTouched(true);
-                    set({ id });
-                  }}
-                />
-              </div>
+          <div className="grid gap-4 @md:grid-cols-2">
+            <NumberField
+              label={t("rule.localPort")}
+              value={draft.local_port}
+              errors={portErr}
+              min={1}
+              max={65535}
+              description={t("rule.localPortDesc")}
+              onChange={(local_port) => set({ local_port })}
+            />
+            <TextField
+              label={t("rule.interface")}
+              value={draft.interface}
+              errors={ifErr}
+              mono
+              placeholder={t("rule.interfacePlaceholder")}
+              description={t("rule.interfaceDesc")}
+              onChange={(v) => set({ interface: v.trim() })}
+            />
+            <TextField
+              label={t("rule.id")}
+              value={draft.id}
+              errors={idErr}
+              mono
+              description={saved ? t("rule.idChangeDesc") : t("field.idDesc")}
+              onChange={(id) => {
+                setIdTouched(true);
+                set({ id });
+              }}
+            />
+          </div>
+          <SelectField<"inherit" | "custom">
+            label={t("rule.servers")}
+            className="@md:w-72"
+            value={customServers ? "custom" : "inherit"}
+            items={{ inherit: t("rule.inherit", { n: general?.stun_servers.length ?? 0 }), custom: t("rule.custom") }}
+            description={t("rule.serversDesc")}
+            errors={customServers ? undefined : srvErr}
+            onChange={(v) => {
+              setCustomServers(v === "custom");
+              set({ stun_servers: v === "custom" ? [...(general?.stun_servers ?? [])] : [] });
+            }}
+          />
+          {customServers && (
+            <ListField
+              label={t("rule.serversList")}
+              value={draft.stun_servers}
+              errors={srvErr}
+              rows={5}
+              description={t("field.serversDesc")}
+              onChange={(stun_servers) => set({ stun_servers })}
+            />
+          )}
+          {draft.proto === "tcp" && (
+            <>
               <SelectField<"inherit" | "custom">
-                label={t("rule.servers")}
+                label={t("rule.keepaliveHosts")}
                 className="@md:w-72"
-                value={customServers ? "custom" : "inherit"}
-                items={{ inherit: t("rule.inherit", { n: general?.stun_servers.length ?? 0 }), custom: t("rule.custom") }}
-                errors={customServers ? undefined : srvErr}
+                value={customHosts ? "custom" : "inherit"}
+                items={{
+                  inherit: t("rule.inherit", { n: general?.keepalive_hosts.length ?? 0 }),
+                  custom: t("rule.custom"),
+                }}
+                description={t("rule.keepaliveHostsDesc")}
+                errors={customHosts ? undefined : hostsErr}
                 onChange={(v) => {
-                  setCustomServers(v === "custom");
-                  set({ stun_servers: v === "custom" ? [...(general?.stun_servers ?? [])] : [] });
+                  setCustomHosts(v === "custom");
+                  set({ keepalive_hosts: v === "custom" ? [...(general?.keepalive_hosts ?? [])] : [] });
                 }}
               />
-              {customServers && (
+              {customHosts && (
                 <ListField
-                  label={t("rule.serversList")}
-                  value={draft.stun_servers}
-                  errors={srvErr}
-                  rows={5}
-                  description={t("field.serversDesc")}
-                  onChange={(stun_servers) => set({ stun_servers })}
+                  label={t("rule.keepaliveList")}
+                  value={draft.keepalive_hosts}
+                  errors={hostsErr}
+                  rows={3}
+                  description={t("field.keepaliveDesc")}
+                  onChange={(keepalive_hosts) => set({ keepalive_hosts })}
                 />
               )}
-              {draft.proto === "tcp" && (
-                <>
-                  <SelectField<"inherit" | "custom">
-                    label={t("rule.keepaliveHosts")}
-                    className="@md:w-72"
-                    value={customHosts ? "custom" : "inherit"}
-                    items={{
-                      inherit: t("rule.inherit", { n: general?.keepalive_hosts.length ?? 0 }),
-                      custom: t("rule.custom"),
-                    }}
-                    errors={customHosts ? undefined : hostsErr}
-                    onChange={(v) => {
-                      setCustomHosts(v === "custom");
-                      set({ keepalive_hosts: v === "custom" ? [...(general?.keepalive_hosts ?? [])] : [] });
-                    }}
-                  />
-                  {customHosts && (
-                    <ListField
-                      label={t("rule.keepaliveList")}
-                      value={draft.keepalive_hosts}
-                      errors={hostsErr}
-                      rows={3}
-                      description={t("field.keepaliveDesc")}
-                      onChange={(keepalive_hosts) => set({ keepalive_hosts })}
-                    />
-                  )}
-                </>
-              )}
-              <div className="grid gap-4 @md:grid-cols-2">
-                <NumberField
-                  label={t("rule.keepaliveInterval")}
-                  value={draft.keepalive_interval}
-                  errors={kaErr}
-                  min={1}
-                  max={3600}
-                  description={t(draft.proto === "tcp" ? "rule.keepaliveIntervalTcp" : "rule.keepaliveIntervalUdp")}
-                  onChange={(keepalive_interval) => set({ keepalive_interval })}
-                />
-                <NumberField
-                  label={t("rule.probeInterval")}
-                  value={draft.probe_interval}
-                  errors={probeErr}
-                  min={30}
-                  max={86400}
-                  description={t("rule.probeIntervalDesc")}
-                  onChange={(probe_interval) => set({ probe_interval })}
-                />
-                <NumberField
-                  label={t("rule.timeout")}
-                  value={draft.timeout}
-                  errors={toErr}
-                  min={1}
-                  max={30}
-                  description={t("rule.timeoutDesc")}
-                  onChange={(timeout) => set({ timeout })}
-                />
-                <NumberField
-                  label={t("rule.retryInterval")}
-                  value={draft.retry_interval}
-                  errors={retryErr}
-                  min={1}
-                  max={3600}
-                  description={t("rule.retryIntervalDesc")}
-                  onChange={(retry_interval) => set({ retry_interval })}
-                />
-              </div>
-            </div>
+            </>
           )}
-        </SectionCard>
+          <div className="grid gap-4 @md:grid-cols-2">
+            <NumberField
+              label={t("rule.keepaliveInterval")}
+              value={draft.keepalive_interval}
+              errors={kaErr}
+              min={1}
+              max={3600}
+              description={t("rule.keepaliveIntervalDesc")}
+              onChange={(keepalive_interval) => set({ keepalive_interval })}
+            />
+            <NumberField
+              label={t("rule.probeInterval")}
+              value={draft.probe_interval}
+              errors={probeErr}
+              min={30}
+              max={86400}
+              description={t("rule.probeIntervalDesc")}
+              onChange={(probe_interval) => set({ probe_interval })}
+            />
+            <NumberField
+              label={t("rule.timeout")}
+              value={draft.timeout}
+              errors={toErr}
+              min={1}
+              max={30}
+              description={t("rule.timeoutDesc")}
+              onChange={(timeout) => set({ timeout })}
+            />
+            <NumberField
+              label={t("rule.retryInterval")}
+              value={draft.retry_interval}
+              errors={retryErr}
+              min={1}
+              max={3600}
+              description={t("rule.retryIntervalDesc")}
+              onChange={(retry_interval) => set({ retry_interval })}
+            />
+          </div>
+        </Advanced>
       </fieldset>
 
       <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-kumo-line bg-kumo-base p-4">
@@ -840,7 +781,6 @@ function StepRow({
     if (app && (app.name || app.id) !== translateOr(lang, "apps.type", app.type)) meta.push(translateOr(lang, "apps.type", app.type));
   } else if (isCustom(a)) {
     if (a.name) meta.push(translateOr(lang, "step.type", a.type));
-    meta.push(t(`stage.${a.stage === "sync" ? "sync" : "publish"}`));
   }
   if (policy) meta.push(policy);
   const writes = WRITES.has(a.type);
@@ -1017,7 +957,108 @@ function AddStepMenu({ taken, onAdd }: { taken: string[]; onAdd: (step: Step) =>
   );
 }
 
-/** The failure branch: where system notifications for this rule go. */
+/** The title of a part of a card, with one line on what it is for. */
+function PartTitle({ id, title, desc }: { id?: string; title: string; desc?: string }) {
+  return (
+    <div className="grid min-w-0 gap-0.5">
+      <h3 id={id} className="text-sm font-medium text-kumo-strong">{title}</h3>
+      {desc && <p id={id && `${id}-desc`} className="text-xs text-kumo-subtle">{desc}</p>}
+    </div>
+  );
+}
+
+/** Where connections from the internet go: a sentence for each way, then the device. */
+function ForwardField({
+  dnat,
+  issues,
+  onChange,
+}: {
+  dnat: Dnat;
+  issues: Map<string, string[]>;
+  onChange: (d: Dnat) => void;
+}) {
+  const { t } = useApp();
+  const id = useId();
+  const modeErr = useIssueTexts(fieldIssues(issues, "dnat.mode"));
+  const hostErr = useIssueTexts(fieldIssues(issues, "dnat.host"));
+  const portErr = useIssueTexts(fieldIssues(issues, "dnat.port"));
+  return (
+    <div className="grid gap-3 border-t border-kumo-line pt-4">
+      <PartTitle id={id} title={t("rule.dnat")} desc={t("rule.dnatDesc")} />
+      {/* Native radio buttons: Kumo's would add their own code to the bundle. */}
+      <div
+        role="radiogroup"
+        aria-labelledby={id}
+        className="overflow-hidden rounded-lg border border-kumo-line"
+        {...describedBy(id, true, modeErr)}
+      >
+        {(["fixed", "follow", "none"] as const).map((mode) => (
+          <label
+            key={mode}
+            className="flex cursor-pointer items-start gap-3 border-b border-kumo-line p-3 last:border-b-0 has-checked:bg-kumo-tint"
+          >
+            <input
+              type="radio"
+              name={id}
+              className={`mt-0.5 size-4 shrink-0 cursor-pointer appearance-none rounded-full border border-kumo-hairline bg-kumo-base checked:border-4 checked:border-kumo-contrast focus-visible:ring-2 focus-visible:ring-kumo-brand focus-visible:outline-none ${CHECKBOX_RING}`}
+              checked={dnat.mode === mode}
+              aria-labelledby={`${id}-${mode}`}
+              aria-describedby={`${id}-${mode}-desc`}
+              // A box that goes away takes an unfinished number with it.
+              onChange={() => onChange({ ...dnat, mode, port: dnat.port || 0 })}
+            />
+            <span className="grid min-w-0 gap-0.5">
+              <span id={`${id}-${mode}`} className="text-sm font-medium text-kumo-strong">{t(`dnat.mode.${mode}`)}</span>
+              <span id={`${id}-${mode}-desc`} className="text-xs text-kumo-subtle">{t(`rule.dnat.${mode}Desc`)}</span>
+            </span>
+          </label>
+        ))}
+      </div>
+      {modeErr.length > 0 && <p id={`${id}-err`} role="alert" className="text-xs text-kumo-danger">{modeErr.join(" ")}</p>}
+      {dnat.mode !== "none" && (
+        <div className="grid gap-4 @lg:grid-cols-[minmax(0,3fr)_minmax(0,2fr)]">
+          <HostPicker label={t("rule.dnatHost")} value={dnat.host} errors={hostErr} onChange={(host) => onChange({ ...dnat, host })} />
+          {dnat.mode === "fixed" ? (
+            <PortField value={dnat.port} errors={portErr} onChange={(port) => onChange({ ...dnat, port })} />
+          ) : (
+            <Field label={t("rule.dnatPort")}>
+              <span className="flex h-9 items-center text-sm text-kumo-subtle">{t("rule.dnatPortFollow")}</span>
+            </Field>
+          )}
+        </div>
+      )}
+    </div>
+  );
+}
+
+/**
+ * The port on the device. A new rule starts without one, so an empty box is
+ * no mistake yet: it reaches the draft as 0, which the save refuses.
+ */
+function PortField({ value, errors, onChange }: { value: number; errors: string[]; onChange: (port: number) => void }) {
+  const { t } = useApp();
+  const read = (text: string) => (text.trim() === "" ? 0 : (parseWhole(text, 1, 65535) ?? Number.NaN));
+  const [text, setText] = useState(String(value || ""));
+  // A reload, or the forwarding an app needs, brings another port.
+  useEffect(() => {
+    setText((prev) => (Number.isNaN(value) || read(prev) === value ? prev : String(value || "")));
+  }, [value]);
+  return (
+    <TextField
+      label={t("rule.dnatPort")}
+      value={text}
+      inputMode="numeric"
+      errors={[...(Number.isNaN(read(text)) ? [t("field.wholeRange", { min: 1, max: 65535 })] : []), ...errors]}
+      description={t("rule.dnatPortDesc")}
+      onChange={(next) => {
+        setText(next);
+        onChange(read(next));
+      }}
+    />
+  );
+}
+
+/** The failure branch: where problem alerts for this rule go. */
 function AlertsField({
   alerts,
   issues,

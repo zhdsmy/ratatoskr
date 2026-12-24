@@ -10,7 +10,7 @@ test("every key built from a value exists (home)", () => {
   for (const type of ["notify", "http", "gist", "ssh", "script", "app", "dnat"]) keys.push(`step.type.${type}`);
   for (const stage of ["sync", "publish", "notify"]) keys.push(`stage.${stage}`, `stage.${stage}Desc`);
   for (const mode of ["none", "fixed", "follow"]) {
-    keys.push(`dnat.mode.${mode}`, `rule.dnat.${mode}Desc`, `rule.between.${mode}`);
+    keys.push(`dnat.mode.${mode}`, `rule.dnat.${mode}Desc`);
   }
   for (const type of ["http", "gist", "ssh", "script", "app"]) keys.push(`rule.effect.${type}`);
   for (const mode of ["default", "off"]) keys.push(`events.alerts.${mode}`);

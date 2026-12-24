@@ -295,10 +295,12 @@ test("slugify and uniqueId build valid IDs", () => {
   assert.equal(uniqueId("y".repeat(32), ["y".repeat(32)], "rule"), "y".repeat(30) + "-2");
 });
 
-test("newRule picks a free port and stays disabled", () => {
+test("a new rule picks a free port, is on and forwards to a port on a device", () => {
   const rule = newRule(sampleConfig());
   assert.equal(rule.local_port, 41001);
-  assert.equal(rule.enabled, false);
+  assert.equal(rule.enabled, true);
+  // The device and its port are the user's to fill in.
+  assert.deepEqual(rule.dnat, { mode: "fixed", host: "", port: 0 });
   assert.equal(rule.id, "rule");
   assert.deepEqual(rule.alerts, { mode: "global", channels: [] });
   // With default channels, a new rule starts with a notify step on them.
@@ -561,6 +563,7 @@ test("a rule created from a connection is prefilled by app type", () => {
   const qb = ruleFromApp(cfg, cfg.apps[0]);
   assert.equal(qb.name, "qBittorrent");
   assert.equal(qb.id, "qbittorrent");
+  assert.equal(qb.enabled, true);
   assert.equal(qb.proto, "tcp");
   assert.deepEqual(qb.dnat, { mode: "follow", host: "192.168.77.10", port: 0 });
   assert.deepEqual(qb.steps.map((s) => [s.type, s.stage]), [["app", "sync"], ["notify", "notify"]]);

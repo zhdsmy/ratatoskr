@@ -210,14 +210,14 @@ export function StepEditor({
   }
 
   return (
-    <div className="grid gap-4">
+    // Its fields go by the width of the step, which a notification shares with the alerts beside it.
+    <div className="@container grid gap-4">
       {!isCustom(action) && stageErr.length > 0 && (
         <p role="alert" className="text-xs text-kumo-danger">{stageErr.join(" ")}</p>
       )}
 
       {isCustom(action) && (
-        // Side by side only where the longer stage name fits in a column.
-        <div className="grid gap-4 @2xl:grid-cols-2">
+        <div className="grid gap-4 @md:grid-cols-2">
           <SelectField<CustomType>
             label={t("step.customType")}
             value={action.type as CustomType}

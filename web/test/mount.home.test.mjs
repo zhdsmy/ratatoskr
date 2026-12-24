@@ -1,7 +1,7 @@
 // The home page in a browser: the conclusion with what needs the user, the
 // rules, and how the add wizard and the rule editor take their place.
 import assert from "node:assert/strict";
-import { browserTest, choose, clickTab, en, layoutProblems, openAddWizard, openBlankRule, openPreview, openRuleEditor, ready, tr, until, zh } from "./fixture.mjs";
+import { browserTest, choose, clickTab, en, layoutProblems, openAddWizard, openBlankRule, openPreview, openRuleEditor, ready, stepRow, tr, unfold, until, zh } from "./fixture.mjs";
 
 async function open(t, options) {
   const preview = await openPreview(t, options);
@@ -90,8 +90,8 @@ browserTest("a rule is deleted in its editor after a question; open details foll
   const saved = () => JSON.parse(uploads.findLast((u) => u.includes('"config"'))).config.rules.map((r) => r.id);
   for (const name of ["qBittorrent", "游戏主机"]) await button(card(page, name), "common.details").click();
   await openRuleEditor(page, "游戏主机");
-  await page.getByRole("button", { name: new RegExp(`^${zh["common.expand"]}`) }).last().click();
-  await page.getByLabel(zh["rule.id"], { exact: true }).last().fill("console");
+  await unfold(page, zh["common.advanced"]);
+  await page.getByLabel(zh["rule.id"], { exact: true }).fill("console");
   await button(page, "common.save").click();
   await page.getByText(zh["save.cleanHint"], { exact: true }).waitFor();
   assert.deepEqual(saved(), ["qb", "plex", "console"]);
@@ -118,16 +118,110 @@ browserTest("a rule the router refuses to enable opens in the editor with the pr
   // Off, a rule may share a port; on, it may not.
   await openRuleEditor(page, "游戏主机");
   await choose(page, zh["rule.proto"], "TCP");
+  await unfold(page, zh["common.advanced"]);
   await page.getByLabel(zh["rule.localPort"], { exact: true }).fill("41001");
   await button(page, "common.save").click();
   await page.getByText(zh["save.cleanHint"], { exact: true }).waitFor();
   await button(page, "rules.back").click();
   await card(page, "游戏主机").getByRole("switch").click();
   await page.getByRole("heading", { name: tr("rules.editTitle", { name: "游戏主机" }), exact: true }).waitFor();
+  // The router port is an advanced setting: refused, it is in sight all the same.
   const port = page.getByLabel(zh["rule.localPort"], { exact: true });
   assert.equal(await port.getAttribute("aria-invalid"), "true");
   await page.getByText(zh["issue.duplicate_port"], { exact: true }).first().waitFor();
   assert.equal(await page.getByRole("switch", { name: zh["rule.enabled"], exact: true }).isChecked(), true);
+});
+
+// ---- The rule editor -----------------------------------------------------------
+
+const way = (page, mode) => page.getByRole("radio", { name: zh[`dnat.mode.${mode}`], exact: true });
+const field = (page, key) => page.getByLabel(zh[key], { exact: true });
+
+browserTest("a blank rule is on and forwards to a port on a device; only a save says what is missing", async (t) => {
+  const uploads = [];
+  const page = await open(t, { onUpload: (_name, text) => uploads.push(text) });
+  await openBlankRule(page);
+  assert.deepEqual(
+    await page.getByRole("heading", { level: 2 }).allTextContents(),
+    ["rules.newTitle", "rule.basic", "rule.actions", "rule.notifySection"].map((k) => zh[k]),
+  );
+  assert.equal(await page.getByRole("switch", { name: zh["rule.enabled"], exact: true }).isChecked(), true);
+  assert.equal(await way(page, "fixed").isChecked(), true);
+  assert.equal(await page.getByRole("alert").count(), 0, "an empty box is no mistake yet");
+  await button(page, "common.save").click();
+  await focused(field(page, "rule.dnatHost"));
+  assert.equal(await field(page, "rule.dnatPort").getAttribute("aria-invalid"), "true");
+
+  await field(page, "rule.dnatHost").fill("192.168.77.40");
+  await field(page, "rule.dnatPort").fill("8080x");
+  await page.getByText(tr("field.wholeRange", { min: 1, max: 65535 }), { exact: true }).waitFor();
+  await field(page, "rule.dnatPort").fill("8080");
+  await button(page, "common.save").click();
+  await page.getByText(zh["save.cleanHint"], { exact: true }).waitFor();
+  const saved = JSON.parse(uploads.findLast((u) => u.includes('"config"'))).config.rules.at(-1);
+  assert.deepEqual([saved.enabled, saved.dnat], [true, { mode: "fixed", host: "192.168.77.40", port: 8080 }]);
+});
+
+browserTest("the way of forwarding is one of three sentences; a step that needs another one offers it", async (t) => {
+  const page = await open(t);
+  await clickTab(page, zh["tab.apps"]);
+  await page.getByRole("listitem").filter({ hasText: "http://192.168.77.10:8080" }).first().getByRole("button", { name: zh["apps.createRule"], exact: true }).click();
+  assert.equal(await way(page, "follow").isChecked(), true);
+  await page.getByText(zh["rule.dnatPortFollow"], { exact: true }).waitFor();
+  // Nothing to forward to: the device goes away. A click on the sentence is enough.
+  await page.getByText(zh["rule.dnat.noneDesc"], { exact: true }).click();
+  assert.equal(await way(page, "none").isChecked(), true);
+  assert.equal(await field(page, "rule.dnatHost").count(), 0);
+  // The arrow keys go through the choices, and the device is still there.
+  await way(page, "none").press("ArrowUp");
+  await way(page, "follow").press("ArrowUp");
+  assert.equal(await way(page, "fixed").isChecked(), true);
+  assert.equal(await field(page, "rule.dnatHost").inputValue(), "192.168.77.10");
+
+  await field(page, "rule.dnatPort").fill("41005");
+  await button(page, "common.save").click();
+  const ways = page.getByRole("radiogroup", { name: zh["rule.dnat"], exact: true });
+  await focused(ways);
+  assert.equal(await ways.getAttribute("aria-invalid"), "true");
+  const step = stepRow(page, "qBittorrent");
+  await button(step, "common.edit").click();
+  await button(step, "step.app.dnatApply").click();
+  assert.equal(await way(page, "follow").isChecked(), true);
+  await button(page, "common.save").click();
+  await page.getByText(zh["save.cleanHint"], { exact: true }).waitFor();
+});
+
+browserTest("steps sit under the moment they run at, which says what it is for", async (t) => {
+  const page = await open(t);
+  await openRuleEditor(page, "qBittorrent");
+  const moment = (stage) => page.getByRole("heading", { name: zh[`stage.${stage}`], exact: true });
+  await moment("sync").waitFor();
+  await page.getByText(zh["stage.syncDesc"], { exact: true }).waitFor();
+  assert.equal(await moment("publish").count(), 0);
+  const step = stepRow(page, "更新 qB 监听端口");
+  await button(step, "common.edit").click();
+  await choose(page, zh["step.stage"], zh["stage.publish"]);
+  await moment("publish").waitFor();
+  await page.getByText(zh["stage.publishDesc"], { exact: true }).waitFor();
+  assert.equal(await moment("sync").count(), 0);
+  await button(step, "common.delete").click();
+  await page.getByText(zh["rule.noActions"], { exact: true }).waitFor();
+});
+
+browserTest("a box without a number in range keeps the advanced settings open", async (t) => {
+  const page = await open(t);
+  await openRuleEditor(page, "Plex");
+  const port = field(page, "rule.localPort");
+  assert.equal(await port.count(), 0, "folded at first");
+  await unfold(page, zh["common.advanced"]);
+  const fold = page.getByRole("button", { name: `${zh["common.collapse"]} ${zh["common.advanced"]}`, exact: true });
+  await port.fill("41x");
+  assert.equal(await fold.isDisabled(), true);
+  await port.fill("41009");
+  await fold.click();
+  await port.waitFor({ state: "detached" });
+  await unfold(page, zh["common.advanced"]);
+  assert.equal(await port.inputValue(), "41009");
 });
 
 // ---- The conclusion ----------------------------------------------------------
@@ -174,6 +268,7 @@ browserTest("each problem leads to where it is solved", async (t) => {
   await page.getByRole("region", { name: tr("run.title", { name: "qBittorrent" }) }).getByText("接口 ppp0 没有地址", { exact: true }).waitFor();
   await button(item(todo("conflict", "Plex")), "overview.todo.edit").click();
   await page.getByRole("heading", { name: tr("rules.editTitle", { name: "Plex" }), exact: true }).waitFor();
+  await page.getByLabel(zh["rule.localPort"], { exact: true }).waitFor();
 });
 
 browserTest("the service details open on a problem of the plugin and stay closed once closed", async (t) => {

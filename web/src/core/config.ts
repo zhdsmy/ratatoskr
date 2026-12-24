@@ -178,7 +178,7 @@ export function newRule(config: Config, proto: Rule["proto"] = "tcp"): Rule {
     $key: newKey(),
     id: uniqueId("", config.rules.map((r) => r.id), "rule"),
     name: "",
-    enabled: false,
+    enabled: true,
     proto,
     local_port: port,
     interface: "",
@@ -188,7 +188,7 @@ export function newRule(config: Config, proto: Rule["proto"] = "tcp"): Rule {
     probe_interval: 300,
     timeout: 3,
     retry_interval: 10,
-    dnat: { mode: "none", host: "", port: 0 },
+    dnat: { mode: "fixed", host: "", port: 0 },
     note: "",
     alerts: { mode: "global", channels: [] },
     // With default channels, a new rule tells them about a new address.

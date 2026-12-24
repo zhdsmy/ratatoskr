@@ -107,11 +107,10 @@ browserTest("rule editor shows issues next to fields and saves a new rule", asyn
   await ready(page);
   await openBlankRule(page);
   await page.getByLabel(zh["rule.name"], { exact: true }).fill("Web Server");
-  // The ID sits in the folded Advanced section.
+  // The ID sits in the folded advanced settings.
   assert.equal(await page.getByLabel(zh["rule.id"], { exact: true }).count(), 0);
-  await page.getByRole("button", { name: zh["common.expand"], exact: true }).click();
+  await unfold(page, zh["common.advanced"]);
   assert.equal(await page.getByLabel(zh["rule.id"], { exact: true }).inputValue(), "web-server");
-  await choose(page, zh["rule.dnatMode"], zh["dnat.mode.fixed"]);
   const host = page.getByLabel(zh["rule.dnatHost"], { exact: true });
   await host.fill("192.168.1.300");
   const save = page.getByRole("button", { name: zh["common.save"], exact: true });
@@ -386,8 +385,8 @@ browserTest("running a step with unsaved changes asks, saves, waits for the mapp
   await page.goto(url);
   await ready(page);
   await openRuleEditor(page, "qBittorrent");
-  await page.getByRole("button", { name: "展开", exact: true }).click();
-  await page.getByLabel("保活间隔（秒）", { exact: true }).fill("30");
+  await unfold(page, zh["common.advanced"]);
+  await page.getByLabel(zh["rule.keepaliveInterval"], { exact: true }).fill("30");
   const action = page.getByRole("listitem").filter({ has: page.getByRole("switch", { name: "启用步骤 更新 qB 监听端口" }) });
   await action.getByRole("button", { name: "执行一次", exact: true }).click();
   await page.getByText("执行一次「更新 qB 监听端口」？", { exact: true }).waitFor();
@@ -404,6 +403,7 @@ browserTest("a new local port is announced before saving and its public port rep
   await openRuleEditor(page, "qBittorrent");
   const hint = page.getByText(trRe("restart.hint", {}, false));
   assert.equal(await hint.count(), 0, "no hint without a session change");
+  await unfold(page, zh["common.advanced"]);
   await page.getByLabel(zh["rule.localPort"], { exact: true }).fill("41011");
   await hint.waitFor();
   assert.match(await hint.textContent(), trRe("restart.hint", { rules: "qBittorrent" }, false));
@@ -638,8 +638,13 @@ for (const lang of ["zh-CN", "en"]) {
           assert.deepEqual(await page.evaluate(layoutProblems), [], `${at} rule details`);
           const edit = page.getByRole("button", { name: L["common.edit"], exact: true });
           await edit.first().click();
-          await edit.first().click();
+          await page.getByRole("heading", { name: L["rule.basic"], exact: true }).waitFor();
           assert.deepEqual(await page.evaluate(layoutProblems), [], `${at} rule editor`);
+          // Every step open, and everything folded in them and in the rule.
+          const folded = page.getByRole("button", { name: new RegExp(`^${L["common.expand"]} `) });
+          while (await edit.count()) await edit.first().click();
+          while (await folded.count()) await folded.first().click();
+          assert.deepEqual(await page.evaluate(layoutProblems), [], `${at} rule editor, all open`);
           assert.deepEqual(errors, [], `${at} page errors`);
         } finally {
           await context.close();
@@ -689,8 +694,8 @@ browserTest("a step saved and waiting for its mapping does not run once another 
     await route.continue();
   });
   await openRuleEditor(page, "qBittorrent");
-  await page.getByRole("button", { name: "展开", exact: true }).click();
-  await page.getByLabel("保活间隔（秒）", { exact: true }).fill("30");
+  await unfold(page, zh["common.advanced"]);
+  await page.getByLabel(zh["rule.keepaliveInterval"], { exact: true }).fill("30");
   const action = page.getByRole("listitem").filter({ has: page.getByRole("switch", { name: "启用步骤 更新 qB 监听端口" }) });
   await action.getByRole("button", { name: "执行一次", exact: true }).click();
   await page.getByRole("button", { name: "保存并执行", exact: true }).click();
