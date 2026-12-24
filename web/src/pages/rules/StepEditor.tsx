@@ -6,6 +6,7 @@ import { Badge } from "@cloudflare/kumo/components/badge";
 import { Banner } from "@cloudflare/kumo/components/banner";
 import { Button } from "@cloudflare/kumo/components/button";
 import { useApp } from "../../app/context";
+import { Advanced } from "../../components/Advanced";
 import {
   NumberField,
   SecretField,
@@ -123,7 +124,6 @@ export function StepEditor({
 }) {
   const { config, data, lang, savedSecrets, setTab, call, t, tError } = useApp();
   const dnatText = useDnatText();
-  const [advanced, setAdvanced] = useState(false);
   // `load` never carries script text (it may hold a credential): it says
   // what is stored, and the text is read only when the user asks to see it.
   const stored =
@@ -169,7 +169,8 @@ export function StepEditor({
   const e5 = useIssueTexts(err("expect"));
   const secretErr = useIssueTexts(err("secret"));
   // An issue inside the folded section opens it.
-  const advancedOpen = advanced || [...issues.keys()].some((k) => ADVANCED_STEP_FIELDS.test(k));
+  // A refused field in the folded part keeps it open.
+  const advancedIssue = [...issues.keys()].some((k) => ADVANCED_STEP_FIELDS.test(k));
 
   if (action.review) {
     // Read first, confirm, then edit: nothing runs or tests until confirmed.
@@ -576,68 +577,55 @@ export function StepEditor({
         onChange={(name) => set({ name })}
       />
 
-      <div className="grid gap-3 rounded-lg border border-kumo-line p-3">
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <span className="grid min-w-0 gap-0.5">
-            <span className="text-sm font-medium text-kumo-strong">{t("step.advanced")}</span>
-            <span className="text-xs text-kumo-subtle">{policy || t("step.advancedDefault")}</span>
-          </span>
-          <Button size="sm" variant="secondary" aria-expanded={advancedOpen} onClick={() => setAdvanced(!advancedOpen)}>
-            {advancedOpen ? t("common.collapse") : t("common.expand")}
-          </Button>
-        </div>
-        {advancedOpen && (
-          <div className="grid gap-4">
-            <div className="grid gap-4 @md:grid-cols-3">
-              {isNew ? (
-                <TextField
-                  label={t("step.id")}
-                  value={action.id}
-                  errors={idErr}
-                  mono
-                  description={t("field.idDesc")}
-                  onChange={(id) => set({ id })}
-                />
-              ) : (
-                <div className="grid min-w-0 content-start gap-1.5">
-                  <span className="text-sm font-medium text-kumo-strong">{t("step.id")}</span>
-                  <span data-raw-value="true" className="flex h-9 items-center font-mono text-sm break-all text-kumo-default">
-                    {action.id}
-                  </span>
-                  <span className="text-xs text-kumo-subtle">{t("step.idFixed")}</span>
-                  {idErr.length > 0 && <span role="alert" className="text-xs text-kumo-danger">{idErr.join(" ")}</span>}
-                </div>
-              )}
-              <NumberField
-                label={t("step.retries")}
-                value={action.retries}
-                errors={retriesErr}
-                min={0}
-                max={5}
-                description={t("step.retriesDesc")}
-                onChange={(retries) => set({ retries })}
-              />
-              <NumberField
-                label={t("step.timeout")}
-                value={action.timeout}
-                errors={timeoutErr}
-                min={1}
-                max={300}
-                description={t("step.timeoutDesc")}
-                onChange={(timeout) => set({ timeout })}
-              />
+      <Advanced title={t("step.advanced")} summary={policy || t("step.advancedDefault")} forceOpen={advancedIssue}>
+        <div className="grid gap-4 @md:grid-cols-3">
+          {isNew ? (
+            <TextField
+              label={t("step.id")}
+              value={action.id}
+              errors={idErr}
+              mono
+              description={t("field.idDesc")}
+              onChange={(id) => set({ id })}
+            />
+          ) : (
+            <div className="grid min-w-0 content-start gap-1.5">
+              <span className="text-sm font-medium text-kumo-strong">{t("step.id")}</span>
+              <span data-raw-value="true" className="flex h-9 items-center font-mono text-sm break-all text-kumo-default">
+                {action.id}
+              </span>
+              <span className="text-xs text-kumo-subtle">{t("step.idFixed")}</span>
+              {idErr.length > 0 && <span role="alert" className="text-xs text-kumo-danger">{idErr.join(" ")}</span>}
             </div>
-            {action.type !== "notify" && (
-              <SwitchRow
-                label={t("step.stopOnFailure")}
-                description={t("step.stopOnFailureDesc")}
-                checked={action.stop_on_failure}
-                onChange={(stop_on_failure) => set({ stop_on_failure })}
-              />
-            )}
-          </div>
+          )}
+          <NumberField
+            label={t("step.retries")}
+            value={action.retries}
+            errors={retriesErr}
+            min={0}
+            max={5}
+            description={t("step.retriesDesc")}
+            onChange={(retries) => set({ retries })}
+          />
+          <NumberField
+            label={t("step.timeout")}
+            value={action.timeout}
+            errors={timeoutErr}
+            min={1}
+            max={300}
+            description={t("step.timeoutDesc")}
+            onChange={(timeout) => set({ timeout })}
+          />
+        </div>
+        {action.type !== "notify" && (
+          <SwitchRow
+            label={t("step.stopOnFailure")}
+            description={t("step.stopOnFailureDesc")}
+            checked={action.stop_on_failure}
+            onChange={(stop_on_failure) => set({ stop_on_failure })}
+          />
         )}
-      </div>
+      </Advanced>
     </div>
   );
 }

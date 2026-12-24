@@ -29,6 +29,7 @@ export function Advanced({
   const [own, setOwn] = useState(defaultOpen);
   const id = useId();
   const shown = (controlled ?? own) || forceOpen;
+  const label = shown ? t("common.collapse") : t("common.expand");
   return (
     <div className="grid min-w-0 gap-3 rounded-lg border border-kumo-line p-3">
       <div className="flex flex-wrap items-center justify-between gap-2">
@@ -39,6 +40,8 @@ export function Advanced({
         <Button
           size="sm"
           variant="secondary"
+          // Named with its title: a page may hold several of these.
+          aria-label={`${label} ${title}`}
           aria-expanded={shown}
           aria-controls={shown ? id : undefined}
           // Closing would hide what must be fixed.
@@ -48,7 +51,7 @@ export function Advanced({
             onOpenChange?.(!shown);
           }}
         >
-          {shown ? t("common.collapse") : t("common.expand")}
+          {label}
         </Button>
       </div>
       {shown && (

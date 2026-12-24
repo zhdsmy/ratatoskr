@@ -19,6 +19,7 @@ import {
   saveElsewhere,
   stepRow,
   stepSwitches,
+  unfold,
   until,
   zh,
 } from "./fixture.mjs";
@@ -339,6 +340,24 @@ browserTest("a renamed channel shows its test after saving; the confirmation sit
   assert.equal(await hits(confirm), true, "the confirm button is on top at its centre");
   await confirm.click();
   await page.getByRole("listitem").filter({ hasText: "Bark 平板" }).getByText("Bark 已接受", { exact: true }).waitFor();
+});
+
+browserTest("a step folds its advanced settings; the toggle names its section", async (t) => {
+  const { page, url } = await openPreview(t);
+  await page.goto(url);
+  await ready(page);
+  await openRuleEditor(page, "qBittorrent");
+  const step = stepRow(page, "更新 qB 监听端口");
+  await step.getByRole("button", { name: zh["common.edit"], exact: true }).click();
+  const retries = step.getByLabel(zh["step.retries"], { exact: true });
+  assert.equal(await retries.count(), 0, "folded at first");
+  await unfold(step, zh["step.advanced"]);
+  await retries.waitFor();
+  const toggle = step.getByRole("button", { name: `${zh["common.collapse"]} ${zh["step.advanced"]}`, exact: true });
+  assert.equal(await toggle.getAttribute("aria-expanded"), "true");
+  assert.equal(await toggle.textContent(), zh["common.collapse"]);
+  await toggle.click();
+  await retries.waitFor({ state: "detached" });
 });
 
 browserTest("a refused save focuses the field that is wrong", async (t) => {

@@ -139,6 +139,11 @@ export function layoutProblems() {
   return [...new Set(bad)];
 }
 
+/** Opens the folded section called `title` (an `<Advanced>`) inside `scope`, a page or a locator. */
+export async function unfold(scope, title) {
+  await scope.getByRole("button", { name: `${zh["common.expand"]} ${title}`, exact: true }).click();
+}
+
 // Navigation. Where a thing sits on the page may change; a test that only
 // needs to get there calls these, and the page that moves it updates them.
 
