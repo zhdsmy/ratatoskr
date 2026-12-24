@@ -537,7 +537,7 @@ export const zhCN = {
   "wizard.failedDesc": "按下面的步骤修好，再检查一次。连接填错了，点「编辑」改。也可以先创建规则：规则会创建，同步可能失败，修好后在「应用」页重新检查。",
 
   "onboard.title": "开始使用",
-  "onboard.intro": "没有公网 IP，也能从外网访问家里的设备。三步就能用起来。",
+  "onboard.intro": "人在外面，也能连上家里的 NAS、下载器和游戏主机。三步就能用起来。",
   "onboard.net": "检测网络",
   "onboard.rule": "添加第一条规则",
   "onboard.ruleDesc": "选好要访问的设备或应用，其余自动设置。",
