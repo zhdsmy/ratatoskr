@@ -7,9 +7,11 @@ import {
   en,
   layoutProblems,
   openPreview,
+  openRuleEditor,
   ready,
   tr,
   unfold,
+  until,
   zh,
 } from "./fixture.mjs";
 
@@ -131,3 +133,83 @@ for (const [lang, L] of Object.entries(DICTIONARY)) {
     await fits(page, "diagnostics with results");
   });
 }
+
+/** How often the page asked for `target` so far. */
+function countCalls(page, target) {
+  let n = 0;
+  page.on("request", (r) => {
+    if (r.method() === "POST" && (r.postData() ?? "").includes(`:${target}:`)) n += 1;
+  });
+  return () => n;
+}
+
+const picker = (page) => page.getByRole("combobox", { name: "选择设备", exact: true });
+
+browserTest("a device is picked from the list, or its address typed", async (t) => {
+  const { page } = await open(t);
+  await openRuleEditor(page, "qBittorrent");
+  const address = page.getByLabel(zh["rule.dnatHost"], { exact: true });
+  assert.equal(await address.count(), 1, "the address alone carries the label");
+  assert.equal(await address.inputValue(), "192.168.77.10");
+  await page.getByRole("combobox", { name: "选择设备", exact: true }).getByText("NAS · 192.168.77.10", { exact: true }).waitFor();
+
+  await picker(page).click();
+  await page.getByRole("option").first().waitFor();
+  assert.deepEqual(await page.getByRole("option").allInnerTexts(), [
+    "NAS · 192.168.77.10",
+    "客厅电视盒子 · 192.168.77.20",
+    "游戏主机 · 192.168.77.40",
+    "192.168.77.55",
+    "书房打印机 · 192.168.77.30（离线）",
+  ]);
+  await page.getByRole("option", { name: "客厅电视盒子 · 192.168.77.20", exact: true }).click();
+  assert.equal(await address.inputValue(), "192.168.77.20");
+
+  // A typed address shows the name of its device; an unknown one is fine too.
+  await address.fill(" 192.168.77.40 ");
+  assert.equal(await address.inputValue(), "192.168.77.40");
+  await picker(page).getByText("游戏主机 · 192.168.77.40", { exact: true }).waitFor();
+  await address.fill("192.168.77.99");
+  await picker(page).getByText("选择设备", { exact: true }).waitFor();
+});
+
+browserTest("the list of devices is read once; refresh reads it again", async (t) => {
+  const lanHosts = [{ ip: "192.168.77.10", name: "NAS", online: true }];
+  const { page } = await open(t, { lanHosts });
+  const calls = countCalls(page, "lan_hosts");
+  await openRuleEditor(page, "qBittorrent");
+  await picker(page).getByText("NAS · 192.168.77.10", { exact: true }).waitFor();
+  await page.getByRole("button", { name: zh["rules.back"], exact: true }).click();
+  await openRuleEditor(page, "Plex");
+  await picker(page).getByText("选择设备", { exact: true }).waitFor();
+  assert.equal(calls(), 1, "the second editor uses the same list");
+
+  lanHosts.push({ ip: "192.168.77.20", name: "媒体主机", online: true });
+  await page.getByRole("button", { name: "刷新设备列表", exact: true }).click();
+  await picker(page).getByText("媒体主机 · 192.168.77.20", { exact: true }).waitFor();
+  assert.equal(calls(), 2);
+});
+
+browserTest("without devices the picker says what to do", async (t) => {
+  const { page } = await open(t, { lanHosts: [] });
+  await openRuleEditor(page, "qBittorrent");
+  await page.getByText(/没有找到设备，直接填它的 IP.*网络地图 → 客户端/).waitFor();
+  assert.equal(await picker(page).isDisabled(), true);
+  const address = page.getByLabel(zh["rule.dnatHost"], { exact: true });
+  await address.fill("192.168.77.11");
+  assert.equal(await address.inputValue(), "192.168.77.11");
+});
+
+browserTest("without a device list the address is just typed", async (t) => {
+  const { page } = await open(t, { lanHosts: null });
+  const calls = countCalls(page, "lan_hosts");
+  await openRuleEditor(page, "qBittorrent");
+  await until(async () => calls() === 1 && (await picker(page).count()) === 0, "the picker steps back");
+  assert.equal(await page.getByRole("button", { name: "刷新设备列表", exact: true }).count(), 0);
+  // Quiet: no error, and the field works.
+  assert.equal(await page.getByRole("alert").count(), 0);
+  assert.equal(await page.getByText("未知的请求", { exact: false }).count(), 0);
+  const address = page.getByLabel(zh["rule.dnatHost"], { exact: true });
+  await address.fill("192.168.77.11");
+  assert.equal(await address.inputValue(), "192.168.77.11");
+});

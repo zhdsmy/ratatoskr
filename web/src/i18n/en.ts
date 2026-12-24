@@ -494,6 +494,13 @@ export const en: Record<MessageKey, string> = {
   "wizard.title": "Add a rule",
   "wizard.blank": "Blank rule (advanced)",
 
+  "host.pick": "Choose a device",
+  "host.loading": "Reading the device list…",
+  "host.refresh": "Refresh the device list",
+  "host.offline": " (offline)",
+  "host.placeholder": "or type an IP, like 192.168.77.10",
+  "host.none": "No devices found; type the IP. Device names come from Network Map → Clients on the router.",
+
   "net.tcp": "TCP (web, downloads, most services)",
   "net.udp": "UDP (some games, voice and VPN)",
   "net.running": "Testing {proto}…",

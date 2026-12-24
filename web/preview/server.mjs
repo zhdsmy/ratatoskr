@@ -563,7 +563,7 @@ export function createPreviewServer({
   staleTests = 0,
 
   // ---- The apps, the devices and the diagnostics ----
-  // What `lan_hosts` lists; an empty list is a router that knows no device.
+  // What `lan_hosts` lists; an empty list is a router that knows no device, null a backend without the target.
   lanHosts = LAN_HOSTS,
   // The mapping `nat_check` finds: "independent", "dependent", "unknown", or "error" when the test fails; { tcp, udp } for one each.
   nat = "independent",
@@ -1112,7 +1112,11 @@ export function createPreviewServer({
           { independent: "公网地址不变，可用于穿透", dependent: "公网地址随服务器变化，无法穿透" }[mapping] ?? "应答的服务器不足两台，无法判断"}`,
       };
     },
-    lan_hosts: () => ({ hosts: clone(lanHosts) }),
+    lan_hosts: () => {
+      if (!lanHosts) throw new BackendError("未知的请求", "bad_request");
+      const name = "客厅电视柜后面的 NAS（设备名写满 64 个字符，用来检查选中以后的截断和下拉列表里的换行，不会把页面撑宽）";
+      return { hosts: lanHosts.map((h, i) => (longData && i === 0 ? { ...h, name } : { ...h })) };
+    },
     ssh_keygen: (input) => {
       if (pubkey && !input?.force) throw new BackendError("已有密钥；重新生成需要确认");
       pubkey = `ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAI${fakeKey(Date.now() % 100000)} ratatoskr@router`;

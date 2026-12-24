@@ -494,6 +494,13 @@ export const zhCN = {
   "wizard.title": "添加规则",
   "wizard.blank": "空白规则（高级）",
 
+  "host.pick": "选择设备",
+  "host.loading": "正在读取设备列表…",
+  "host.refresh": "刷新设备列表",
+  "host.offline": "（离线）",
+  "host.placeholder": "或填 IP，如 192.168.77.10",
+  "host.none": "没有找到设备，直接填它的 IP。设备名来自路由器的「网络地图 → 客户端」。",
+
   "net.tcp": "TCP（网页、下载和大多数服务）",
   "net.udp": "UDP（部分游戏、语音和 VPN）",
   "net.running": "正在检测 {proto}…",
