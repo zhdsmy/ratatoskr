@@ -19,6 +19,8 @@ import {
   saveElsewhere,
   stepRow,
   stepSwitches,
+  tr,
+  trRe,
   unfold,
   until,
   zh,
@@ -109,13 +111,13 @@ browserTest("rule editor shows issues next to fields and saves a new rule", asyn
   await choose(page, "转发方式", "转发到固定端口");
   await page.getByLabel("局域网主机", { exact: true }).fill("192.168.1.300");
   await page.getByRole("button", { name: "保存", exact: true }).click();
-  await page.getByText("需要局域网 IPv4 地址", { exact: false }).first().waitFor();
-  await page.getByRole("alert").filter({ hasText: "未保存" }).first().waitFor();
+  await page.getByText(zh["issue.invalid_lan_ip"], { exact: false }).first().waitFor();
+  await page.getByRole("alert").filter({ hasText: trRe("save.failed", {}, false) }).first().waitFor();
 
   await page.getByLabel("局域网主机", { exact: true }).fill("192.168.77.40");
   await page.getByLabel("目标端口", { exact: true }).fill("41004");
   await page.getByRole("button", { name: "保存", exact: true }).click();
-  await page.getByText("已保存并应用", { exact: false }).first().waitFor();
+  await page.getByText(zh["save.done"], { exact: false }).first().waitFor();
   await page.getByRole("button", { name: "返回列表" }).click();
   await page.getByRole("list").getByText("Web Server", { exact: true }).waitFor();
 });
@@ -125,7 +127,7 @@ browserTest("saved secrets show a placeholder and clear adds them to the clear l
   const { page, url } = await openPreview(t, { onUpload: (_name, text) => requests.push(text) });
   await page.goto(url);
   await ready(page);
-  await clickTab(page, "通知");
+  await clickTab(page, zh["tab.channels"]);
   await page.getByRole("button", { name: "编辑" }).first().click();
   const key = page.getByLabel("设备密钥", { exact: true });
   assert.equal(await key.getAttribute("type"), "password");
@@ -150,7 +152,7 @@ browserTest("async targets go through running and show their result", async (t) 
   const { page, url } = await openPreview(t);
   await page.goto(url);
   await ready(page);
-  await clickTab(page, "诊断");
+  await clickTab(page, zh["tab.diagnostics"]);
   await page.getByRole("button", { name: "运行检查" }).click();
   await page.getByText("固件端口转发", { exact: true }).waitFor();
   await page.getByText("警告", { exact: true }).first().waitFor();
@@ -170,7 +172,7 @@ browserTest("a new install offers to add the first rule", async (t) => {
 browserTest("an expired login shows a banner", async (t) => {
   const { page, url } = await openPreview(t, { loginExpires: true });
   await page.goto(url);
-  await page.getByText("登录已过期", { exact: false }).first().waitFor();
+  await page.getByText(zh["err.login_expired"], { exact: false }).first().waitFor();
 });
 
 browserTest("Lucky import leaves scripts behind unless asked; a script for review is read on request", async (t) => {
@@ -180,20 +182,21 @@ browserTest("Lucky import leaves scripts behind unless asked; a script for revie
   await page.goto(url);
   await ready(page);
   await openLucky(page);
-  await page.getByRole("tab", { name: "粘贴导出的 JSON", exact: true }).click();
-  const scripts = page.getByRole("checkbox", { name: "同时导入回调脚本", exact: true });
+  // The import dialog belongs to another page: its text comes from the dictionary.
+  await page.getByRole("tab", { name: zh["lucky.fromJson"], exact: true }).click();
+  const scripts = page.getByRole("checkbox", { name: zh["lucky.scripts"], exact: true });
   assert.equal(await scripts.isChecked(), false, "scripts stay behind by default");
-  await page.getByText("可能含有令牌或密码", { exact: false }).first().waitFor();
-  await page.getByLabel("导出的 JSON", { exact: true }).fill('{"stun": []}');
-  await page.getByRole("button", { name: "导入", exact: true }).click();
-  await page.getByText("1 条规则的回调脚本没有导入", { exact: true }).waitFor();
+  await page.getByText(zh["lucky.scriptsDesc"], { exact: false }).first().waitFor();
+  await page.getByLabel(zh["lucky.json"], { exact: true }).fill('{"stun": []}');
+  await page.getByRole("button", { name: zh["lucky.run"], exact: true }).click();
+  await page.getByText(tr("lucky.scriptsSkipped", { n: 1 }), { exact: true }).waitFor();
   assert.equal(JSON.parse(requests.find((b) => b.includes('"json"'))).include_scripts, false);
 
   await scripts.check();
-  await page.getByLabel("导出的 JSON", { exact: true }).fill('{"stun": []}');
-  await page.getByRole("button", { name: "导入", exact: true }).click();
-  await page.getByText("读到 2 条规则。", { exact: true }).waitFor();
-  await page.getByText("1 个脚本步骤待确认", { exact: true }).waitFor();
+  await page.getByLabel(zh["lucky.json"], { exact: true }).fill('{"stun": []}');
+  await page.getByRole("button", { name: zh["lucky.run"], exact: true }).click();
+  await page.getByText(tr("lucky.found", { n: 2 }), { exact: true }).waitFor();
+  await page.getByText(tr("lucky.reviewTitle", { n: 1 }), { exact: true }).waitFor();
 
   // The second import is the newest rule.
   await closeLucky(page);
@@ -214,7 +217,7 @@ browserTest("Lucky import leaves scripts behind unless asked; a script for revie
   await step.getByText("待确认", { exact: true }).waitFor({ state: "detached" });
   assert.equal(await page.getByRole("switch", { name: "启用步骤 Lucky 回调脚本" }).isChecked(), true);
   await page.getByRole("button", { name: "保存", exact: true }).click();
-  await page.getByText("已保存并应用", { exact: true }).first().waitFor();
+  await page.getByText(zh["save.done"], { exact: true }).first().waitFor();
   // The page sends the script blank: the backend keeps the text it holds.
   const save = JSON.parse(requests.findLast((b) => b.includes('"config"')));
   const sent = save.config.rules.find((r) => r.id === "lucky-nas-2").steps.find((a) => a.id === "lucky-script");
@@ -278,13 +281,13 @@ browserTest("a save queued behind another is refused, not sent with the newer ve
     }
     await route.continue();
   });
-  await clickTab(page, "通知");
+  await clickTab(page, zh["tab.channels"]);
   await page.getByLabel("中断多久后通知（分钟）", { exact: true }).fill("10");
   await page.getByRole("button", { name: "保存", exact: true }).click();
   await pausing;
 
   // Another card saves while the first save is out: it edited the old version.
-  await clickTab(page, "设置");
+  await clickTab(page, zh["tab.settings"]);
   await page.getByRole("switch", { name: "多服务器校验", exact: true }).click();
   await page.getByRole("button", { name: "保存", exact: true }).click();
   release();
@@ -294,14 +297,14 @@ browserTest("a save queued behind another is refused, not sent with the newer ve
   const saves = requests.filter((b) => b.includes('"config"')).map((b) => JSON.parse(b));
   assert.equal(saves.length, 1);
   assert.match(saves[0].base_version, /^\d+-[0-9a-f]{16}$/);
-  await clickTab(page, "通知");
+  await clickTab(page, zh["tab.channels"]);
   assert.equal(await page.getByLabel("中断多久后通知（分钟）", { exact: true }).inputValue(), "10");
   page.once("dialog", (d) => d.accept());
   await page.reload();
   await ready(page);
-  await clickTab(page, "通知");
+  await clickTab(page, zh["tab.channels"]);
   assert.equal(await page.getByLabel("中断多久后通知（分钟）", { exact: true }).inputValue(), "10", "the threshold is not reverted to 5");
-  await clickTab(page, "设置");
+  await clickTab(page, zh["tab.settings"]);
   assert.equal(await page.getByRole("switch", { name: "多服务器校验", exact: true }).isChecked(), true);
 });
 
@@ -309,7 +312,7 @@ browserTest("a renamed connection shows its check after saving", async (t) => {
   const { page, url } = await openPreview(t);
   await page.goto(url);
   await ready(page);
-  await clickTab(page, "应用");
+  await clickTab(page, zh["tab.apps"]);
   await page.getByRole("listitem").filter({ hasText: "Download Station" }).first().getByRole("button", { name: "编辑", exact: true }).click();
   // The row that holds the open editor.
   const editing = () => page.getByRole("listitem").filter({ has: page.getByLabel("名称", { exact: true }) });
@@ -323,7 +326,7 @@ browserTest("a renamed channel shows its test after saving; the confirmation sit
   const { page, url } = await openPreview(t);
   await page.goto(url);
   await ready(page);
-  await clickTab(page, "通知");
+  await clickTab(page, zh["tab.channels"]);
   // The toast of this save is still up: the next confirm must sit above it.
   await page.getByLabel("中断多久后通知（分钟）", { exact: true }).fill("10");
   await page.getByRole("button", { name: "保存", exact: true }).click();
@@ -333,7 +336,7 @@ browserTest("a renamed channel shows its test after saving; the confirmation sit
   const editing = () => page.getByRole("listitem").filter({ has: page.getByLabel("名称", { exact: true }) });
   await editing().getByLabel("名称", { exact: true }).fill("Bark 平板");
   await editing().getByRole("button", { name: "发送测试", exact: true }).click();
-  const confirm = page.getByRole("button", { name: "保存并测试", exact: true });
+  const confirm = page.getByRole("button", { name: zh["rule.saveAndTest"], exact: true });
   await confirm.waitFor();
   await page.waitForTimeout(250);
   assert.equal(await page.getByText("已保存并应用", { exact: true }).count() > 0, true, "a toast is still shown");
@@ -386,7 +389,7 @@ browserTest("running a step with unsaved changes asks, saves, waits for the mapp
   await page.getByRole("button", { name: "保存并执行", exact: true }).click();
   // The new keepalive restarts the session: the step runs once it has a mapping.
   await action.getByText("HTTP 200", { exact: true }).waitFor({ timeout: 15_000 });
-  await page.getByText("没有未保存的修改。", { exact: true }).waitFor();
+  await page.getByText(zh["save.cleanHint"], { exact: true }).waitFor();
 });
 
 browserTest("a new local port is announced before saving and its public port reported after", async (t) => {
@@ -394,13 +397,14 @@ browserTest("a new local port is announced before saving and its public port rep
   await page.goto(url);
   await ready(page);
   await openRuleEditor(page, "qBittorrent");
-  const hint = page.getByText("会重新建立 STUN 会话", { exact: false });
+  const hint = page.getByText(trRe("restart.hint", {}, false));
   assert.equal(await hint.count(), 0, "no hint without a session change");
   await page.getByLabel("本地端口", { exact: true }).fill("41011");
   await hint.waitFor();
-  assert.match(await hint.textContent(), /^保存后，qBittorrent 会重新建立/);
+  assert.match(await hint.textContent(), trRe("restart.hint", { rules: "qBittorrent" }, false));
   await page.getByRole("button", { name: "保存", exact: true }).click();
-  await page.getByText(/^qBittorrent：公网地址 203\.0\.113\.\d+:\d+ → 203\.0\.113\.\d+:\d+/).waitFor({ timeout: 10000 });
+  const addr = /203\.0\.113\.\d+:\d+/;
+  await page.getByText(trRe("restart.changed", { name: "qBittorrent", old: addr, addr }, false)).waitFor({ timeout: 10000 });
   assert.equal(await hint.count(), 0, "saved");
 });
 
@@ -408,7 +412,7 @@ browserTest("a channel sends a test notification", async (t) => {
   const { page, url } = await openPreview(t);
   await page.goto(url);
   await ready(page);
-  await clickTab(page, "通知");
+  await clickTab(page, zh["tab.channels"]);
   const row = page.getByRole("listitem").filter({ hasText: "Bark 手机" });
   await row.getByRole("button", { name: "发送测试", exact: true }).click();
   await row.getByText("Bark 已接受", { exact: true }).waitFor();
@@ -419,7 +423,7 @@ browserTest("global notifications save the delay and restore a template", async 
   const { page, url } = await openPreview(t, { onUpload: (_name, text) => requests.push(text) });
   await page.goto(url);
   await ready(page);
-  await clickTab(page, "通知");
+  await clickTab(page, zh["tab.channels"]);
   await page.getByLabel("中断多久后通知（分钟）", { exact: true }).fill("10");
   await page.getByRole("tab", { name: "联动失败", exact: true }).click();
   const title = page.getByLabel("标题", { exact: true });
@@ -439,7 +443,7 @@ browserTest("checking a connection marks the guide steps and trusts a key", asyn
   const { page, url } = await openPreview(t, { onUpload: (_name, text) => requests.push(text) });
   await page.goto(url);
   await ready(page);
-  await clickTab(page, "应用");
+  await clickTab(page, zh["tab.apps"]);
   const ds = page.getByRole("listitem").filter({ hasText: "Download Station" }).first();
   await ds.getByText("已暂停", { exact: true }).waitFor();
   await ds.getByRole("button", { name: "检查连接", exact: true }).click();
@@ -462,7 +466,7 @@ browserTest("a connection creates a prefilled rule", async (t) => {
   const { page, url } = await openPreview(t);
   await page.goto(url);
   await ready(page);
-  await clickTab(page, "应用");
+  await clickTab(page, zh["tab.apps"]);
   const qb = page.getByRole("listitem").filter({ hasText: "http://192.168.77.10:8080" }).first();
   await qb.getByRole("button", { name: "创建规则", exact: true }).click();
   // From here on the rule editor: its text comes from the dictionary.
@@ -515,8 +519,8 @@ browserTest("a failed stop says what did not happen and offers a retry", async (
   await ready(page);
   await page.getByRole("button", { name: "停用", exact: true }).click();
   await page.getByRole("dialog").getByRole("button", { name: "停用", exact: true }).click();
-  const banner = page.getByRole("alert").filter({ hasText: "停用没有完成" });
-  await banner.getByText("守护进程没有确认停止", { exact: true }).waitFor();
+  const banner = page.getByRole("alert").filter({ hasText: zh["toggle.disableFailed"] });
+  await banner.getByText(zh["toggle.stop_failed"], { exact: true }).waitFor();
   await banner.getByRole("button", { name: "重试", exact: true }).waitFor();
 });
 
@@ -528,13 +532,13 @@ browserTest("a save against a config changed elsewhere is refused and offers a r
   const other = await context.newPage();
   await other.goto(url);
   await ready(other);
-  await clickTab(other, "通知");
+  await clickTab(other, zh["tab.channels"]);
   await other.getByLabel("中断多久后通知（分钟）", { exact: true }).fill("10");
   await other.getByRole("button", { name: "保存", exact: true }).click();
   await other.getByText("已保存并应用", { exact: false }).first().waitFor();
   await other.close();
 
-  await clickTab(page, "通知");
+  await clickTab(page, zh["tab.channels"]);
   await page.getByLabel("中断多久后通知（分钟）", { exact: true }).fill("20");
   await page.getByRole("button", { name: "保存", exact: true }).click();
   await page.getByText("配置已在别处修改", { exact: true }).waitFor();
@@ -549,7 +553,7 @@ browserTest("during an install, writes fail with a clear reason", async (t) => {
   const { page, url } = await openPreview(t, { maintenance: true });
   await page.goto(url);
   await ready(page);
-  await clickTab(page, "通知");
+  await clickTab(page, zh["tab.channels"]);
   await page.getByLabel("中断多久后通知（分钟）", { exact: true }).fill("10");
   await page.getByRole("button", { name: "保存", exact: true }).click();
   await page.getByText("正在安装或卸载，请稍后再试", { exact: true }).first().waitFor();
@@ -652,8 +656,8 @@ browserTest("a step run confirmed before another page saved does not run", async
   // The confirmation stays open while another tab saves.
   await saveElsewhere(await otherPage(t, context, origin), url);
   await page.getByRole("alertdialog").getByRole("button", { name: "执行一次", exact: true }).click();
-  await page.getByText("没有执行：配置已在别处修改", { exact: true }).first().waitFor();
-  await page.getByText("已载入最新配置，请核对后重新确认。", { exact: true }).first().waitFor();
+  await page.getByText(zh["test.conflict"], { exact: true }).first().waitFor();
+  await page.getByText(zh["test.conflictDesc"], { exact: true }).first().waitFor();
   assert.deepEqual(runs, []);
   // The reloaded copy asks again and then runs.
   await action.getByRole("button", { name: "执行一次", exact: true }).click();
@@ -689,7 +693,7 @@ browserTest("a step saved and waiting for its mapping does not run once another 
   // The run names the version its own save returned; another tab saves first.
   await saveElsewhere(await otherPage(t, context, origin), url);
   release();
-  await page.getByText("没有执行：配置已在别处修改", { exact: true }).first().waitFor();
+  await page.getByText(zh["test.conflict"], { exact: true }).first().waitFor();
   assert.deepEqual(runs, []);
 });
 
@@ -698,7 +702,7 @@ browserTest("a Webhook test confirmed before another page saved does not send", 
   const { page, context, origin, url } = await openPreview(t, { webhook: true, onRun: (target) => runs.push(target) });
   await page.goto(url);
   await ready(page);
-  await clickTab(page, "通知");
+  await clickTab(page, zh["tab.channels"]);
   await page.getByRole("listitem").filter({ hasText: "Webhook" }).first().getByRole("button", { name: "发送测试", exact: true }).click();
   const dialog = page.getByRole("alertdialog");
   await dialog.getByText("Webhook 的自定义正文没有用 {{is_test}}", { exact: false }).waitFor();
@@ -731,7 +735,7 @@ browserTest("a Webhook test warns before sending; cancel sends nothing", async (
   assert.deepEqual(runs, ["test_step"]);
 
   // The channel's own test.
-  await clickTab(page, "通知");
+  await clickTab(page, zh["tab.channels"]);
   const row = page.getByRole("listitem").filter({ hasText: "Webhook" }).first();
   await row.getByRole("button", { name: "发送测试", exact: true }).click();
   await warning.waitFor();
@@ -758,7 +762,7 @@ for (const body of ["", "   ", "\n\t", "{{is_test}}", "custom"]) {
       await dialog.getByRole("button", { name: "取消", exact: true }).click();
       await dialog.waitFor({ state: "detached" });
     };
-    await clickTab(page, "通知");
+    await clickTab(page, zh["tab.channels"]);
     const row = page.getByRole("listitem").filter({ hasText: "Webhook" }).first();
     await row.getByRole("button", { name: "发送测试", exact: true }).click();
     if (body === "custom") await cancel();
@@ -787,14 +791,14 @@ browserTest("re-applying DNAT waits until the daemon answers again", async (t) =
   // The status target stops answering.
   await page.route("**/_api/", (route) => ((route.request().postData() ?? "").includes(":status:") ? route.abort() : route.continue()));
   await page.evaluate(() => document.dispatchEvent(new Event("visibilitychange")));
-  await page.getByText("读不到最新状态", { exact: true }).waitFor();
+  await page.getByText(zh["status.lost"], { exact: true }).waitFor();
   assert.equal(await apply.isDisabled(), true);
   await apply.click({ force: true });
   assert.equal(posts.filter((b) => b.includes(":fw_apply:")).length, 0);
   // It answers again: the button comes back.
   await page.unroute("**/_api/");
   await page.getByRole("button", { name: "重试", exact: true }).click();
-  await page.getByText("读不到最新状态", { exact: true }).waitFor({ state: "detached" });
+  await page.getByText(zh["status.lost"], { exact: true }).waitFor({ state: "detached" });
   await until(() => apply.isEnabled(), "重新应用 is enabled again");
   await apply.click();
   await until(() => posts.some((b) => b.includes(":fw_apply:")), "fw_apply is sent");

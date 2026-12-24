@@ -16,6 +16,23 @@ export function tr(key, vars = {}) {
   return zh[key].replace(/\{(\w+)\}/g, (match, name) => (name in vars ? String(vars[name]) : match));
 }
 
+const quote = (text) => text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+
+/**
+ * `zh[key]` as a pattern. A placeholder takes its value from `vars` (text, or
+ * a RegExp for its shape); one that is not given matches any text. `whole`
+ * false finds it inside a longer text.
+ */
+export function trRe(key, vars = {}, whole = true) {
+  const body = zh[key].split(/(\{\w+\})/).map((part) => {
+    const name = part.match(/^\{(\w+)\}$/)?.[1];
+    if (name === undefined) return quote(part);
+    if (!(name in vars)) return ".+";
+    return vars[name] instanceof RegExp ? vars[name].source : quote(String(vars[name]));
+  }).join("");
+  return new RegExp(whole ? `^${body}$` : body);
+}
+
 export const CJK = /[㐀-鿿　-〿＀-￯]/u;
 // Headless runs use chromium_headless_shell; probe by launching it once.
 const hasBrowser = await chromium.launch().then(
@@ -180,8 +197,7 @@ export function stepRow(page, name) {
 
 /** In the open rule editor: the switch of every step. */
 export function stepSwitches(page) {
-  const [before, after = ""] = zh["rule.stepEnabled"].split("{name}").map((part) => part.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"));
-  return page.getByRole("switch", { name: new RegExp(`^${before}.+${after}$`) });
+  return page.getByRole("switch", { name: trRe("rule.stepEnabled") });
 }
 
 /** Opens the Lucky import. */
