@@ -1076,6 +1076,8 @@ export function createPreviewServer({
       if (!app) throw new BackendError(`连接 ${input?.app} 不存在`);
       return appCheck(app);
     },
+    // Known here so that `dispatch` takes it; `linkPlex` answers.
+    plex_link: () => null,
     doctor: () => [
       { name: "daemon", level: running ? "ok" : "warn", detail: running ? "运行中" : "未运行" },
       { name: "config", level: "ok", detail: `${config.rules.length} 条规则` },
