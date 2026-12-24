@@ -1,7 +1,10 @@
+// The Settings tab: what every rule shares and few users need to change, and
+// the key of the SSH steps.
 import { useEffect, useMemo, useRef, useState } from "react";
 import { Banner } from "@cloudflare/kumo/components/banner";
 import { Button } from "@cloudflare/kumo/components/button";
 import { useApp } from "../app/context";
+import { Advanced } from "../components/Advanced";
 import { RestartHint } from "../components/Bits";
 import { ConfirmDialog } from "../components/ConfirmDialog";
 import { CopyField } from "../components/CopyInline";
@@ -35,6 +38,16 @@ function toBase64(bytes: Uint8Array): string {
   let text = "";
   for (const b of bytes) text += String.fromCharCode(b);
   return btoa(text);
+}
+
+/** What a list is for, then how to fill it in. */
+function Lines({ first, second }: { first: string; second: string }) {
+  return (
+    <span className="grid gap-0.5">
+      <span>{first}</span>
+      <span>{second}</span>
+    </span>
+  );
 }
 
 function GeneralCard() {
@@ -99,7 +112,7 @@ function GeneralCard() {
         value={draft.stun_servers}
         errors={srvErr}
         rows={8}
-        description={t("field.serversDesc")}
+        description={<Lines first={t("settings.stunServersDesc")} second={t("field.serversDesc")} />}
         action={
           <Button
             size="sm"
@@ -117,7 +130,7 @@ function GeneralCard() {
         value={draft.keepalive_hosts}
         errors={hostErr}
         rows={3}
-        description={t("field.keepaliveDesc")}
+        description={<Lines first={t("settings.keepaliveHostsDesc")} second={t("field.keepaliveDesc")} />}
         action={
           <Button
             size="sm"
@@ -372,95 +385,95 @@ function SshCard() {
         </div>
       )}
 
-      <div className="grid gap-3 border-t border-kumo-line pt-4">
-        <div className="grid gap-0.5">
-          <span className="text-sm font-medium text-kumo-strong">{t("ssh.trust")}</span>
-          <span className="text-xs text-kumo-subtle">{t("ssh.trustDesc")}</span>
-        </div>
-        <div className="grid items-end gap-3 @lg:grid-cols-[minmax(0,1fr)_7rem_auto]">
-          <TextField
-            label={t("ssh.target")}
-            value={target}
-            mono
-            placeholder="root@192.168.77.10"
-            onChange={(v) => {
-              setTarget(v);
-              setTrusted(null);
-            }}
-          />
-          <NumberField
-            label={t("step.ssh.port")}
-            min={1}
-            max={65535}
-            value={port}
-            onChange={(p) => {
-              setPort(p);
-              setTrusted(null);
-            }}
-          />
-          <Button
-            variant="secondary"
-            loading={busy === "probe"}
-            disabled={busy !== null || !pubkey || !targetOk || !portOk}
-            onClick={() => void readKeys()}
-          >
-            {t("ssh.readKeys")}
-          </Button>
-        </div>
-        {!pubkey && <p className="text-xs text-kumo-subtle">{t("ssh.trustNeedsKey")}</p>}
-        {trustError && <Banner variant="error" role="alert" size="sm" title={trustError} />}
-        {shown && (
-          <div className="grid gap-2 rounded-lg border border-kumo-line p-3">
-            <span className="text-sm font-medium text-kumo-strong">
-              {t("ssh.compareTitle", { host: `${shown.host}:${shown.port}` })}
-            </span>
-            <span className="text-xs text-kumo-subtle">{t("ssh.compareDesc")}</span>
-            {shown.fingerprints.length === 0 && <span className="text-sm text-kumo-danger">{t("ssh.noHostKeys")}</span>}
-            <ul className="grid gap-2">
-              {shown.fingerprints.map((fp) => (
-                <li key={fp} className="flex flex-wrap items-center justify-between gap-2">
-                  <code data-raw-value="true" className="min-w-0 font-mono text-xs break-all text-kumo-default">{fp}</code>
-                  <Button
-                    size="sm"
-                    variant="primary"
-                    loading={busy === "trust"}
-                    disabled={busy !== null}
-                    onClick={() => void trustKey(fp)}
-                  >
-                    {t("ssh.trustKey")}
-                  </Button>
-                </li>
-              ))}
-            </ul>
-            {shown.lines.length > 0 && (
-              <details className="text-xs text-kumo-subtle">
-                <summary className="cursor-pointer">{t("ssh.hostLines")}</summary>
-                <pre
-                  data-raw-value="true"
-                  className="mt-1 max-h-60 overflow-auto rounded-lg border border-kumo-line bg-kumo-recessed p-3 font-mono text-xs leading-relaxed break-all whitespace-pre-wrap text-kumo-default"
-                >
-                  {shown.lines.join("\n")}
-                </pre>
-              </details>
-            )}
+      {pubkey && (
+        <div className="grid gap-3 border-t border-kumo-line pt-4">
+          <div className="grid gap-0.5">
+            <span className="text-sm font-medium text-kumo-strong">{t("ssh.trust")}</span>
+            <span className="text-xs text-kumo-subtle">{t("ssh.trustDesc")}</span>
           </div>
-        )}
-        {trusted && (
-          <Banner
-            variant={trusted.login ? "default" : "alert"}
-            size="sm"
-            title={t(trusted.login ? "ssh.trustedLogin" : "ssh.trustedNoLogin", { host: `${trusted.host}:${trusted.port}` })}
-            description={
-              <span className="grid gap-0.5">
-                <code data-raw-value="true" className="font-mono break-all">{trusted.fingerprint}</code>
-                {!trusted.login && trusted.error && (
-                  <span data-raw-value="true" lang="zh-CN">{trusted.error}</span>
-                )}
+          <div className="grid items-end gap-3 @lg:grid-cols-[minmax(0,1fr)_7rem_auto]">
+            <TextField
+              label={t("ssh.target")}
+              value={target}
+              mono
+              placeholder="root@192.168.77.10"
+              onChange={(v) => {
+                setTarget(v);
+                setTrusted(null);
+              }}
+            />
+            <NumberField
+              label={t("step.ssh.port")}
+              min={1}
+              max={65535}
+              value={port}
+              onChange={(p) => {
+                setPort(p);
+                setTrusted(null);
+              }}
+            />
+            <Button
+              variant="secondary"
+              loading={busy === "probe"}
+              disabled={busy !== null || !targetOk || !portOk}
+              onClick={() => void readKeys()}
+            >
+              {t("ssh.readKeys")}
+            </Button>
+          </div>
+          {trustError && <Banner variant="error" role="alert" size="sm" title={trustError} />}
+          {shown && (
+            <div className="grid gap-2 rounded-lg border border-kumo-line p-3">
+              <span className="text-sm font-medium text-kumo-strong">
+                {t("ssh.compareTitle", { host: `${shown.host}:${shown.port}` })}
               </span>
-            }
-          />
-        )}
-      </div>
+              <span className="text-xs text-kumo-subtle">{t("ssh.compareDesc")}</span>
+              {shown.fingerprints.length === 0 && <span className="text-sm text-kumo-danger">{t("ssh.noHostKeys")}</span>}
+              <ul className="grid gap-2">
+                {shown.fingerprints.map((fp) => (
+                  <li key={fp} className="flex flex-wrap items-center justify-between gap-2">
+                    <code data-raw-value="true" className="min-w-0 font-mono text-xs break-all text-kumo-default">{fp}</code>
+                    <Button
+                      size="sm"
+                      variant="primary"
+                      loading={busy === "trust"}
+                      disabled={busy !== null}
+                      onClick={() => void trustKey(fp)}
+                    >
+                      {t("ssh.trustKey")}
+                    </Button>
+                  </li>
+                ))}
+              </ul>
+              {shown.lines.length > 0 && (
+                <Advanced title={t("ssh.hostLines")}>
+                  <pre
+                    data-raw-value="true"
+                    className="max-h-60 overflow-auto rounded-lg border border-kumo-line bg-kumo-recessed p-3 font-mono text-xs leading-relaxed break-all whitespace-pre-wrap text-kumo-default"
+                  >
+                    {shown.lines.join("\n")}
+                  </pre>
+                </Advanced>
+              )}
+            </div>
+          )}
+          {trusted && (
+            <Banner
+              variant={trusted.login ? "default" : "alert"}
+              size="sm"
+              title={t(trusted.login ? "ssh.trustedLogin" : "ssh.trustedNoLogin", { host: `${trusted.host}:${trusted.port}` })}
+              description={
+                <span className="grid gap-0.5">
+                  <code data-raw-value="true" className="font-mono break-all">{trusted.fingerprint}</code>
+                  {!trusted.login && trusted.error && (
+                    <span data-raw-value="true" lang="zh-CN">{trusted.error}</span>
+                  )}
+                </span>
+              }
+            />
+          )}
+        </div>
+      )}
 
       <ConfirmDialog
         open={confirmAnchor !== null}

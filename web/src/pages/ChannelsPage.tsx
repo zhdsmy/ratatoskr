@@ -1,11 +1,13 @@
-// The Notifications tab: channels (config.rs `Channel`: Bark, Telegram,
-// webhook), each with a Send test, and the global notifications (`notify`).
+// The Notifications tab: the channels messages go through (config.rs
+// `Channel`: Bark, Telegram, webhook), each with a Send test, and below them
+// when problem alerts are sent (`notify`).
 import { useEffect, useMemo, useRef, useState } from "react";
 import { Badge } from "@cloudflare/kumo/components/badge";
 import { Button } from "@cloudflare/kumo/components/button";
 import { EmptyState } from "../components/Bits";
 import { Select } from "@cloudflare/kumo/components/select";
 import { useApp } from "../app/context";
+import { Advanced } from "../components/Advanced";
 import { ConfirmDialog } from "../components/ConfirmDialog";
 import {
   IssueList,
@@ -42,8 +44,10 @@ import type { Channel, ChannelTestReply, ChannelType, Config, Issue, LoadData } 
 import { METHODS } from "./rules/StepEditor";
 
 const CHANNEL_TYPES: ChannelType[] = ["bark", "telegram", "webhook"];
-const CHANNEL_FIELDS =
-  /^(id|name|server|key|group|sound|level|copy|icon|api|token|chat_id|url|method|body|headers\.\d+\.(name|value))$/;
+/** The name and what a channel cannot do without. */
+const MAIN_FIELDS = /^(name|key|token|chat_id|url)$/;
+/** The rest, in the folded advanced settings. */
+const FOLDED_FIELDS = /^(id|server|group|sound|level|copy|icon|api|method|body|headers\.\d+\.(name|value))$/;
 
 /** A test of one saved channel: its request and the channel as saved then, in that config version. */
 export interface ChannelTest {
@@ -112,7 +116,8 @@ function ChannelEditor({
   const map = useMemo(() => issuesUnder(issues, `channels.${index}`), [issues, index]);
   const others = issues.filter((i) => {
     const head = `channels.${index}.`;
-    return !(i.path.startsWith(head) && CHANNEL_FIELDS.test(i.path.slice(head.length)));
+    const field = i.path.slice(head.length);
+    return !(i.path.startsWith(head) && (MAIN_FIELDS.test(field) || FOLDED_FIELDS.test(field)));
   });
   const err = (f: string) => fieldIssues(map, f);
   const refs = channelSecrets(draft);
@@ -162,8 +167,10 @@ function ChannelEditor({
     const channels = [...config.channels];
     if (isNew) channels.push(draft);
     else channels[index] = draft;
-    // Default channels, failure branches and notify steps follow a renamed channel.
-    const next = isNew ? { ...config, channels } : renameChannel({ ...config, channels }, initial.id, draft.id);
+    // The first channel becomes the default one: with none, no problem alert would go out.
+    const notify = channels.length === 1 && isNew ? { ...config.notify, channels: [draft.id] } : config.notify;
+    // Default channels, alerts and notify steps follow a renamed channel.
+    const next = isNew ? { ...config, channels, notify } : renameChannel({ ...config, channels }, initial.id, draft.id);
     const out = await saveConfig(next, clearList(clear, savedSecrets), config);
     setSaving(false);
     if (out && !out.saved && !out.reason) {
@@ -190,77 +197,144 @@ function ChannelEditor({
             set(idTouched ? { name } : { name, id: uniqueId(slugify(name), taken, draft.type) })
           }
         />
-        <TextField
-          label={t("channel.id")}
-          value={draft.id}
-          errors={idErr}
-          mono
-          description={isNew ? t("field.idDesc") : t("channel.idChangeDesc")}
-          onChange={(id) => {
-            setIdTouched(true);
-            set({ id });
-          }}
-        />
-      </div>
-
-      {draft.type === "bark" && (
-        <div className="grid gap-4 @md:grid-cols-2">
-          <TextField
-            label={t("channel.bark.server")}
-            value={draft.server}
-            errors={e.server}
-            mono
-            inputMode="url"
-            onChange={(server) => set({ server })}
-          />
+        {draft.type === "bark" && (
           <SecretField
             label={t("channel.bark.key")}
             value={draft.key}
             state={secret("key")}
             errors={e.key}
+            description={t("channel.bark.keyDesc")}
             onChange={(key) => set({ key })}
             onClear={() => clearField("key")}
             onUndoClear={() => undoField("key")}
           />
-          <TextField
-            label={t("channel.bark.group")}
-            value={draft.group}
-            placeholder={t("common.optionalHint")}
-            onChange={(group) => set({ group })}
+        )}
+        {draft.type === "telegram" && (
+          <>
+            <SecretField
+              label={t("channel.telegram.token")}
+              value={draft.token}
+              state={secret("token")}
+              errors={e.token}
+              description={t("channel.telegram.tokenDesc")}
+              onChange={(token) => set({ token })}
+              onClear={() => clearField("token")}
+              onUndoClear={() => undoField("token")}
+            />
+            <TextField
+              label={t("channel.telegram.chatId")}
+              value={draft.chat_id}
+              errors={e.chat_id}
+              mono
+              description={t("channel.telegram.chatIdDesc")}
+              onChange={(chat_id) => set({ chat_id: chat_id.trim() })}
+            />
+          </>
+        )}
+        {draft.type === "webhook" && (
+          <SecretField
+            label={t("channel.webhook.url")}
+            value={draft.url}
+            state={secret("url")}
+            errors={e.url}
+            description={t("channel.webhook.urlDesc")}
+            onChange={(url) => set({ url })}
+            onClear={() => clearField("url")}
+            onUndoClear={() => undoField("url")}
           />
+        )}
+      </div>
+
+      <Advanced
+        title={t("common.advanced")}
+        summary={t(draft.type === "webhook" ? "channel.webhook.advancedHint" : "common.advancedHint")}
+        forceOpen={[...map.keys()].some((f) => FOLDED_FIELDS.test(f))}
+      >
+        <div className="grid gap-4 @md:grid-cols-2">
+          {draft.type === "bark" && (
+            <>
+              <TextField
+                label={t("channel.bark.server")}
+                value={draft.server}
+                errors={e.server}
+                mono
+                inputMode="url"
+                description={t("channel.bark.serverDesc")}
+                onChange={(server) => set({ server })}
+              />
+              <SelectField<string>
+                label={t("channel.bark.level")}
+                value={draft.level || "default"}
+                errors={e.level}
+                items={{
+                  default: t("channel.bark.level.default"),
+                  active: t("channel.bark.level.active"),
+                  timeSensitive: t("channel.bark.level.timeSensitive"),
+                  passive: t("channel.bark.level.passive"),
+                  critical: t("channel.bark.level.critical"),
+                }}
+                onChange={(level) => set({ level: level === "default" ? "" : level })}
+              />
+              <TextField
+                label={t("channel.bark.group")}
+                value={draft.group}
+                placeholder={t("common.optionalHint")}
+                onChange={(group) => set({ group })}
+              />
+              <TextField
+                label={t("channel.bark.sound")}
+                value={draft.sound}
+                mono
+                placeholder={t("common.optionalHint")}
+                onChange={(sound) => set({ sound })}
+              />
+              <TextField
+                label={t("channel.bark.icon")}
+                value={draft.icon}
+                errors={e.icon}
+                mono
+                inputMode="url"
+                placeholder={t("common.optionalHint")}
+                description={t("channel.bark.iconDesc")}
+                onChange={(icon) => set({ icon: icon.trim() })}
+              />
+            </>
+          )}
+          {draft.type === "telegram" && (
+            <TextField
+              label={t("channel.telegram.api")}
+              value={draft.api}
+              errors={e.api}
+              mono
+              inputMode="url"
+              description={t("channel.telegram.apiDesc")}
+              onChange={(api) => set({ api })}
+            />
+          )}
+          {draft.type === "webhook" && (
+            <SelectField
+              label={t("step.http.method")}
+              value={draft.method}
+              errors={e.method}
+              items={Object.fromEntries(METHODS.map((m) => [m, m]))}
+              onChange={(method) => set({ method })}
+            />
+          )}
           <TextField
-            label={t("channel.bark.sound")}
-            value={draft.sound}
+            label={t("channel.id")}
+            value={draft.id}
+            errors={idErr}
             mono
-            placeholder={t("common.optionalHint")}
-            onChange={(sound) => set({ sound })}
-          />
-          <SelectField<string>
-            label={t("channel.bark.level")}
-            value={draft.level || "default"}
-            errors={e.level}
-            items={{
-              default: t("channel.bark.level.default"),
-              active: t("channel.bark.level.active"),
-              timeSensitive: t("channel.bark.level.timeSensitive"),
-              passive: t("channel.bark.level.passive"),
-              critical: t("channel.bark.level.critical"),
+            description={isNew ? t("field.idDesc") : t("channel.idChangeDesc")}
+            onChange={(id) => {
+              setIdTouched(true);
+              set({ id });
             }}
-            onChange={(level) => set({ level: level === "default" ? "" : level })}
           />
-          <TextField
-            label={t("channel.bark.icon")}
-            value={draft.icon}
-            errors={e.icon}
-            mono
-            inputMode="url"
-            placeholder={t("common.optionalHint")}
-            description={t("channel.bark.iconDesc")}
-            onChange={(icon) => set({ icon: icon.trim() })}
-          />
+        </div>
+        {draft.type === "bark" && (
           <TextField
             label={t("channel.bark.copy")}
-            className="@md:col-span-2"
             value={draft.copy}
             errors={e.copy}
             mono
@@ -273,86 +347,35 @@ function ChannelEditor({
             }
             onChange={(copy) => set({ copy })}
           />
-        </div>
-      )}
-
-      {draft.type === "telegram" && (
-        <div className="grid gap-4 @md:grid-cols-2">
-          <SecretField
-            label={t("channel.telegram.token")}
-            value={draft.token}
-            state={secret("token")}
-            errors={e.token}
-            onChange={(token) => set({ token })}
-            onClear={() => clearField("token")}
-            onUndoClear={() => undoField("token")}
-          />
-          <TextField
-            label={t("channel.telegram.chatId")}
-            value={draft.chat_id}
-            errors={e.chat_id}
-            mono
-            onChange={(chat_id) => set({ chat_id: chat_id.trim() })}
-          />
-          <TextField
-            label={t("channel.telegram.api")}
-            value={draft.api}
-            errors={e.api}
-            mono
-            inputMode="url"
-            description={t("channel.telegram.apiDesc")}
-            onChange={(api) => set({ api })}
-          />
-        </div>
-      )}
-
-      {draft.type === "webhook" && (
-        <div className="grid gap-4">
-          <div className="grid gap-4 @md:grid-cols-[8rem_minmax(0,1fr)]">
-            <SelectField
-              label={t("step.http.method")}
-              value={draft.method}
-              errors={e.method}
-              items={Object.fromEntries(METHODS.map((m) => [m, m]))}
-              onChange={(method) => set({ method })}
+        )}
+        {draft.type === "webhook" && (
+          <>
+            <TextAreaField
+              label={t("channel.webhook.body")}
+              value={draft.body}
+              errors={e.body}
+              rows={4}
+              placeholder={t("channel.webhook.bodyPlaceholder")}
+              description={
+                <span className="grid gap-0.5">
+                  <span>{t("channel.webhook.bodyDesc")}</span>
+                  <TemplateHelp ctx="notify" />
+                </span>
+              }
+              onChange={(body) => set({ body })}
             />
-            <SecretField
-              label={t("channel.webhook.url")}
-              value={draft.url}
-              state={secret("url")}
-              errors={e.url}
-              description={t("channel.webhook.urlDesc")}
-              onChange={(url) => set({ url })}
-              onClear={() => clearField("url")}
-              onUndoClear={() => undoField("url")}
+            <HeadersEditor
+              headers={draft.headers}
+              refs={refs}
+              clear={clear}
+              issues={map}
+              onChange={(headers) => set({ headers })}
+              onClear={(path) => setClear((c) => new Set([...c, path]))}
+              onUndoClear={undoClear}
             />
-          </div>
-          <HeadersEditor
-            headers={draft.headers}
-            refs={refs}
-            clear={clear}
-            issues={map}
-            onChange={(headers) => set({ headers })}
-            onClear={(path) => setClear((c) => new Set([...c, path]))}
-            onUndoClear={undoClear}
-          />
-          <TextAreaField
-            label={t("channel.webhook.body")}
-            value={draft.body}
-            errors={e.body}
-            rows={4}
-            placeholder={t("channel.webhook.bodyPlaceholder")}
-            description={
-              <span className="grid gap-0.5">
-                <span>{t("channel.webhook.bodyDesc")}</span>
-                <TemplateHelp ctx="notify" />
-              </span>
-            }
-            onChange={(body) => set({ body })}
-          />
-        </div>
-      )}
-
+          </>
+        )}
+      </Advanced>
       </fieldset>
 
       {!dirty && <TestResult test={test} />}
@@ -494,8 +517,6 @@ export function ChannelsPage() {
     return test.running || test.snapshot === snapshotOf(config.channels.find((c) => c.id === id), data?.config_version) ? test : undefined;
   };
 
-  const usage = (id: string) => channelRefs(config, id).length;
-
   async function remove(target: { ch: Channel; anchor: HTMLElement }) {
     if (!config) return;
     setDeleting(true);
@@ -508,17 +529,6 @@ export function ChannelsPage() {
 
   const rows = [...config.channels];
   const newDraft = open && open.origId === null ? open : null;
-
-  function summary(ch: Channel): string {
-    switch (ch.type) {
-      case "bark":
-        return ch.server;
-      case "telegram":
-        return ch.chat_id ? `chat ${ch.chat_id}` : "";
-      case "webhook":
-        return ch.method;
-    }
-  }
 
   return (
     <div className="grid gap-4">
@@ -556,7 +566,7 @@ export function ChannelsPage() {
           <ul className="grid gap-3">
             {rows.map((ch, i) => {
               const expanded = open !== null && open.origId === ch.id;
-              const used = usage(ch.id);
+              const used = channelRefs(config, ch.id).length;
               return (
                 <li key={ch.$key} className="grid gap-3 rounded-lg border border-kumo-line p-3 @md:p-4">
                   <div className="flex flex-wrap items-center justify-between gap-2">
@@ -572,11 +582,7 @@ export function ChannelsPage() {
                           </Badge>
                         )}
                       </span>
-                      <span className="flex flex-wrap gap-x-3 gap-y-0.5 text-xs text-kumo-subtle">
-                        <span data-raw-value="true" className="font-mono">{ch.id}</span>
-                        {summary(ch) && <span data-raw-value="true" className="min-w-0 break-all">{summary(ch)}</span>}
-                        <span>{t("channels.usedBy", { n: used })}</span>
-                      </span>
+                      {used > 0 && <span className="text-xs text-kumo-subtle">{t("channels.usedBy", { n: used })}</span>}
                     </div>
                     <div className="flex flex-wrap items-center gap-2">
                       {!expanded && (

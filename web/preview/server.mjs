@@ -77,7 +77,7 @@ const step = (fields) => ({
 const LONG = {
   rule: "qBittorrent 客厅下载机（NAS 上的长名称规则，用来检查换行、复制按钮和端口不被截断）",
   step: "把 qBittorrent 的监听端口改成新的公网端口，并在改完之后回读确认（长名称）",
-  channel: "Bark 手机（客厅和卧室两台设备共用的一个很长很长的通知渠道名称）",
+  channel: "Bark 手机（客厅和卧室两台设备共用的一个很长很长的通知方式名称）",
 };
 
 function sampleConfig(long = false) {

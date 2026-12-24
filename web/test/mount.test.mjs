@@ -292,12 +292,12 @@ browserTest("a save queued behind another is refused, not sent with the newer ve
 
   // Another card saves while the first save is out: it edited the old version.
   await clickTab(page, zh["tab.settings"]);
-  await page.getByRole("switch", { name: "多服务器校验", exact: true }).click();
+  await page.getByRole("switch", { name: "核对公网地址", exact: true }).click();
   await page.getByRole("button", { name: "保存", exact: true }).click();
   release();
   await page.getByText("这次没有保存：配置在排队期间已更新", { exact: true }).waitFor();
   // Its draft stays, and nothing was sent for it.
-  assert.equal(await page.getByRole("switch", { name: "多服务器校验", exact: true }).isChecked(), false);
+  assert.equal(await page.getByRole("switch", { name: "核对公网地址", exact: true }).isChecked(), false);
   const saves = requests.filter((b) => b.includes('"config"')).map((b) => JSON.parse(b));
   assert.equal(saves.length, 1);
   assert.match(saves[0].base_version, /^\d+-[0-9a-f]{16}$/);
@@ -309,7 +309,7 @@ browserTest("a save queued behind another is refused, not sent with the newer ve
   await clickTab(page, zh["tab.channels"]);
   assert.equal(await page.getByLabel("中断多久后通知（分钟）", { exact: true }).inputValue(), "10", "the threshold is not reverted to 5");
   await clickTab(page, zh["tab.settings"]);
-  assert.equal(await page.getByRole("switch", { name: "多服务器校验", exact: true }).isChecked(), true);
+  assert.equal(await page.getByRole("switch", { name: "核对公网地址", exact: true }).isChecked(), true);
 });
 
 browserTest("a renamed connection shows its check after saving", async (t) => {
@@ -430,7 +430,8 @@ browserTest("global notifications save the delay and restore a template", async 
   await ready(page);
   await clickTab(page, zh["tab.channels"]);
   await page.getByLabel("中断多久后通知（分钟）", { exact: true }).fill("10");
-  await page.getByRole("tab", { name: "联动失败", exact: true }).click();
+  await unfold(page, "自定义通知内容");
+  await page.getByRole("tab", { name: "同步失败", exact: true }).click();
   const title = page.getByLabel("标题", { exact: true });
   assert.equal(await title.getAttribute("placeholder"), "{{name}} 联动失败");
   assert.match(await page.getByLabel("正文", { exact: true }).inputValue(), /请检查 NAS/);
@@ -715,7 +716,7 @@ browserTest("a Webhook test confirmed before another page saved does not send", 
   await clickTab(page, zh["tab.channels"]);
   await page.getByRole("listitem").filter({ hasText: "Webhook" }).first().getByRole("button", { name: "发送测试", exact: true }).click();
   const dialog = page.getByRole("alertdialog");
-  await dialog.getByText("Webhook 的自定义正文没有用 {{is_test}}", { exact: false }).waitFor();
+  await dialog.getByText("Webhook 的请求内容里没有 {{is_test}}", { exact: false }).waitFor();
   await saveElsewhere(await otherPage(t, context, origin), url);
   await dialog.getByRole("button", { name: "发送测试", exact: true }).click();
   await page.getByText("没有执行：配置已在别处修改", { exact: true }).first().waitFor();
@@ -728,7 +729,7 @@ browserTest("a Webhook test warns before sending; cancel sends nothing", async (
   await page.goto(url);
   await ready(page);
   const dialog = page.getByRole("alertdialog");
-  const warning = dialog.getByText("Webhook 的自定义正文没有用 {{is_test}}", { exact: false });
+  const warning = dialog.getByText("Webhook 的请求内容里没有 {{is_test}}", { exact: false });
 
   // A notify step that reaches the Webhook.
   await openRuleEditor(page, "qBittorrent");
@@ -765,7 +766,7 @@ for (const body of ["", "   ", "\n\t", "{{is_test}}", "custom"]) {
     await page.goto(url);
     await ready(page);
     const dialog = page.getByRole("alertdialog");
-    const warning = dialog.getByText("Webhook 的自定义正文没有用 {{is_test}}", { exact: false });
+    const warning = dialog.getByText("Webhook 的请求内容里没有 {{is_test}}", { exact: false });
     const cancel = async () => {
       await dialog.waitFor();
       assert.equal(await warning.count(), Number(body === "custom"));

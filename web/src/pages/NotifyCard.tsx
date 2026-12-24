@@ -1,5 +1,6 @@
-// Global notifications (ui-rpc.md §8 `notify`, PLAN §4.7): which channels,
-// which events, the outage delay and one title/body template per event.
+// When problem alerts are sent (ui-rpc.md §8 `notify`, PLAN §4.7): through
+// which channels, for which events and after how long an outage; folded, the
+// wording of every notification.
 import { useEffect, useMemo, useState } from "react";
 import { Badge } from "@cloudflare/kumo/components/badge";
 import { Banner } from "@cloudflare/kumo/components/banner";
@@ -7,6 +8,7 @@ import { Button } from "@cloudflare/kumo/components/button";
 import { Checkbox } from "@cloudflare/kumo/components/checkbox";
 import { Tabs } from "@cloudflare/kumo/components/tabs";
 import { useApp } from "../app/context";
+import { Advanced } from "../components/Advanced";
 import { Ago, DeliveryCode } from "../components/Bits";
 import { CHECKBOX_RING } from "../components/checkbox";
 import { ConfirmDialog } from "../components/ConfirmDialog";
@@ -28,7 +30,7 @@ import { channelNames, differs, fieldIssues, issuesUnder, receiverChanges, type 
 import { NOTIFY_EVENTS, type Issue, type Notify, type NotifyEvent } from "../core/types";
 
 const NOTIFY_FIELDS = /^(channels(\.\d+)?|failure|down|up|down_after)$/;
-/** System notifications that can be turned off; `success` is the template of notify steps. */
+/** Problem alerts that can be turned off; `success` is only the wording of notify steps and recoveries. */
 const SWITCHES = ["failure", "down", "up"] as const;
 
 export function NotifyCard() {
@@ -60,6 +62,14 @@ export function NotifyCard() {
   const bodyErr = useIssueTexts(err(`templates.${event}.body`));
 
   if (!config || !cur) return null;
+  // Without a channel there is nothing to set yet.
+  if (config.channels.length === 0 && !dirty) {
+    return (
+      <SectionCard title={t("notify.title")} description={t("notify.desc")}>
+        <p className="text-sm text-kumo-subtle">{t("notify.addFirst")}</p>
+      </SectionCard>
+    );
+  }
   // Template issues count as shown only for the template on screen.
   const shownTpl = new RegExp(`^templates\\.${event}\\.(title|body)$`);
   const others = issues.filter((i) => {
@@ -68,6 +78,7 @@ export function NotifyCard() {
     return !(NOTIFY_FIELDS.test(rest) || shownTpl.test(rest));
   });
   const tplIssues = (ev: NotifyEvent) => issues.some((i) => i.path.startsWith(`notify.templates.${ev}.`));
+  const reworded = NOTIFY_EVENTS.filter((ev) => cur.templates[ev].title || cur.templates[ev].body);
   // What fewer default channels change: notify steps left with none block
   // the save; everything else that reaches fewer channels is confirmed first.
   const changes = draft ? receiverChanges(config, { ...config, notify: cur }) : [];
@@ -116,21 +127,17 @@ export function NotifyCard() {
       {/* Nothing can change while a save is on its way, so the reply never drops new input. */}
       <fieldset disabled={saving} className="m-0 grid min-w-0 gap-4 border-0 p-0">
       <Field label={t("notify.channels")} errors={chErr} description={t("notify.channelsDesc")}>
-        {config.channels.length === 0 ? (
-          <span className="text-sm text-kumo-subtle">{t("notify.noChannels")}</span>
-        ) : (
-          <div className="flex flex-wrap gap-x-5 gap-y-2">
-            {config.channels.map((ch) => (
-              <Checkbox
-                key={ch.$key}
-                className={CHECKBOX_RING}
-                label={<span data-raw-value="true">{ch.name || ch.id}</span>}
-                checked={cur.channels.includes(ch.id)}
-                onCheckedChange={(on) => toggleChannel(ch.id, on === true)}
-              />
-            ))}
-          </div>
-        )}
+        <div className="flex flex-wrap gap-x-5 gap-y-2">
+          {config.channels.map((ch) => (
+            <Checkbox
+              key={ch.$key}
+              className={CHECKBOX_RING}
+              label={<span data-raw-value="true">{ch.name || ch.id}</span>}
+              checked={cur.channels.includes(ch.id)}
+              onCheckedChange={(on) => toggleChannel(ch.id, on === true)}
+            />
+          ))}
+        </div>
       </Field>
       {cur.channels.length === 0 && <Banner variant="secondary" size="sm" title={t("notify.off")} />}
       {blocking.length > 0 && (
@@ -188,12 +195,33 @@ export function NotifyCard() {
         />
       </div>
 
-      <div className="grid gap-3">
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <div className="grid min-w-0 gap-0.5">
-            <span className="text-sm font-medium text-kumo-strong">{t("notify.templates")}</span>
-            <span className="text-xs text-kumo-subtle">{t("notify.templatesDesc")}</span>
-          </div>
+      <Advanced
+        title={t("notify.templates")}
+        summary={
+          reworded.length > 0
+            ? t("notify.templatesCustom", { names: reworded.map((ev) => t(`notify.event.${ev}`)).join(" · ") })
+            : t("notify.templatesDesc")
+        }
+        forceOpen={NOTIFY_EVENTS.some(tplIssues)}
+      >
+        <div className="flex min-w-0 flex-wrap items-center justify-between gap-2">
+          <Tabs
+            variant="segmented"
+            tabs={NOTIFY_EVENTS.map((ev) => ({
+              value: ev,
+              label: tplIssues(ev) ? (
+                <span className="inline-flex items-center gap-1.5">
+                  {t(`notify.event.${ev}`)}
+                  <span aria-hidden className="size-1.5 rounded-full bg-kumo-danger" />
+                  <span className="sr-only">{t("notify.tplHasIssue")}</span>
+                </span>
+              ) : (
+                t(`notify.event.${ev}`)
+              ),
+            }))}
+            value={event}
+            onValueChange={(v) => setEvent(v as NotifyEvent)}
+          />
           <Button
             size="sm"
             variant="secondary"
@@ -203,23 +231,8 @@ export function NotifyCard() {
             {t("notify.restore")}
           </Button>
         </div>
-        <Tabs
-          variant="segmented"
-          tabs={NOTIFY_EVENTS.map((ev) => ({
-            value: ev,
-            label: tplIssues(ev) ? (
-              <span className="inline-flex items-center gap-1.5">
-                {t(`notify.event.${ev}`)}
-                <span aria-hidden className="size-1.5 rounded-full bg-kumo-danger" />
-                <span className="sr-only">{t("notify.tplHasIssue")}</span>
-              </span>
-            ) : (
-              t(`notify.event.${ev}`)
-            ),
-          }))}
-          value={event}
-          onValueChange={(v) => setEvent(v as NotifyEvent)}
-        />
+        {/* The other events say when they are sent next to their switches. */}
+        {event === "success" && <p className="text-xs text-kumo-subtle">{t("notify.event.successDesc")}</p>}
         <TextField
           label={t("notify.tplTitle")}
           value={tpl.title}
@@ -241,7 +254,7 @@ export function NotifyCard() {
           <span>{t("notify.tplEmptyLine")}</span>
           <span>{t("notify.tplWebhook")}</span>
         </div>
-      </div>
+      </Advanced>
       </fieldset>
 
       <div className="flex flex-wrap items-center justify-between gap-3">
@@ -319,8 +332,8 @@ export function NotifyCard() {
   );
 }
 
-/** Rules whose notify steps or system alerts reach fewer channels, and what is left. */
-export function ReceiverList({ changes }: { changes: ReceiverChange[] }) {
+/** Rules whose notify steps or problem alerts reach fewer channels, and what is left. */
+function ReceiverList({ changes }: { changes: ReceiverChange[] }) {
   const { config, t } = useApp();
   return (
     <ul className="grid max-h-48 gap-0.5 overflow-y-auto text-xs">
