@@ -12,15 +12,15 @@ All notable changes are listed here. Versions follow [Semantic Versioning](https
   router, and returns no MAC addresses.
 - "Add rule" opens a wizard that asks what you want to reach from the
   internet: qBittorrent, Download Station, Plex, or another device or
-  service. Importing from Lucky and an empty rule are there too.
+  service. Importing from Lucky and a blank rule are there too.
 - While there are no rules, the overview guides you through checking the
   network, adding the first rule and enabling the plugin.
 - The network test ends with a conclusion: whether your network allows
   this, for TCP and UDP separately. It says nothing about reaching a device
   from the internet; try that from a phone on mobile data.
 - The overview says in one line whether everything is fine. If not, it lists
-  what needs attention, each with its next step and a button to the place
-  that fixes it.
+  what needs attention and what to do about it, with a button to the page or
+  rule where you can.
 
 ### Changed
 
