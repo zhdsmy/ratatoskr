@@ -323,7 +323,7 @@ browserTest("a renamed connection shows its check after saving", async (t) => {
   await editing().getByLabel("名称", { exact: true }).fill("群晖下载");
   await editing().getByRole("button", { name: "检查连接", exact: true }).last().click();
   await page.getByRole("button", { name: "保存并检查", exact: true }).click();
-  await page.getByRole("listitem").filter({ hasText: "群晖下载" }).first().getByText("证书不受信任", { exact: false }).first().waitFor();
+  await page.getByRole("listitem").filter({ hasText: "群晖下载" }).first().getByText("核对下面的公钥指纹", { exact: false }).waitFor();
 });
 
 browserTest("a renamed channel shows its test after saving; the confirmation sits above the toasts", async (t) => {
@@ -451,18 +451,18 @@ browserTest("checking a connection marks the guide steps and trusts a key", asyn
   const ds = page.getByRole("listitem").filter({ hasText: "Download Station" }).first();
   await ds.getByText("已暂停", { exact: true }).waitFor();
   await ds.getByRole("button", { name: "检查连接", exact: true }).click();
-  await ds.getByText("证书不受信任", { exact: false }).waitFor();
+  await ds.getByText("核对下面的公钥指纹", { exact: false }).waitFor();
   await ds.getByText("未通过", { exact: true }).first().waitFor();
-  await ds.getByText("NAS 完整管理员", { exact: false }).waitFor();
-  await ds.getByRole("button", { name: "信任此公钥", exact: true }).click();
-  await ds.getByText("公钥与保存的指纹一致", { exact: false }).waitFor();
+  await ds.getByText("能做什么：管理整台 NAS", { exact: false }).waitFor();
+  await ds.getByRole("button", { name: "信任这台 NAS", exact: true }).click();
+  await ds.getByText("是信任过的那台 NAS", { exact: false }).waitFor();
   const saved = JSON.parse(requests.find((b) => b.includes('"config"')) ?? "{}");
   assert.match(saved.config.apps.find((a) => a.id === "ds").fingerprint, /^[0-9a-f]{64}$/);
   assert.doesNotMatch(requests.join("\n"), /preview-ds-pass/);
 
   const plex = page.getByRole("listitem").filter({ hasText: "http://192.168.77.20:32400" }).first();
   await plex.getByRole("button", { name: "检查连接", exact: true }).click();
-  await plex.getByText("未授权（HTTP 401）", { exact: false }).waitFor();
+  await plex.getByText("没有登录权限（HTTP 401）", { exact: false }).waitFor();
   await plex.getByText("192.168.77.1/255.255.255.255", { exact: false }).waitFor();
 });
 

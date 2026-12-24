@@ -86,10 +86,10 @@ export function checkText(lang: "zh-CN" | "en", item: AppCheckItem): string {
   return text;
 }
 
-/** `apps.perm.<type>.<part>`, or its variant for one sign-in method. */
+/** The note for one sign-in method, else for the app, else for every app. */
 export function permKey(type: AppType, auth: AppAuth, part: "can" | "who" | "revoke") {
-  const own = `apps.perm.${type}.${auth}.${part}`;
-  return (hasKey(own) ? own : `apps.perm.${type}.${part}`) as `apps.perm.${AppType}.${typeof part}`;
+  const own = [`apps.perm.${type}.${auth}.${part}`, `apps.perm.${type}.${part}`].find(hasKey);
+  return (own ?? `apps.perm.${part}`) as "apps.perm.who";
 }
 
 export function PermissionNote({ type, auth }: { type: AppType; auth: AppAuth }) {
@@ -141,7 +141,8 @@ export function AppGuide({
   const steps: GuideStep[] = stepKeys(app, method).map(({ key, checks }) => {
     const mine = items.filter((i) => checks.includes(i.key));
     for (const i of mine) claimed.add(i.key);
-    const s = step(`apps.guide.${app.type}.${key}`, key, mine);
+    // The last step is the plugin's own, the same for every app.
+    const s = step(key === "port" ? "apps.guide.port" : `apps.guide.${app.type}.${key}`, key, mine);
     if (key !== "link" || !onLink) return s;
     const panel = <LinkPanel link={link} linked={linked} onLink={onLink} />;
     return { ...s, detail: s.detail ? <div className="grid gap-2">{panel}{s.detail}</div> : panel };

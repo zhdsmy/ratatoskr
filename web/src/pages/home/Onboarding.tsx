@@ -53,7 +53,7 @@ export function Onboarding({
           {
             key: "enable",
             title: t("onboard.enable"),
-            body: t(enabled ? "onboard.enabledDesc" : "onboard.enableDesc"),
+            body: t(enabled ? "onboard.enabledDesc" : "wizard.off"),
             badge: { variant: enabled ? "success" : "secondary", label: t(enabled ? "common.enabled" : "onboard.off") },
           },
         ]}

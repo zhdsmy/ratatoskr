@@ -3,7 +3,8 @@
 import { useEffect, useMemo, useState } from "react";
 import { Banner } from "@cloudflare/kumo/components/banner";
 import { Button } from "@cloudflare/kumo/components/button";
-import { useApp } from "../../app/context";
+import { useApp, type AppContextValue } from "../../app/context";
+import { Advanced } from "../../components/Advanced";
 import { ConfirmDialog } from "../../components/ConfirmDialog";
 import { IssueList, NumberField, SecretField, SelectField, TextField, useErrorFocus, useIssueTexts } from "../../components/Fields";
 import {
@@ -27,7 +28,7 @@ import { AppGuide, PermissionNote, type CheckState, type LinkState } from "./App
 
 const APP_FIELDS = /^(id|name|url|api_key|username|password|token|tls_name|fingerprint|interval)$/;
 
-const URL_PLACEHOLDER: Record<App["type"], string> = {
+const URL_EXAMPLE: Record<App["type"], string> = {
   qbittorrent: "http://192.168.77.10:8080",
   plex: "http://192.168.77.10:32400",
   downloadstation: "https://192.168.77.10:5001",
@@ -41,6 +42,10 @@ function renameApp(config: Config, from: string, to: string): Config["rules"] {
     steps: r.steps.map((a) => (a.type === "app" && a.app === from ? { ...a, app: to } : a)),
   }));
 }
+
+/** How often the app's port is compared with the public one. */
+export const intervalText = (secs: number, t: AppContextValue["t"]) =>
+  secs > 0 ? t("apps.every", { n: Math.max(1, Math.round(secs / 60)) }) : t("apps.reconcileOff");
 
 export function AppEditor({
   initial,
@@ -189,8 +194,6 @@ export function AppEditor({
     );
   }
 
-  const plain = /^http:\/\//i.test(draft.url.trim());
-
   return (
     <div ref={box} className="grid gap-4 border-t border-kumo-line pt-4">
       <fieldset disabled={saving} className="m-0 grid min-w-0 gap-4 border-0 p-0">
@@ -205,36 +208,14 @@ export function AppEditor({
           }
         />
         <TextField
-          label={t("conn.id")}
-          value={draft.id}
-          errors={e.id}
-          mono
-          description={isNew ? t("field.idDesc") : t("conn.idChangeDesc")}
-          onChange={(id) => {
-            setIdTouched(true);
-            set({ id });
-          }}
-        />
-        <TextField
           label={t("conn.url")}
           value={draft.url}
           errors={e.url}
           mono
           inputMode="url"
-          placeholder={URL_PLACEHOLDER[draft.type]}
-          description={t("conn.urlDesc")}
+          description={t("conn.urlDesc", { example: URL_EXAMPLE[draft.type] })}
           onChange={(url) => set({ url: url.trim() })}
         />
-        <NumberField
-          label={t("conn.interval")}
-          min={0}
-          max={86400}
-          value={draft.interval}
-          errors={e.interval}
-          description={t("conn.intervalDesc", { n: defaultInterval })}
-          onChange={(interval) => set({ interval })}
-        />
-
         {draft.type !== "downloadstation" && (
           <SelectField<AppAuth>
             label={t("conn.auth")}
@@ -262,40 +243,65 @@ export function AppEditor({
           secretField(refs[refs.length - 1], t("conn.password"), e.password)}
         {draft.type === "plex" && auth === "token" &&
           secretField(refs[0], t("conn.plex.token"), e.token, t("conn.plex.tokenDesc"))}
-        {draft.type === "downloadstation" && (
-          <>
-            <TextField
-              label={t("conn.ds.tlsName")}
-              value={draft.tls_name}
-              errors={e.tls_name}
-              mono
-              placeholder="nas.example.com"
-              description={t("conn.ds.tlsNameDesc")}
-              onChange={(tls_name) => set({ tls_name: tls_name.trim() })}
-            />
-            <TextField
-              label={t("conn.ds.fingerprint")}
-              value={draft.fingerprint}
-              errors={e.fingerprint}
-              mono
-              placeholder={t("common.optionalHint")}
-              description={t("conn.ds.fingerprintDesc")}
-              onChange={(fingerprint) => set({ fingerprint: fingerprint.trim().toLowerCase() })}
-            />
-          </>
-        )}
       </div>
 
       {draft.type === "qbittorrent" && auth === "whitelist" && (
-        <Banner variant="alert" title={t("conn.qb.whitelistTitle")} description={t("conn.qb.whitelistDesc")} />
+        <Banner variant="alert" size="sm" title={t("conn.qb.whitelist")} />
       )}
-      {draft.type === "downloadstation" && plain && (
+      {draft.type === "downloadstation" && /^http:\/\//i.test(draft.url.trim()) && (
         <Banner variant="alert" size="sm" title={t("conn.ds.plainHttp")} />
       )}
-      {draft.type === "downloadstation" && !plain && !draft.tls_name && !draft.fingerprint && (
-        <p className="text-xs text-kumo-subtle">{t("conn.ds.tlsEither")}</p>
-      )}
 
+      <Advanced
+        title={t("conn.more")}
+        summary={`${t("conn.id")} ${draft.id} · ${intervalText(draft.interval, t)}`}
+        forceOpen={[e.id, e.interval, e.tls_name, e.fingerprint].some((x) => x.length > 0) || Number.isNaN(draft.interval)}
+      >
+        <div className="grid gap-4 @md:grid-cols-2">
+          <TextField
+            label={t("conn.id")}
+            value={draft.id}
+            errors={e.id}
+            mono
+            description={isNew ? t("field.idDesc") : t("conn.idChangeDesc")}
+            onChange={(id) => {
+              setIdTouched(true);
+              set({ id });
+            }}
+          />
+          <NumberField
+            label={t("conn.interval")}
+            min={0}
+            max={86400}
+            value={draft.interval}
+            errors={e.interval}
+            description={t("conn.intervalDesc", { n: defaultInterval })}
+            onChange={(interval) => set({ interval })}
+          />
+          {draft.type === "downloadstation" && (
+            <>
+              <TextField
+                label={t("conn.ds.tlsName")}
+                value={draft.tls_name}
+                errors={e.tls_name}
+                mono
+                placeholder="nas.example.com"
+                description={t("conn.ds.tlsNameDesc")}
+                onChange={(tls_name) => set({ tls_name: tls_name.trim() })}
+              />
+              <TextField
+                label={t("conn.ds.fingerprint")}
+                value={draft.fingerprint}
+                errors={e.fingerprint}
+                mono
+                placeholder={t("common.optionalHint")}
+                description={t("conn.ds.fingerprintDesc")}
+                onChange={(fingerprint) => set({ fingerprint: fingerprint.trim().toLowerCase() })}
+              />
+            </>
+          )}
+        </div>
+      </Advanced>
       </fieldset>
 
       <PermissionNote type={draft.type} auth={auth} />
@@ -370,7 +376,7 @@ export function AppEditor({
           if (!o) setPending(null);
         }}
         title={t(pending?.then === onLink ? "apps.saveFirstLink" : "apps.saveFirst")}
-        description={t(pending?.then === onLink ? "apps.saveFirstLinkDesc" : "apps.saveFirstDesc")}
+        description={t("apps.saveFirstDesc")}
         confirmLabel={t(pending?.then === onLink ? "apps.saveAndLink" : "apps.saveAndCheck")}
         onConfirm={async () => {
           const then = pending?.then;

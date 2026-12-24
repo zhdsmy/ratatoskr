@@ -9,9 +9,9 @@ import { Tabs } from "@cloudflare/kumo/components/tabs";
 import { useApp } from "../../app/context";
 import { CHECKBOX_RING } from "../../components/checkbox";
 import { Field, TextAreaField, TextField } from "../../components/Fields";
-import { SectionCard } from "../../components/SectionCard";
 import { RpcError } from "../../core/rpc";
 import type { LuckyImportReply } from "../../core/types";
+import { Screen } from "./AddScreen";
 
 export function LuckyImport({ onClose }: { onClose: () => void }) {
   const { call, reload, notify, t, tError } = useApp();
@@ -51,15 +51,7 @@ export function LuckyImport({ onClose }: { onClose: () => void }) {
 
   const ready = source === "api" ? url.trim() !== "" && token !== "" : json.trim() !== "";
   return (
-    <SectionCard
-      title={t("lucky.title")}
-      description={t("lucky.desc")}
-      action={
-        <Button size="sm" variant="secondary" onClick={onClose}>
-          {t("common.close")}
-        </Button>
-      }
-    >
+    <Screen title={t("lucky.open")} description={t("lucky.desc")} cancelLabel={t("common.close")} onCancel={onClose}>
       <Tabs
         variant="segmented"
         tabs={[
@@ -157,7 +149,7 @@ export function LuckyImport({ onClose }: { onClose: () => void }) {
             </div>
           )}
           <div className="grid gap-1">
-            <span className="font-medium text-kumo-strong">{t("lucky.importedTitle", { n: result.imported.length })}</span>
+            <span className="font-medium text-kumo-strong">{t("lucky.imported", { n: result.imported.length })}</span>
             {result.imported.length > 0 ? (
               <span data-raw-value="true" className="font-mono text-xs text-kumo-default">
                 {result.imported.join(" · ")}
@@ -187,7 +179,7 @@ export function LuckyImport({ onClose }: { onClose: () => void }) {
           {t("lucky.run")}
         </Button>
       </div>
-    </SectionCard>
+    </Screen>
   );
 }
 

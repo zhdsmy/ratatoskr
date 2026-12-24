@@ -1,5 +1,6 @@
 // The Apps tab (PLAN §4.6): connections to qBittorrent, Plex and Download
-// Station, with a setup guide, a read-only check and "create rule".
+// Station, with a setup guide, a read-only check, and "create rule" while no
+// enabled rule uses them.
 import { useState } from "react";
 import { Badge } from "@cloudflare/kumo/components/badge";
 import { Banner } from "@cloudflare/kumo/components/banner";
@@ -14,7 +15,7 @@ import { appAuth, appRefs, ruleFromApp } from "../core/config";
 import { formatTime } from "../core/format";
 import { translateOr } from "../i18n";
 import { APP_TYPES, type App, type AppType, type Issue } from "../core/types";
-import { AppEditor } from "./apps/AppEditor";
+import { AppEditor, intervalText } from "./apps/AppEditor";
 import { AppGuide, PermissionNote, permKey } from "./apps/AppGuide";
 import { useConnections } from "./apps/useConnections";
 
@@ -27,7 +28,7 @@ export function AppsPage() {
   // Open cards by connection ID.
   const [modes, setModes] = useState<Record<string, Mode>>({});
   // A check or a link shows its result in the guide.
-  const { draft, runCheck, runLink, bind } = useConnections((id) => setModes((m) => (m[id] ? m : { ...m, [id]: "guide" })));
+  const { draft, usedBy, runCheck, runLink, bind } = useConnections((id) => setModes((m) => (m[id] ? m : { ...m, [id]: "guide" })));
   const [deleteTarget, setDeleteTarget] = useState<{ app: App; anchor: HTMLElement; issues?: Issue[] } | null>(null);
   const [deleting, setDeleting] = useState(false);
 
@@ -118,13 +119,8 @@ export function AppsPage() {
                         )}
                       </span>
                       <span className="flex flex-wrap gap-x-3 gap-y-0.5 text-xs text-kumo-subtle">
-                        <span data-raw-value="true" className="font-mono">{app.id}</span>
                         <span data-raw-value="true" className="min-w-0 font-mono break-all">{app.url}</span>
-                        <span>
-                          {app.interval > 0
-                            ? t("apps.every", { n: Math.max(1, Math.round(app.interval / 60)) })
-                            : t("apps.reconcileOff")}
-                        </span>
+                        <span>{intervalText(app.interval, t)}</span>
                         <span className="min-w-0 break-words">
                           {used.length > 0
                             ? t("apps.usedBy", { name: [...new Set(used.map((r) => r.ruleName))].join(", ") })
@@ -155,9 +151,11 @@ export function AppsPage() {
                       >
                         {t("apps.check")}
                       </Button>
-                      <Button size="sm" variant="secondary" onClick={() => openNewRule(ruleFromApp(config, app))}>
-                        {t("apps.createRule")}
-                      </Button>
+                      {!usedBy(app.id) && (
+                        <Button size="sm" variant="secondary" onClick={() => openNewRule(ruleFromApp(config, app))}>
+                          {t("apps.createRule")}
+                        </Button>
+                      )}
                       <Button
                         size="sm"
                         variant="secondary"
@@ -180,7 +178,16 @@ export function AppsPage() {
                     />
                   )}
                   {live && !live.paused && live.error && (
-                    <Banner variant="error" size="sm" description={<span data-raw-value="true">{live.error}</span>} />
+                    <Banner
+                      variant="error"
+                      size="sm"
+                      description={
+                        <span className="grid gap-0.5">
+                          <span data-raw-value="true">{live.error}</span>
+                          <span>{t("apps.syncBadDesc")}</span>
+                        </span>
+                      }
+                    />
                   )}
                   {mode === "edit" && (
                     <AppEditor

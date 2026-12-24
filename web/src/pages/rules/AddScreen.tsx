@@ -12,11 +12,13 @@ import type { Issue, Rule } from "../../core/types";
 export function Screen({
   title,
   description,
+  cancelLabel,
   onCancel,
   children,
 }: {
   title: string;
   description?: string;
+  cancelLabel?: string;
   onCancel: () => void;
   children: ReactNode;
 }) {
@@ -29,7 +31,7 @@ export function Screen({
       description={description}
       action={
         <Button size="sm" variant="secondary" onClick={onCancel}>
-          {t("common.cancel")}
+          {cancelLabel ?? t("common.cancel")}
         </Button>
       }
     >
@@ -77,14 +79,16 @@ export function useCreateRule(onClose: (created?: string) => void) {
   return { box, saving, create, refused, issuesOf: (field: string) => fieldIssues(map, field) };
 }
 
-/** The last row: Back, the actions, and above them what the save refused. `fields` show their own issues. */
+/** The last row: Back, `children`, Create rule, and above them what the save refused. `fields` show their own issues. */
 export function Actions({
-  form: { refused, saving },
+  form: { refused, saving, create },
+  rule,
   fields,
   onBack,
   children,
 }: {
   form: ReturnType<typeof useCreateRule>;
+  rule: Rule;
   fields: string[];
   onBack: () => void;
   children: ReactNode;
@@ -102,7 +106,12 @@ export function Actions({
         <Button variant="secondary" disabled={saving} onClick={onBack}>
           {t("wizard.back")}
         </Button>
-        <span className="flex flex-wrap items-center gap-2">{children}</span>
+        <span className="flex flex-wrap items-center gap-2">
+          {children}
+          <Button variant="primary" loading={saving} disabled={saving} onClick={() => void create(rule)}>
+            {t("apps.createRule")}
+          </Button>
+        </span>
       </div>
     </div>
   );

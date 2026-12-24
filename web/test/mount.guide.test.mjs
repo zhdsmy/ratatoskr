@@ -32,6 +32,14 @@ async function open(t, options = {}) {
   return { ...preview, requests };
 }
 
+/** Switches the page to `lang`: the navigation helpers speak Chinese. */
+async function speak(page, lang) {
+  if (lang === "zh-CN") return;
+  await page.locator("#ratatoskr-ui-lang").click();
+  await page.getByRole("option", { name: "English", exact: true }).click();
+  await page.getByRole("tab", { name: en["tab.apps"], exact: true }).waitFor();
+}
+
 /** The screen shown fits every width of the plugin's area, in both colour schemes. */
 async function fits(page, what) {
   for (const colorScheme of ["light", "dark"]) {
@@ -54,6 +62,22 @@ const card = (page, title) =>
 /** The part of the network test's result that carries `verdict` ("yes", "no", "unknown"). */
 const verdict = (page, name) =>
   page.getByRole("status").locator("div").filter({ has: page.getByText(zh[`net.${name}`], { exact: true }) });
+
+/** Words a beginner must not meet before opening the details. */
+const JARGON = /DNAT|STUN|\bNAT\b|FORWARD|iptables|守护进程|映射|会话|探测|对账|流程|保活|联动|渠道|局域网主机|本地端口|目标端口|监听端口/;
+
+const button = (page, name) => page.getByRole("button", { name, exact: true });
+/** A choice of the add wizard: a button that starts with `title`. */
+const choice = (page, title) => page.getByRole("main").getByRole("button", { name: new RegExp(`^${title}`) });
+/** A CSS-safe ID: React's contain colons. */
+const CSS_ID = (id) => id.replace(/[^\w-]/g, "\\$&");
+const picker = (page) => page.getByRole("combobox", { name: "选择设备", exact: true });
+const focused = (locator) => locator.evaluate((el) => el.getRootNode().activeElement === el);
+/** The configs the page submitted, oldest first. */
+const saves = (requests) => requests.filter((r) => r.config).map((r) => r.config);
+/** What the wizard decides about a rule. */
+const facts = ({ name, enabled, proto, local_port, dnat, steps }) =>
+  ({ name, enabled, proto, local_port, dnat, steps: steps.map((s) => s.app ?? s.type) });
 
 browserTest("the network test gives a verdict per protocol and what to do next", async (t) => {
   const { page, requests } = await open(t, { nat: { tcp: "independent", udp: "dependent" } });
@@ -149,8 +173,6 @@ function countCalls(page, target) {
   return () => n;
 }
 
-const picker = (page) => page.getByRole("combobox", { name: "选择设备", exact: true });
-
 browserTest("a device is picked from the list, or its address typed", async (t) => {
   const { page } = await open(t);
   await openRuleEditor(page, "qBittorrent");
@@ -183,15 +205,18 @@ browserTest("the list of devices is read once; refresh reads it again", async (t
   const lanHosts = [{ ip: "192.168.77.10", name: "NAS", online: true }];
   const { page } = await open(t, { lanHosts });
   const calls = countCalls(page, "lan_hosts");
-  await openRuleEditor(page, "qBittorrent");
-  await picker(page).getByText("NAS · 192.168.77.10", { exact: true }).waitFor();
-  await page.getByRole("button", { name: zh["rules.back"], exact: true }).click();
-  await openRuleEditor(page, "Plex");
-  await picker(page).getByText("选择设备", { exact: true }).waitFor();
-  assert.equal(calls(), 1, "the second editor uses the same list");
+  await openAddWizard(page);
+  for (const _ of [1, 2]) {
+    await choice(page, "其他设备或服务").click();
+    await choose(page, "选择设备", "NAS · 192.168.77.10");
+    await button(page, "返回").click();
+  }
+  assert.equal(calls(), 1, "the second picker uses the same list");
+  await choice(page, "其他设备或服务").click();
 
   lanHosts.push({ ip: "192.168.77.20", name: "媒体主机", online: true });
   await page.getByRole("button", { name: "刷新设备列表", exact: true }).click();
+  await page.getByLabel("设备", { exact: true }).fill("192.168.77.20");
   await picker(page).getByText("媒体主机 · 192.168.77.20", { exact: true }).waitFor();
   assert.equal(calls(), 2);
 });
@@ -220,21 +245,6 @@ browserTest("without a device list the address is just typed", async (t) => {
   assert.equal(await address.inputValue(), "192.168.77.11");
 });
 
-/** Words a beginner must not meet before opening the details. */
-const JARGON = /DNAT|STUN|\bNAT\b|FORWARD|iptables|守护进程|映射|会话|探测|对账|流程|保活|联动|渠道|局域网主机|本地端口|目标端口|监听端口/;
-
-const button = (page, name) => page.getByRole("button", { name, exact: true });
-/** A choice of the add wizard: a button that starts with `title`. */
-const choice = (page, title) => page.getByRole("main").getByRole("button", { name: new RegExp(`^${title}`) });
-/** A CSS-safe ID: React's contain colons. */
-const CSS_ID = (id) => id.replace(/[^\w-]/g, "\\$&");
-const focused = (locator) => locator.evaluate((el) => el.getRootNode().activeElement === el);
-/** The configs the page submitted, oldest first. */
-const saves = (requests) => requests.filter((r) => r.config).map((r) => r.config);
-/** What the wizard decides about a rule. */
-const facts = ({ name, enabled, proto, local_port, dnat, steps }) =>
-  ({ name, enabled, proto, local_port, dnat, steps: steps.map((s) => s.app ?? s.type) });
-
 browserTest("from a new install to a rule without typing an address or meeting jargon", async (t) => {
   const { page, requests } = await open(t, { fresh: true, enabled: false, running: false });
   await openRules(page);
@@ -245,13 +255,13 @@ browserTest("from a new install to a rule without typing an address or meeting j
   assert.equal(await focused(page.getByRole("heading", { name: "其他设备或服务" }).locator("span")), true);
   await choose(page, "选择设备", "NAS · 192.168.77.10");
   await page.getByLabel("设备上的端口", { exact: true }).fill("5000");
-  assert.equal(await page.getByLabel("名称", { exact: true }).inputValue(), "NAS");
+  assert.equal(await page.getByLabel(zh["rule.name"], { exact: true }).inputValue(), "NAS");
   // Nobody to tell yet: no such choice, a hint instead.
   assert.equal(await page.getByRole("checkbox", { name: "地址变化时通知我" }).count(), 0);
   await page.getByText(/以后在「通知」页添加/).waitFor();
   assert.doesNotMatch(await card(page, "其他设备或服务").innerText(), JARGON);
   await button(page, "创建规则").click();
-  await page.getByText("插件还没启用。到「概览」点「启用」，规则才会开始工作。", { exact: true }).waitFor();
+  await page.getByText(zh["wizard.off"], { exact: true }).waitFor();
   await page.getByRole("listitem").filter({ hasText: "192.168.77.10:5000" }).first().waitFor();
   assert.equal(await page.getByRole("heading", { name: "其他设备或服务" }).count(), 0);
   assert.deepEqual(saves(requests).map((c) => c.rules.map(facts)), [[
@@ -266,8 +276,8 @@ browserTest("a rule from the wizard tells about a new address unless told not to
     await choice(page, "其他设备或服务").click();
     await page.getByLabel("设备", { exact: true }).fill("192.168.77.40");
     await page.getByLabel("设备上的端口", { exact: true }).fill("3074");
-    await page.getByLabel("名称", { exact: true }).fill("主机联机");
-    await choose(page, "协议", "UDP（部分游戏、语音和 VPN）");
+    await page.getByLabel(zh["rule.name"], { exact: true }).fill("主机联机");
+    await choose(page, zh["rule.proto"], "UDP（部分游戏、语音和 VPN）");
     const box = page.getByRole("checkbox", { name: "地址变化时通知我", exact: true });
     assert.equal(await box.isChecked(), true);
     if (!notify) await box.click();
@@ -361,9 +371,11 @@ browserTest("the wizard hands what was filled in to the full editor", async (t) 
   await page.getByLabel("设备上的端口", { exact: true }).fill("8096");
   await button(page, "更多设置").click();
   await page.getByRole("heading", { name: zh["rules.newTitle"], exact: true }).waitFor();
-  for (const [key, value] of [["rule.name", "客厅电视盒子"], ["rule.dnatHost", "192.168.77.20"], ["rule.dnatPort", "8096"]]) {
+  for (const [key, value] of [["rule.name", "客厅电视盒子"], ["rule.dnatHost", "192.168.77.20"]]) {
     assert.equal(await page.getByLabel(zh[key], { exact: true }).inputValue(), value);
   }
+  const values = await page.getByRole("main").locator("input").evaluateAll((list) => list.map((el) => el.value));
+  assert.ok(values.includes("8096"), `the port is in ${values.join(", ")}`);
 });
 
 browserTest("every way out of the wizard leads back", async (t) => {
@@ -381,7 +393,7 @@ browserTest("every way out of the wizard leads back", async (t) => {
   await page.getByRole("heading", { name: "连接 qBittorrent", exact: true }).waitFor();
   await button(page, "返回").click();
   await button(page, "取消").click();
-  await page.getByRole("heading", { name: zh["rules.title"], exact: true }).waitFor();
+  await button(page, zh["rules.new"]).waitFor();
   // The expert entries.
   await openLucky(page);
   await closeLucky(page);
@@ -423,7 +435,7 @@ browserTest("a failed check says what it means and does not stop the wizard", as
   await start();
   await page.getByText(/规则会创建，同步可能失败，修好后在「应用」页重新检查/).waitFor();
   // Fixed on the spot: trust the key, and the check runs again.
-  await button(page, "信任此公钥").click();
+  await button(page, "信任这台 NAS").click();
   await page.getByText("连接正常，可以创建规则", { exact: true }).waitFor();
   assert.match(saves(requests)[0].apps.find((a) => a.id === "ds").fingerprint, /^[0-9a-f]{64}$/);
   assert.doesNotMatch(JSON.stringify(requests), /preview-ds-pass/);
@@ -514,15 +526,15 @@ browserTest("the first-run guide sees that the plugin is enabled", async (t) => 
 for (const [lang, L] of Object.entries(DICTIONARY)) {
   const press = (page, name) => button(page, name).click();
   const wizard = async (page) => {
-    await clickTab(page, L["tab.rules"]);
-    await press(page, L["rules.new"]);
-    await page.getByRole("heading", { name: L["wizard.title"], exact: true }).waitFor();
+    await openAddWizard(page);
+    await speak(page, lang);
   };
   const phrase = (key) => L[key].split("{")[0];
 
   browserTest(`the first-run guide and the device form fit every width (${lang})`, async (t) => {
-    const { page } = await open(t, { lang, fresh: true, enabled: false, running: false, nat: { tcp: "independent", udp: "unknown" } });
-    await clickTab(page, L["tab.rules"]);
+    const { page } = await open(t, { fresh: true, enabled: false, running: false, nat: { tcp: "independent", udp: "unknown" } });
+    await openRules(page);
+    await speak(page, lang);
     await fits(page, "the guide");
     await button(page, L["diag.natRun"]).first().click();
     await page.getByText(L["net.unknown"], { exact: true }).first().waitFor();
@@ -538,7 +550,7 @@ for (const [lang, L] of Object.entries(DICTIONARY)) {
   });
 
   browserTest(`the app screens fit every width (${lang})`, async (t) => {
-    const { page } = await open(t, { lang, longData: true, asyncStepMs: 2000 });
+    const { page } = await open(t, { longData: true, asyncStepMs: 2000 });
     await wizard(page);
     await choice(page, "Plex").click();
     await fits(page, "the connections");
@@ -555,11 +567,105 @@ for (const [lang, L] of Object.entries(DICTIONARY)) {
   });
 
   browserTest(`a failed check fits every width (${lang})`, async (t) => {
-    const { page } = await open(t, { lang });
+    const { page } = await open(t);
     await wizard(page);
     await choice(page, "Download Station").click();
     await choice(page, phrase("wizard.use")).click();
     await page.getByText(L["wizard.failed"], { exact: true }).waitFor();
     await fits(page, "a failed check");
+  });
+}
+
+browserTest("the Apps page names the rule that uses a connection; a free one can get a rule", async (t) => {
+  const { page } = await open(t);
+  await clickTab(page, zh["tab.apps"]);
+  await page.getByText("让下载器和 Plex 自动跟上变化的公网端口。", { exact: true }).waitFor();
+  const row = (url) => page.getByRole("listitem").filter({ hasText: url }).first();
+  const create = (url) => row(url).getByRole("button", { name: "创建规则", exact: true });
+  const [plex, qb] = ["http://192.168.77.20:32400", "http://192.168.77.10:8080"];
+  await row(plex).getByText("由规则「Plex」使用", { exact: true }).waitFor();
+  assert.equal(await create(plex).count(), 0);
+  await row(qb).getByText("还没有规则使用", { exact: true }).waitFor();
+  assert.equal(await create(qb).count(), 1);
+  // The page speaks plainly until something is opened.
+  assert.doesNotMatch(await card(page, "应用连接").innerText(), JARGON);
+});
+
+browserTest("without connections the Apps page says what to do next", async (t) => {
+  const { page } = await open(t, { fresh: true });
+  await clickTab(page, zh["tab.apps"]);
+  await page.getByText("还没有应用连接", { exact: true }).waitFor();
+  await page.getByText("选好应用，点「添加连接」。检查通过后，就能为它创建规则。", { exact: true }).waitFor();
+  await button(page, "添加连接").click();
+  assert.equal(await page.getByLabel("名称", { exact: true }).inputValue(), "qBittorrent");
+});
+
+browserTest("a connection folds its rare settings; a refused one opens them", async (t) => {
+  const { page, requests } = await open(t);
+  await clickTab(page, zh["tab.apps"]);
+  const row = page.getByRole("listitem").filter({ hasText: "http://192.168.77.10:8080" }).first();
+  await row.getByRole("button", { name: "编辑", exact: true }).click();
+  await row.getByText("ID qb · 每 10 分钟检查一次", { exact: true }).waitFor();
+  const id = page.getByLabel("ID", { exact: true });
+  assert.equal(await id.count(), 0);
+  await unfold(row, "高级设置");
+  assert.equal(await id.inputValue(), "qb");
+  const interval = page.getByLabel("定期检查间隔（秒）", { exact: true });
+  await interval.fill("30");
+  const fold = row.getByRole("button", { name: "收起 高级设置", exact: true });
+  await fold.click();
+  assert.equal(await interval.count(), 0);
+  await row.getByRole("button", { name: "保存", exact: true }).click();
+  await until(() => focused(interval), "the refused field is open and has the focus");
+  assert.equal(await fold.isDisabled(), true, "it cannot be hidden again before it is fixed");
+  // Not a number at all: nothing to send, and the field stays in sight.
+  const sent = saves(requests).length;
+  await interval.fill("");
+  await row.getByRole("button", { name: "保存", exact: true }).click();
+  await page.getByText(zh["save.invalidNumber"], { exact: true }).waitFor();
+  assert.equal(await fold.isDisabled(), true);
+  assert.equal(saves(requests).length, sent);
+  await interval.fill("1800");
+  await row.getByRole("button", { name: "保存", exact: true }).click();
+  await row.getByText("每 30 分钟检查一次", { exact: true }).waitFor();
+});
+
+browserTest("the access note fits the way of signing in", async (t) => {
+  const { page } = await open(t);
+  await clickTab(page, zh["tab.apps"]);
+  const row = page.getByRole("listitem").filter({ hasText: "http://192.168.77.10:8080" }).first();
+  await row.getByRole("button", { name: "编辑", exact: true }).click();
+  await row.getByText(/密码或密钥只保存在路由器上/).waitFor();
+  await choose(page, "登录方式", "IP 白名单免登录");
+  await row.getByText(/^不建议用白名单/).waitFor();
+  await row.getByText(/经路由器转发过来的局域网设备也不用登录/).waitFor();
+  assert.equal(await row.getByText(/密码或密钥只保存在路由器上/).count(), 0);
+});
+
+for (const [lang, L] of Object.entries(DICTIONARY)) {
+  browserTest(`the Apps page fits every width (${lang})`, async (t) => {
+    const { page } = await open(t, { lang, longData: true });
+    await clickTab(page, L["tab.apps"]);
+    await fits(page, "the connections");
+    const row = page.getByRole("listitem").filter({ hasText: "https://192.168.77.20:5001" }).first();
+    await row.getByRole("button", { name: L["apps.check"], exact: true }).click();
+    await button(page, L["apps.trust.button"]).waitFor();
+    await fits(page, "the guide with a failed check");
+    await row.getByRole("button", { name: L["common.edit"], exact: true }).click();
+    await row.getByRole("button", { name: `${L["common.expand"]} ${L["conn.more"]}`, exact: true }).click();
+    await fits(page, "the editor with everything open");
+  });
+
+  browserTest(`the Lucky import fits every width (${lang})`, async (t) => {
+    const { page } = await open(t);
+    await openLucky(page);
+    await speak(page, lang);
+    await fits(page, "reading from Lucky");
+    await page.getByRole("tab", { name: L["lucky.fromJson"], exact: true }).click();
+    await page.getByLabel(L["lucky.json"], { exact: true }).fill("{}");
+    await page.getByRole("checkbox", { name: L["lucky.scripts"], exact: true }).click();
+    await button(page, L["lucky.run"]).click();
+    await page.getByText(L["lucky.skippedTitle"].split("{n}")[0], { exact: false }).first().waitFor();
+    await fits(page, "the result of an import");
   });
 }

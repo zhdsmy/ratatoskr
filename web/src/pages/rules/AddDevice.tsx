@@ -110,12 +110,9 @@ export function AddDevice({
           <p className="text-xs text-kumo-subtle">{t("wizard.noChannel")}</p>
         )}
         </fieldset>
-        <Actions form={form} fields={FIELDS} onBack={onBack}>
+        <Actions form={form} rule={rule} fields={FIELDS} onBack={onBack}>
           <Button variant="secondary" disabled={form.saving} onClick={() => onOpenEditor(rule)}>
             {t("wizard.more")}
-          </Button>
-          <Button variant="primary" loading={form.saving} disabled={form.saving} onClick={() => void form.create(rule)}>
-            {t("apps.createRule")}
           </Button>
         </Actions>
       </div>

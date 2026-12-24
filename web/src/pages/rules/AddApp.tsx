@@ -140,7 +140,9 @@ function Ready({
   const state = bind(app.id);
   const { check, link } = state;
   const linked = savedSecrets.has(`apps/${app.id}/device_key`);
-  const rule = ruleFromApp(config, app);
+  const draft = ruleFromApp(config, app);
+  // The rule forwards to the app's device: without its LAN address in the connection, ask.
+  const known = draft.dnat.host !== "";
   const passed = check?.result?.items.every((i) => i.status !== "fail");
   const hostErr = useIssueTexts(form.issuesOf("dnat.host"));
   return (
@@ -161,8 +163,7 @@ function Ready({
             description={passed ? undefined : t("wizard.failedDesc")}
           />
         )}
-        {/* The rule forwards to the app's host: its address must be on the LAN. */}
-        {!rule.dnat.host && (
+        {!known && (
           <HostPicker
             label={t("wizard.host")}
             value={host}
@@ -171,7 +172,12 @@ function Ready({
             onChange={setHost}
           />
         )}
-        <Actions form={form} fields={rule.dnat.host ? [] : ["dnat.host"]} onBack={onBack}>
+        <Actions
+          form={form}
+          rule={{ ...draft, enabled: true, dnat: known ? draft.dnat : { ...draft.dnat, host } }}
+          fields={known ? [] : ["dnat.host"]}
+          onBack={onBack}
+        >
           <Button
             variant="secondary"
             loading={check?.running}
@@ -179,16 +185,6 @@ function Ready({
             onClick={() => void runCheck(app.id)}
           >
             {t("apps.check")}
-          </Button>
-          <Button
-            variant="primary"
-            loading={form.saving}
-            disabled={form.saving}
-            onClick={() =>
-              void form.create({ ...rule, enabled: true, dnat: { ...rule.dnat, host: rule.dnat.host || host } })
-            }
-          >
-            {t("apps.createRule")}
           </Button>
         </Actions>
       </div>
