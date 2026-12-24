@@ -12,7 +12,7 @@ test("every key built from a value exists (guide)", () => {
   };
   const keys = [];
   for (const [type, list] of Object.entries(steps)) {
-    keys.push(`apps.type.${type}`);
+    keys.push(`apps.type.${type}`, `wizard.${type}`);
     for (const part of ["can", "who", "revoke"]) keys.push(`apps.perm.${type}.${part}`);
     for (const step of list) keys.push(`apps.guide.${type}.${step}`, `apps.guide.${type}.${step}Desc`);
   }

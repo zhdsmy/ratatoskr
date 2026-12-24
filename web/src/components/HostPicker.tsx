@@ -26,6 +26,9 @@ async function read(call: AppContextValue["call"]) {
   }
 }
 
+/** The name the router knows for the device at `ip`; empty without one. */
+export const useDeviceName = (ip: string) => list.use().hosts?.find((h) => h.ip === ip)?.name ?? "";
+
 export function HostPicker({
   label,
   value,

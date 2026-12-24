@@ -4,11 +4,17 @@ import {
   browserTest,
   choose,
   clickTab,
+  closeLucky,
   en,
   layoutProblems,
+  openAddWizard,
+  openLucky,
   openPreview,
   openRuleEditor,
+  openRules,
+  otherPage,
   ready,
+  saveElsewhere,
   tr,
   unfold,
   until,
@@ -213,3 +219,347 @@ browserTest("without a device list the address is just typed", async (t) => {
   await address.fill("192.168.77.11");
   assert.equal(await address.inputValue(), "192.168.77.11");
 });
+
+/** Words a beginner must not meet before opening the details. */
+const JARGON = /DNAT|STUN|\bNAT\b|FORWARD|iptables|守护进程|映射|会话|探测|对账|流程|保活|联动|渠道|局域网主机|本地端口|目标端口|监听端口/;
+
+const button = (page, name) => page.getByRole("button", { name, exact: true });
+/** A choice of the add wizard: a button that starts with `title`. */
+const choice = (page, title) => page.getByRole("main").getByRole("button", { name: new RegExp(`^${title}`) });
+/** A CSS-safe ID: React's contain colons. */
+const CSS_ID = (id) => id.replace(/[^\w-]/g, "\\$&");
+const focused = (locator) => locator.evaluate((el) => el.getRootNode().activeElement === el);
+/** The configs the page submitted, oldest first. */
+const saves = (requests) => requests.filter((r) => r.config).map((r) => r.config);
+/** What the wizard decides about a rule. */
+const facts = ({ name, enabled, proto, local_port, dnat, steps }) =>
+  ({ name, enabled, proto, local_port, dnat, steps: steps.map((s) => s.app ?? s.type) });
+
+browserTest("from a new install to a rule without typing an address or meeting jargon", async (t) => {
+  const { page, requests } = await open(t, { fresh: true, enabled: false, running: false });
+  await openRules(page);
+  assert.doesNotMatch(await page.getByRole("list", { name: "开始使用" }).innerText(), JARGON);
+  await button(page, "选择设备或应用").click();
+  assert.doesNotMatch(await card(page, "添加规则").innerText(), JARGON);
+  await choice(page, "其他设备或服务").click();
+  assert.equal(await focused(page.getByRole("heading", { name: "其他设备或服务" }).locator("span")), true);
+  await choose(page, "选择设备", "NAS · 192.168.77.10");
+  await page.getByLabel("设备上的端口", { exact: true }).fill("5000");
+  assert.equal(await page.getByLabel("名称", { exact: true }).inputValue(), "NAS");
+  // Nobody to tell yet: no such choice, a hint instead.
+  assert.equal(await page.getByRole("checkbox", { name: "地址变化时通知我" }).count(), 0);
+  await page.getByText(/以后在「通知」页添加/).waitFor();
+  assert.doesNotMatch(await card(page, "其他设备或服务").innerText(), JARGON);
+  await button(page, "创建规则").click();
+  await page.getByText("插件还没启用。到「概览」点「启用」，规则才会开始工作。", { exact: true }).waitFor();
+  await page.getByRole("listitem").filter({ hasText: "192.168.77.10:5000" }).first().waitFor();
+  assert.equal(await page.getByRole("heading", { name: "其他设备或服务" }).count(), 0);
+  assert.deepEqual(saves(requests).map((c) => c.rules.map(facts)), [[
+    { name: "NAS", enabled: true, proto: "tcp", local_port: 41000, dnat: { mode: "fixed", host: "192.168.77.10", port: 5000 }, steps: [] },
+  ]]);
+});
+
+browserTest("a rule from the wizard tells about a new address unless told not to", async (t) => {
+  const { page, requests } = await open(t);
+  for (const notify of [true, false]) {
+    await openAddWizard(page);
+    await choice(page, "其他设备或服务").click();
+    await page.getByLabel("设备", { exact: true }).fill("192.168.77.40");
+    await page.getByLabel("设备上的端口", { exact: true }).fill("3074");
+    await page.getByLabel("名称", { exact: true }).fill("主机联机");
+    await choose(page, "协议", "UDP（部分游戏、语音和 VPN）");
+    const box = page.getByRole("checkbox", { name: "地址变化时通知我", exact: true });
+    assert.equal(await box.isChecked(), true);
+    if (!notify) await box.click();
+    await button(page, "创建规则").click();
+    await page.getByRole("heading", { name: "其他设备或服务" }).waitFor({ state: "detached" });
+  }
+  const [told, quiet] = saves(requests).map((c) => c.rules.at(-1));
+  const rule = { name: "主机联机", enabled: true, proto: "udp", dnat: { mode: "fixed", host: "192.168.77.40", port: 3074 } };
+  assert.deepEqual(facts(told), { ...rule, local_port: 41000, steps: ["notify"] });
+  assert.equal(told.steps[0].channel, "", "the default channels");
+  assert.deepEqual(facts(quiet), { ...rule, local_port: quiet.local_port, steps: [] });
+  assert.notEqual(quiet.local_port, told.local_port);
+  assert.notEqual(quiet.id, told.id);
+  // The plugin runs: nothing to enable.
+  assert.equal(await page.getByText(/插件还没启用/).count(), 0);
+});
+
+browserTest("a service on the router needs no device", async (t) => {
+  const { page, requests } = await open(t);
+  await openAddWizard(page);
+  await choice(page, "其他设备或服务").click();
+  await page.getByRole("checkbox", { name: "服务就在路由器上，不用转发", exact: true }).click();
+  for (const label of ["设备", "设备上的端口"]) assert.equal(await page.getByLabel(label, { exact: true }).isDisabled(), true);
+  await page.getByText(/外网的连接会到路由器的 41000 端口/).waitFor();
+  await button(page, "创建规则").click();
+  await page.getByRole("heading", { name: "其他设备或服务" }).waitFor({ state: "detached" });
+  assert.deepEqual(facts(saves(requests)[0].rules.at(-1)), {
+    name: "路由器", enabled: true, proto: "tcp", local_port: 41000, dnat: { mode: "none", host: "", port: 0 }, steps: ["notify"],
+  });
+});
+
+browserTest("what the wizard is refused shows at its field", async (t) => {
+  const { page, requests } = await open(t);
+  await openAddWizard(page);
+  await choice(page, "其他设备或服务").click();
+  await button(page, "创建规则").click();
+  await page.getByText(tr("save.failed", { n: 2 }), { exact: true }).waitFor();
+  const device = page.getByLabel("设备", { exact: true });
+  const port = page.getByLabel("设备上的端口", { exact: true });
+  await until(() => focused(device), "the first field has the focus");
+  for (const [field, issue] of [[device, "invalid_lan_ip"], [port, "invalid_port"]]) {
+    assert.equal(await field.getAttribute("aria-invalid"), "true");
+    const ids = (await field.getAttribute("aria-describedby")).split(" ");
+    assert.equal(await page.locator(`#${CSS_ID(ids.at(-1))}`).innerText(), zh[`issue.${issue}`]);
+  }
+  await device.fill("192.168.77.10");
+  await port.fill("70000");
+  await button(page, "创建规则").click();
+  await until(() => focused(port), "the port has the focus");
+  assert.equal(await device.getAttribute("aria-invalid"), null);
+
+  // Another tab and back: the form is as it was.
+  await clickTab(page, zh["tab.apps"]);
+  await openRules(page);
+  assert.equal(await port.inputValue(), "70000");
+  await port.fill("5000");
+  await button(page, "创建规则").click();
+  await page.getByRole("heading", { name: "其他设备或服务" }).waitFor({ state: "detached" });
+  assert.deepEqual(saves(requests).at(-1).rules.at(-1).dnat, { mode: "fixed", host: "192.168.77.10", port: 5000 });
+});
+
+browserTest("a configuration changed elsewhere: the wizard keeps the form and asks before dropping it", async (t) => {
+  const { page, context, origin, url } = await open(t);
+  await openAddWizard(page);
+  await choice(page, "其他设备或服务").click();
+  await page.getByLabel("设备", { exact: true }).fill("192.168.77.10");
+  const port = page.getByLabel("设备上的端口", { exact: true });
+  await port.fill("5000");
+  await saveElsewhere(await otherPage(t, context, origin), url);
+  await button(page, "创建规则").click();
+  await page.getByText(zh["config.conflict"], { exact: true }).waitFor();
+  assert.equal(await port.inputValue(), "5000");
+  const asked = [];
+  page.on("dialog", (d) => {
+    asked.push(d.message());
+    void (asked.length === 1 ? d.dismiss() : d.accept());
+  });
+  const reload = button(page, zh["save.reloadConfig"]);
+  await reload.click();
+  assert.equal(await port.inputValue(), "5000");
+  await reload.click();
+  await port.waitFor({ state: "detached" });
+  assert.deepEqual(asked, [zh["dirty.confirm"], zh["dirty.confirm"]]);
+});
+
+browserTest("the wizard hands what was filled in to the full editor", async (t) => {
+  const { page } = await open(t);
+  await openAddWizard(page);
+  await choice(page, "其他设备或服务").click();
+  await page.getByLabel("设备", { exact: true }).fill("192.168.77.20");
+  await page.getByLabel("设备上的端口", { exact: true }).fill("8096");
+  await button(page, "更多设置").click();
+  await page.getByRole("heading", { name: zh["rules.newTitle"], exact: true }).waitFor();
+  for (const [key, value] of [["rule.name", "客厅电视盒子"], ["rule.dnatHost", "192.168.77.20"], ["rule.dnatPort", "8096"]]) {
+    assert.equal(await page.getByLabel(zh[key], { exact: true }).inputValue(), value);
+  }
+});
+
+browserTest("every way out of the wizard leads back", async (t) => {
+  const { page, requests } = await open(t);
+  await openAddWizard(page);
+  // A step back per screen, with the choices as they were.
+  for (const [what, title] of [["其他设备或服务", "其他设备或服务"], ["qBittorrent", "qBittorrent"]]) {
+    await choice(page, what).click();
+    await page.getByRole("heading", { name: title, exact: true }).waitFor();
+    await button(page, "返回").click();
+    await page.getByRole("heading", { name: "添加规则", exact: true }).waitFor();
+  }
+  await choice(page, "qBittorrent").click();
+  await choice(page, "新建连接").click();
+  await page.getByRole("heading", { name: "连接 qBittorrent", exact: true }).waitFor();
+  await button(page, "返回").click();
+  await button(page, "取消").click();
+  await page.getByRole("heading", { name: zh["rules.title"], exact: true }).waitFor();
+  // The expert entries.
+  await openLucky(page);
+  await closeLucky(page);
+  await openAddWizard(page);
+  await button(page, "空白规则（高级）").click();
+  await page.getByRole("heading", { name: zh["rules.newTitle"], exact: true }).waitFor();
+  assert.deepEqual(saves(requests), []);
+});
+
+browserTest("an app with a connection: it is checked, then the rule follows it", async (t) => {
+  const { page, requests } = await open(t);
+  await openAddWizard(page);
+  await choice(page, "qBittorrent").click();
+  await choice(page, "用已有的连接「qBittorrent」").click();
+  await page.getByText("连接正常，可以创建规则", { exact: true }).waitFor();
+  assert.equal(await page.getByText(/连接已保存/).count(), 0, "it was there before");
+  await button(page, "创建规则").click();
+  await page.getByRole("heading", { name: "qBittorrent", exact: true }).waitFor({ state: "detached" });
+  assert.deepEqual(facts(saves(requests)[0].rules.at(-1)), {
+    name: "qBittorrent", enabled: true, proto: "tcp", local_port: 41000,
+    dnat: { mode: "follow", host: "192.168.77.10", port: 0 }, steps: ["qb", "notify"],
+  });
+  // One connection serves one rule: now it is taken.
+  await openAddWizard(page);
+  await choice(page, "qBittorrent").click();
+  await page.getByText("「qBittorrent」正由规则「qBittorrent」使用。一个连接只能给一条规则用。", { exact: true }).waitFor();
+  assert.equal(await choice(page, "用已有的连接").count(), 0);
+  await choice(page, "新建连接").waitFor();
+});
+
+browserTest("a failed check says what it means and does not stop the wizard", async (t) => {
+  const { page, requests } = await open(t);
+  const start = async () => {
+    await openAddWizard(page);
+    await choice(page, "Download Station").click();
+    await choice(page, "用已有的连接「Download Station」").click();
+    await page.getByText("连接还没有通过检查", { exact: true }).waitFor();
+  };
+  await start();
+  await page.getByText(/规则会创建，同步可能失败，修好后在「应用」页重新检查/).waitFor();
+  // Fixed on the spot: trust the key, and the check runs again.
+  await button(page, "信任此公钥").click();
+  await page.getByText("连接正常，可以创建规则", { exact: true }).waitFor();
+  assert.match(saves(requests)[0].apps.find((a) => a.id === "ds").fingerprint, /^[0-9a-f]{64}$/);
+  assert.doesNotMatch(JSON.stringify(requests), /preview-ds-pass/);
+});
+
+browserTest("a rule can be created on a connection that failed its check", async (t) => {
+  const { page, requests } = await open(t);
+  await openAddWizard(page);
+  await choice(page, "Download Station").click();
+  await choice(page, "用已有的连接「Download Station」").click();
+  await page.getByText("连接还没有通过检查", { exact: true }).waitFor();
+  await button(page, "创建规则").click();
+  await page.getByRole("heading", { name: "Download Station", exact: true }).waitFor({ state: "detached" });
+  const rule = saves(requests)[0].rules.at(-1);
+  assert.deepEqual([rule.enabled, rule.dnat.mode, rule.steps[0].app], [true, "follow", "ds"]);
+});
+
+browserTest("a new Plex connection is linked and checked, then the rule is created", async (t) => {
+  // Slow enough for the page, which asks once a second, to see the code.
+  const { page, requests } = await open(t, { asyncStepMs: 300 });
+  await openAddWizard(page);
+  await choice(page, "Plex").click();
+  await page.getByText("「Plex」正由规则「Plex」使用。一个连接只能给一条规则用。", { exact: true }).waitFor();
+  await choice(page, "新建连接").click();
+  assert.equal(await page.getByLabel("名称", { exact: true }).inputValue(), "Plex 2");
+  await page.getByLabel(zh["conn.url"], { exact: true }).fill("http://192.168.77.40:32400");
+  await button(page, zh["apps.saveAndLink"]).click();
+  await page.getByText("连接已保存。现在离开的话，它会留在「应用」页。", { exact: true }).waitFor();
+  await page.getByText("K7QX", { exact: true }).waitFor();
+  assert.equal(await page.getByText("连接还没有通过检查", { exact: true }).count(), 0, "nothing to check yet");
+  await page.getByText("连接正常，可以创建规则", { exact: true }).waitFor();
+  await button(page, "创建规则").click();
+  await page.getByRole("heading", { name: "Plex 2", exact: true }).waitFor({ state: "detached" });
+  const [first, second] = saves(requests);
+  assert.equal(first.rules.length, second.rules.length - 1, "the connection alone was saved first");
+  assert.deepEqual(facts(second.rules.at(-1)), {
+    name: "Plex 2", enabled: true, proto: "tcp", local_port: 41000,
+    dnat: { mode: "fixed", host: "192.168.77.40", port: 32400 }, steps: [first.apps.at(-1).id, "notify"],
+  });
+});
+
+browserTest("a connection by name asks which device it is", async (t) => {
+  const { page, requests } = await open(t, { fresh: true });
+  await openAddWizard(page);
+  // Without a connection of the kind the form comes at once.
+  await choice(page, "qBittorrent").click();
+  await page.getByLabel(zh["conn.url"], { exact: true }).fill("http://nas.example.com:8080");
+  await page.getByLabel(zh["conn.qb.apiKey"], { exact: true }).fill("qbt_wizardkey");
+  await button(page, "保存并检查").click();
+  await page.getByText("连接正常，可以创建规则", { exact: true }).waitFor();
+  await button(page, "创建规则").click();
+  const device = page.getByLabel("设备", { exact: true });
+  await until(() => focused(device), "the device has the focus");
+  await choose(page, "选择设备", "NAS · 192.168.77.10");
+  await button(page, "创建规则").click();
+  await page.getByRole("heading", { name: "qBittorrent", exact: true }).waitFor({ state: "detached" });
+  assert.deepEqual(saves(requests).at(-1).rules[0].dnat, { mode: "follow", host: "192.168.77.10", port: 0 });
+  assert.doesNotMatch(await page.getByRole("main").innerText(), /qbt_wizardkey/);
+});
+
+browserTest("a new install is guided: test the network, add a rule, enable the plugin", async (t) => {
+  const { page, requests } = await open(t, { fresh: true, enabled: false, running: false, nat: "dependent" });
+  await openRules(page);
+  const steps = page.getByRole("list", { name: "开始使用" }).locator(":scope > li");
+  assert.equal(await steps.count(), 3);
+  // The same test as on the Diagnostics page, with its result in place.
+  await button(page, "开始检测").first().click();
+  await verdict(page, "no").first().waitFor();
+  assert.match(await steps.nth(0).innerText(), /检测网络[^]*不能穿透/);
+  await button(page, zh["jump.diagnostics"]).click();
+  await page.getByRole("tab", { name: zh["tab.diagnostics"], exact: true, selected: true }).waitFor();
+  await verdict(page, "no").last().waitFor();
+  assert.equal(requests.filter((r) => "proto" in r).length, 2, "the result came along");
+  await openRules(page);
+  assert.match(await steps.nth(2).innerText(), /启用插件[^]*未启用[^]*「概览」[^]*「启用」/);
+  assert.equal(await steps.nth(2).getByRole("switch").count(), 0);
+  await steps.nth(1).getByRole("button").click();
+  await page.getByRole("heading", { name: "添加规则", exact: true }).waitFor();
+});
+
+browserTest("the first-run guide sees that the plugin is enabled", async (t) => {
+  const { page } = await open(t, { fresh: true });
+  await openRules(page);
+  const last = page.getByRole("list", { name: "开始使用" }).locator(":scope > li").nth(2);
+  assert.match(await last.innerText(), /启用插件[^]*已启用[^]*规则加好后马上开始工作/);
+});
+
+for (const [lang, L] of Object.entries(DICTIONARY)) {
+  const press = (page, name) => button(page, name).click();
+  const wizard = async (page) => {
+    await clickTab(page, L["tab.rules"]);
+    await press(page, L["rules.new"]);
+    await page.getByRole("heading", { name: L["wizard.title"], exact: true }).waitFor();
+  };
+  const phrase = (key) => L[key].split("{")[0];
+
+  browserTest(`the first-run guide and the device form fit every width (${lang})`, async (t) => {
+    const { page } = await open(t, { lang, fresh: true, enabled: false, running: false, nat: { tcp: "independent", udp: "unknown" } });
+    await clickTab(page, L["tab.rules"]);
+    await fits(page, "the guide");
+    await button(page, L["diag.natRun"]).first().click();
+    await page.getByText(L["net.unknown"], { exact: true }).first().waitFor();
+    await fits(page, "the guide with a result");
+    await press(page, L["onboard.add"]);
+    await fits(page, "the first screen");
+    await choice(page, L["wizard.device"]).click();
+    await press(page, L["apps.createRule"]);
+    await page.getByRole("alert").first().waitFor();
+    await fits(page, "the device form with issues");
+    await page.getByRole("checkbox", { name: L["wizard.router"], exact: true }).click();
+    await fits(page, "the device form for the router");
+  });
+
+  browserTest(`the app screens fit every width (${lang})`, async (t) => {
+    const { page } = await open(t, { lang, longData: true, asyncStepMs: 2000 });
+    await wizard(page);
+    await choice(page, "Plex").click();
+    await fits(page, "the connections");
+    await choice(page, L["wizard.new"]).click();
+    await fits(page, "a new Plex connection");
+    await page.getByLabel(L["conn.url"], { exact: true }).fill("http://nas.example.com:32400");
+    await press(page, L["apps.saveAndLink"]);
+    await page.getByText("K7QX", { exact: true }).waitFor();
+    await fits(page, "a connection being linked");
+    // Stopping leaves the choice: link again, or create the rule as it is.
+    await press(page, L["apps.link.stop"]);
+    await button(page, L["apps.link.button"]).waitFor();
+    await page.getByText(L["wizard.failed"], { exact: true }).waitFor();
+  });
+
+  browserTest(`a failed check fits every width (${lang})`, async (t) => {
+    const { page } = await open(t, { lang });
+    await wizard(page);
+    await choice(page, "Download Station").click();
+    await choice(page, phrase("wizard.use")).click();
+    await page.getByText(L["wizard.failed"], { exact: true }).waitFor();
+    await fits(page, "a failed check");
+  });
+}

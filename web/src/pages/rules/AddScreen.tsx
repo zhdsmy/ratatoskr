@@ -1,0 +1,109 @@
+// What the screens of the add wizard share: the card, the choices, the last
+// row, and saving the rule a screen put together.
+import { useEffect, useRef, useState, type ReactNode } from "react";
+import { Button } from "@cloudflare/kumo/components/button";
+import { useApp } from "../../app/context";
+import { IssueList, useErrorFocus } from "../../components/Fields";
+import { SectionCard } from "../../components/SectionCard";
+import { fieldIssues, issuesUnder } from "../../core/config";
+import type { Issue, Rule } from "../../core/types";
+
+/** One screen: its heading takes the focus when it opens, and Cancel leaves the wizard. */
+export function Screen({
+  title,
+  description,
+  onCancel,
+  children,
+}: {
+  title: string;
+  description?: string;
+  onCancel: () => void;
+  children: ReactNode;
+}) {
+  const { t } = useApp();
+  const heading = useRef<HTMLSpanElement>(null);
+  useEffect(() => heading.current?.focus(), []);
+  return (
+    <SectionCard
+      title={<span ref={heading} tabIndex={-1} className="outline-none">{title}</span>}
+      description={description}
+      action={
+        <Button size="sm" variant="secondary" onClick={onCancel}>
+          {t("common.cancel")}
+        </Button>
+      }
+    >
+      {children}
+    </SectionCard>
+  );
+}
+
+/** One answer to the screen's question: a name and a line about it. */
+export function Choice({ title, description, onClick }: { title: string; description: ReactNode; onClick: () => void }) {
+  return (
+    <button
+      type="button"
+      onClick={onClick}
+      className="grid min-w-0 cursor-pointer content-start gap-0.5 rounded-lg border border-kumo-line p-3 text-start outline-none hover:bg-kumo-tint focus-visible:ring-2 focus-visible:ring-kumo-ring"
+    >
+      <span className="text-sm font-medium break-words text-kumo-strong">{title}</span>
+      <span className="text-xs text-kumo-subtle">{description}</span>
+    </button>
+  );
+}
+
+/** Adds the rule a screen put together; what the save refused is shown by its fields and in `Actions`. */
+export function useCreateRule(onClose: (created?: string) => void) {
+  const { config, enabled, notify, saveConfig, t } = useApp();
+  const [box, focusError] = useErrorFocus();
+  const [refused, setRefused] = useState<{ at: string; issues: Issue[] }>({ at: "", issues: [] });
+  const [saving, setSaving] = useState(false);
+
+  async function create(rule: Rule) {
+    if (!config) return;
+    setSaving(true);
+    const out = await saveConfig({ ...config, rules: [...config.rules, rule] }, [], config);
+    setSaving(false);
+    if (out?.saved) {
+      if (!enabled) notify({ title: t("wizard.off"), variant: "warning" });
+      onClose(rule.id);
+    } else if (out && !out.reason) {
+      setRefused({ at: `rules.${config.rules.length}`, issues: out.issues });
+      focusError();
+    }
+  }
+
+  const map = issuesUnder(refused.issues, refused.at);
+  return { box, saving, create, refused, issuesOf: (field: string) => fieldIssues(map, field) };
+}
+
+/** The last row: Back, the actions, and above them what the save refused. `fields` show their own issues. */
+export function Actions({
+  form: { refused, saving },
+  fields,
+  onBack,
+  children,
+}: {
+  form: ReturnType<typeof useCreateRule>;
+  fields: string[];
+  onBack: () => void;
+  children: ReactNode;
+}) {
+  const { t } = useApp();
+  return (
+    <div className="grid gap-3">
+      {refused.issues.length > 0 && (
+        <div className="grid gap-1">
+          <span role="alert" className="text-sm text-kumo-danger">{t("save.failed", { n: refused.issues.length })}</span>
+          <IssueList issues={refused.issues.filter((i) => !fields.some((f) => i.path === `${refused.at}.${f}`))} />
+        </div>
+      )}
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <Button variant="secondary" disabled={saving} onClick={onBack}>
+          {t("wizard.back")}
+        </Button>
+        <span className="flex flex-wrap items-center gap-2">{children}</span>
+      </div>
+    </div>
+  );
+}
