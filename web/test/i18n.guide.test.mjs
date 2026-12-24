@@ -25,5 +25,10 @@ test("every key built from a value exists (guide)", () => {
     for (const auth of auths) if (type !== "downloadstation") keys.push(`conn.auth.${auth}`);
   }
   for (const source of ["api", "tcp"]) keys.push(`apps.source.${source}`);
+  // The network test: a verdict (core/net.ts) with what to do next, and the protocols.
+  for (const verdict of ["yes", "no", "unknown"]) keys.push(`net.${verdict}`, `net.${verdict}Desc`);
+  for (const proto of ["tcp", "udp"]) keys.push(`net.${proto}`);
+  // What `doctor` checks (diag.rs).
+  for (const name of ["daemon", "config", "wan", "clock", "tools", "forward", "dnat", "vts", "port", "ssh", "state"]) keys.push(`check.${name}`);
   assert.deepEqual(keys.filter((k) => !(k in zhCN)), []);
 });

@@ -157,7 +157,8 @@ browserTest("async targets go through running and show their result", async (t) 
   await ready(page);
   await clickTab(page, zh["tab.diagnostics"]);
   await page.getByRole("button", { name: "运行检查" }).click();
-  await page.getByText("固件端口转发", { exact: true }).waitFor();
+  await page.getByText("正在检查…", { exact: true }).waitFor();
+  await page.getByText("路由器自带的端口转发", { exact: true }).waitFor();
   await page.getByText("警告", { exact: true }).first().waitFor();
 });
 

@@ -565,6 +565,10 @@ export function createPreviewServer({
   // ---- The apps, the devices and the diagnostics ----
   // What `lan_hosts` lists; an empty list is a router that knows no device.
   lanHosts = LAN_HOSTS,
+  // The mapping `nat_check` finds: "independent", "dependent", "unknown", or "error" when the test fails; { tcp, udp } for one each.
+  nat = "independent",
+  // `doctor` finds no problem.
+  healthy = false,
 
   // ---- The notifications and the settings ----
   // A custom Webhook channel among the default channels; its body has no {{is_test}}.
@@ -1073,35 +1077,39 @@ export function createPreviewServer({
       return appCheck(app);
     },
     doctor: () => [
-      { name: "daemon", level: running ? "ok" : "error", detail: running ? "PID 4242，运行 3 小时" : "守护进程未运行" },
-      { name: "config", level: "ok", detail: `${config.rules.length} 条规则，${config.channels.length} 个通知渠道` },
-      { name: "wan", level: "ok", detail: "ppp0（PPPoE），IPv4 已连接" },
-      { name: "clock", level: "ok", detail: "NTP 已同步" },
-      { name: "tools", level: "ok", detail: "iptables、curl、dropbear 齐全" },
-      { name: "forward", level: "ok", detail: "FORWARD 链接受 DNAT 后的连接" },
-      { name: "vts", level: "warn", detail: "固件端口转发里有 1 条规则使用 41002，可能冲突" },
-      { name: "port", level: "ok", detail: "本地端口没有被其他程序占用" },
-      { name: "ssh", level: pubkey ? "ok" : "warn", detail: pubkey ? "已有 Ed25519 密钥" : "还没有 SSH 密钥" },
-      { name: "dnat", level: running ? "ok" : "warn", detail: running ? "RATATOSKR_PREROUTING 链完整" : "DNAT 链不存在" },
+      { name: "daemon", level: running ? "ok" : "warn", detail: running ? "运行中" : "未运行" },
+      { name: "config", level: "ok", detail: `${config.rules.length} 条规则` },
+      { name: "wan", level: "ok", detail: "ppp0" },
+      { name: "clock", level: "ok", detail: "已同步" },
+      { name: "tools", level: "ok", detail: "iptables curl dbclient" },
+      { name: "forward", level: "ok", detail: "防火墙放行转发的连接" },
+      { name: "dnat", level: "ok", detail: "2 条转发" },
+      healthy
+        ? { name: "vts", level: "ok", detail: "与路由器自带的端口转发无重叠" }
+        : { name: "vts", level: "warn", detail: "规则 plex 与已停用的路由器端口转发「web」重叠" },
+      // Listed only when a step needs the key (diag.rs).
+      ...(pubkey ? [] : [{ name: "ssh", level: "error", detail: "有 SSH 步骤但还没有密钥" }]),
     ],
     nat_check: (input) => {
       const proto = input?.proto === "tcp" ? "tcp" : "udp";
-      const port = Number(input?.port) || 0;
-      const mapped = `${PUBLIC_IP}:${41008}`;
+      const mapping = typeof nat === "string" ? nat : nat[proto];
+      if (mapping === "error") throw new BackendError("读不到外网接口（WAN）");
+      // One answer cannot tell; a symmetric NAT shows every server another port.
+      const answered = mapping === "unknown" ? 1 : 3;
+      const answers = DEFAULT_STUN.slice(0, 3).map((server, i) =>
+        [server, i < answered ? `${PUBLIC_IP}:${mapping === "dependent" ? 41006 + i : 41008}` : "超时"]);
+      const kind = mapping === "dependent" ? 4 : mapping === "independent" && proto === "udp" ? 3 : 0;
       return {
         proto,
-        local_port: port,
-        answers: [
-          [DEFAULT_STUN[0], mapped],
-          [DEFAULT_STUN[1], mapped],
-          [DEFAULT_STUN[2], "超时"],
-        ],
-        mapping: "independent",
-        filtering: proto === "udp" ? "address_port" : "unknown",
-        filtering_detail: proto === "udp" ? "" : "TCP 不检测过滤行为",
-        nat_type: proto === "udp" ? 3 : 0,
-        mapped,
-        summary: proto === "udp" ? "映射与目标无关，过滤与地址和端口有关：端口受限锥形 NAT。" : "TCP 只检测映射行为。",
+        local_port: Number(input?.port) || 41010,
+        answers,
+        mapping,
+        filtering: proto === "udp" && mapping !== "unknown" ? "address_port" : "unknown",
+        filtering_detail: "",
+        nat_type: kind,
+        mapped: answers[0][1],
+        summary: `${{ 3: "NAT3 端口受限锥形", 4: "NAT4 对称型" }[kind] ?? "类型未定"}：${
+          { independent: "公网地址不变，可用于穿透", dependent: "公网地址随服务器变化，无法穿透" }[mapping] ?? "应答的服务器不足两台，无法判断"}`,
       };
     },
     lan_hosts: () => ({ hosts: clone(lanHosts) }),
@@ -1182,20 +1190,20 @@ export function createPreviewServer({
     const base = nowSec() - 3 * 3600;
     const stamp = (s) => new Date((base + s) * 1000).toISOString().replace("T", " ").slice(0, 19);
     const out = [
-      `${stamp(0)} 守护进程启动，版本 ${VERSION}`,
+      `${stamp(0)} 后台服务启动，版本 ${VERSION}`,
       `${stamp(1)} 读取配置：${config.rules.length} 条规则`,
-      `${stamp(2)} 写入 DNAT 链 RATATOSKR_PREROUTING`,
+      `${stamp(2)} 写入转发规则`,
     ];
     let s = 3;
     for (const rule of config.rules) {
       const m = mappings.get(rule.id);
       if (!rule.enabled || !m) continue;
-      out.push(`${stamp(s++)} [${rule.id}] 本地 ${rule.proto} ${rule.local_port} 映射到 ${m.addr}`);
+      out.push(`${stamp(s++)} [${rule.id}] ${rule.proto} ${rule.local_port} 的公网地址是 ${m.addr}`);
       const target = dnatTarget(rule, m.addr);
-      if (target) out.push(`${stamp(s++)} [${rule.id}] DNAT → ${target}`);
+      if (target) out.push(`${stamp(s++)} [${rule.id}] 转发到 ${target}`);
       for (const a of rule.steps) if (a.enabled && !a.review) out.push(`${stamp(s++)} [${rule.id}] 步骤 ${a.id} 成功`);
     }
-    for (let i = 0; i < 30; i++) out.push(`${stamp(60 + i * 300)} 自检：DNAT 链完整，FORWARD 接受`);
+    for (let i = 0; i < 30; i++) out.push(`${stamp(60 + i * 300)} 自检：转发规则完整，防火墙放行`);
     return out;
   }
 
