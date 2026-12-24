@@ -1089,7 +1089,7 @@ export function createPreviewServer({
       { name: "clock", level: "ok", detail: "已同步" },
       { name: "tools", level: "ok", detail: "iptables iptables-restore conntrack dbclient dropbearkey" },
       { name: "forward", level: "ok", detail: "防火墙已放行转发" },
-      { name: "dnat", level: "ok", detail: "2 条转发，排在 PREROUTING 表的第 1 条" },
+      { name: "dnat", level: "ok", detail: "2 条转发，排在 PREROUTING 链的第 1 条" },
       healthy
         ? { name: "vts", level: "ok", detail: "和路由器自带的端口转发没有冲突" }
         : { name: "vts", level: "warn", detail: "规则 plex 的端口和已关闭的端口转发「web」重复，重新打开它就会冲突" },

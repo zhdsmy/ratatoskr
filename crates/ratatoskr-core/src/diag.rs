@@ -228,7 +228,7 @@ fn dnat_check(runner: &dyn Runner, paths: &Paths, cfg: &Config, st: &State, wan:
             let v = fw::verify(&plan, &live);
             let pos = live
                 .first_jump_at
-                .map_or(String::new(), |p| format!("，排在 PREROUTING 表的第 {p} 条"));
+                .map_or(String::new(), |p| format!("，排在 PREROUTING 链的第 {p} 条"));
             if !v.problems.is_empty() {
                 check(
                     "dnat",
