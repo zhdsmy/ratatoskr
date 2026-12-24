@@ -67,8 +67,9 @@ All notable changes are listed here. Versions follow [Semantic Versioning](https
 
 - The answer of a single STUN server was in English on the Chinese page and
   in interruption notifications.
-- The last problem alert on the Notifications tab gave its reason twice and
-  showed the channel's ID instead of its name.
+- The last problem alert on the Notifications tab gave its reason twice,
+  showed the channel's ID instead of its name, and read "Failed" when one of
+  two channels had received it.
 - Trusting the key of a NAS while its connection was open for editing did not
   last: the next save dropped the key.
 - The question to save an app connection before linking Plex could turn into
