@@ -922,7 +922,7 @@ for c in '5 {"running":true,"code":"busy"}' '4 {"running":false,"phase":"stoppin
 	echo "${c#* }" >"${FW}/ping.reply"
 	unpack "${PKG}"
 	out=$(sh /tmp/ratatoskr/install.sh 2>&1) && fail "a takeover over a daemon that answered ${c} succeeded: ${out}"
-	echo "${out}" | grep -q '新版本的守护进程没有退出' || fail "takeover with ${c}: ${out}"
+	echo "${out}" | grep -q '新版本的后台服务没有退出' || fail "takeover with ${c}: ${out}"
 	[ "$(real_ident)" = "${before}" ] || fail "a takeover ended a daemon that answered ${c}"
 	cut_short "takeover with ${c}"
 done
@@ -956,7 +956,7 @@ EOF
 	unpack "${PKG}"
 	out=$(sh /tmp/ratatoskr/install.sh 2>&1) && fail "an upgrade whose rollback met a daemon that answered ${c} succeeded: ${out}"
 	rm -f "${FW}/dbus.fail"
-	echo "${out}" | grep -q '新版本的守护进程没有退出' || fail "rollback with ${c}: ${out}"
+	echo "${out}" | grep -q '新版本的后台服务没有退出' || fail "rollback with ${c}: ${out}"
 	hooked=$(cat "${FW}/hooked")
 	[ -n "${hooked}" ] && [ "$(real_ident)" = "${hooked}" ] || fail "a rollback ended a daemon that answered ${c}: ${out}"
 	grep -q '^stage=rollback_failed$' "${RUN}/install.lock/owner" || fail "rollback with ${c}: lock: $(cat "${RUN}/install.lock/owner")"

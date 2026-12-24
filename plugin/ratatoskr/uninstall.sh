@@ -89,7 +89,7 @@ finished() {
 # at this script: only it is left.
 if [ ! -f "${SCRIPT}" ]; then
 	if [ -e "${KSROOT}/bin/ratatoskrctl" ] || [ -d "${RUN_DIR}/install.lock" ] || ! rest_gone; then
-		fail "缺少 ${SCRIPT}，无法确认守护进程已停止，已中止卸载"
+		fail "缺少 ${SCRIPT}，无法确认后台服务已停止，已中止卸载"
 	fi
 	rm -f "${UNINSTALL}" 2>/dev/null
 	[ ! -e "${UNINSTALL}" ] || fail "Ratatoskr 卸载没有完成，以下项目没有删除： ${UNINSTALL}"
@@ -131,7 +131,7 @@ remove() {
 abort() {
 	echo_date "$*"
 	if [ "${WAS_RUNNING}" = 1 ] && ! daemon_start; then
-		echo_date "Ratatoskr 守护进程没有重新启动，看门狗会在 5 分钟内重试"
+		echo_date "Ratatoskr 后台服务没有重新启动，路由器会在 5 分钟内重试"
 	fi
 	echo_date "已中止卸载，插件文件和设置都没有删除，请稍后重试"
 	exit 1
@@ -145,8 +145,8 @@ uninstall_rest() {
 	case $? in
 	0 | 5) WAS_RUNNING=1 ;;
 	esac
-	daemon_stop || abort "Ratatoskr 守护进程没有停止"
-	fw_clear || abort "删除 DNAT 链失败"
+	daemon_stop || abort "Ratatoskr 后台服务没有停止"
+	fw_clear || abort "删除转发规则失败"
 
 	watchdog_remove || LEFT="${LEFT} cru:${WATCHDOG}"
 	cron_remove "${PRUNE}" || LEFT="${LEFT} cru:${PRUNE}"
@@ -181,7 +181,7 @@ uninstall_rest() {
 if [ -x "${CTL}" ]; then
 	uninstall_rest
 elif ! rest_gone; then
-	fail "缺少 ${CTL}，无法停止守护进程和删除 DNAT 链，已中止卸载"
+	fail "缺少 ${CTL}，无法停止后台服务和删除转发规则，已中止卸载"
 fi
 
 # Only the files the plugin makes in its run directory. The install lock

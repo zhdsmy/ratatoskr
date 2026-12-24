@@ -54,7 +54,7 @@ for tool in iptables iptables-restore cru; do
 	type "${tool}" >/dev/null 2>&1 || fail "缺少必需命令 ${tool}，退出安装"
 done
 type conntrack >/dev/null 2>&1 ||
-	echo_date "提示：没有 conntrack 命令，DNAT 目标变化后旧连接要等超时才会断开"
+	echo_date "提示：系统里没有 conntrack 命令，转发目标变化后，旧连接要过一会儿才会断开"
 [ "$(tr -d ' \t\r\n' <"${DIR}/.valid" 2>/dev/null)" = hnd ] || fail "安装包不适用于本固件（.valid），退出安装"
 VERSION=$(tr -d ' \t\r\n' <"${DIR}/version" 2>/dev/null)
 [ -n "${VERSION}" ] || fail "安装包缺少版本号，退出安装"
@@ -230,7 +230,7 @@ daemon_gone() {
 rollback() {
 	set_stage rollback || echo_date "恢复照常进行"
 	if ! daemon_gone; then
-		echo_date "新版本的守护进程没有退出，未恢复旧文件"
+		echo_date "新版本的后台服务没有退出，没有恢复旧文件"
 		return 1
 	fi
 	_rb=0
@@ -341,7 +341,7 @@ if [ -x "${CTL}" ]; then
 	case "${_st}" in
 	0 | 5) WAS_RUNNING=1 ;;
 	3) ;;
-	*) fail "无法确认 Ratatoskr 守护进程的状态，已中止安装" ;;
+	*) fail "无法确认 Ratatoskr 后台服务的状态，已中止安装" ;;
 	esac
 	OLD_BOOT=$("${CTL}" status --json 2>/dev/null | sed -n 's/.*"boot_id":"\([0-9a-f]*\)".*/\1/p')
 fi
@@ -421,7 +421,7 @@ if ! dbus_put softcenter_module_ratatoskr_install 1 ||
 	! dbus_put softcenter_module_ratatoskr_name ratatoskr ||
 	! dbus_put softcenter_module_ratatoskr_title Ratatoskr ||
 	! dbus_put softcenter_module_ratatoskr_version "${VERSION}" ||
-	! dbus_put softcenter_module_ratatoskr_description "STUN 内网穿透：维护公网映射和端口转发，通知并同步下游应用"; then
+	! dbus_put softcenter_module_ratatoskr_description "没有公网 IP，也能从外网访问家里的设备"; then
 	fail "写入 dbus 失败，正在恢复"
 fi
 
@@ -464,7 +464,7 @@ case $? in
 esac
 # A firewall rebuild during the install left its start_nat to us.
 if [ -e "${LOCK}/start_nat" ]; then
-	sh "${SCRIPTS}/ratatoskr_config.sh" start_nat || echo_date "重新应用 DNAT 失败，请到插件页面查看"
+	sh "${SCRIPTS}/ratatoskr_config.sh" start_nat || echo_date "重新应用转发规则失败，请到插件页面查看"
 fi
 
 DIRTY=0
