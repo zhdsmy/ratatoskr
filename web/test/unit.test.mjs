@@ -54,7 +54,6 @@ import {
 } from "../src/core/config.ts";
 import {
   eventKey,
-  headerState,
   isStatus,
   loadGate,
   newerEvent,
@@ -63,7 +62,6 @@ import {
   runSummary,
   shownAddress,
   splitAddr,
-  statusWarnings,
 } from "../src/core/format.ts";
 import { translateError } from "../src/i18n/index.ts";
 
@@ -297,10 +295,12 @@ test("slugify and uniqueId build valid IDs", () => {
   assert.equal(uniqueId("y".repeat(32), ["y".repeat(32)], "rule"), "y".repeat(30) + "-2");
 });
 
-test("newRule picks a free port and stays disabled", () => {
+test("a new rule picks a free port, is on and forwards to a port on a device", () => {
   const rule = newRule(sampleConfig());
   assert.equal(rule.local_port, 41001);
-  assert.equal(rule.enabled, false);
+  assert.equal(rule.enabled, true);
+  // The device and its port are the user's to fill in.
+  assert.deepEqual(rule.dnat, { mode: "fixed", host: "", port: 0 });
   assert.equal(rule.id, "rule");
   assert.deepEqual(rule.alerts, { mode: "global", channels: [] });
   // With default channels, a new rule starts with a notify step on them.
@@ -563,6 +563,7 @@ test("a rule created from a connection is prefilled by app type", () => {
   const qb = ruleFromApp(cfg, cfg.apps[0]);
   assert.equal(qb.name, "qBittorrent");
   assert.equal(qb.id, "qbittorrent");
+  assert.equal(qb.enabled, true);
   assert.equal(qb.proto, "tcp");
   assert.deepEqual(qb.dnat, { mode: "follow", host: "192.168.77.10", port: 0 });
   assert.deepEqual(qb.steps.map((s) => [s.type, s.stage]), [["app", "sync"], ["notify", "notify"]]);
@@ -599,11 +600,7 @@ test("issue helpers split paths by editor and field", () => {
   assert.deepEqual(lines(" a \n\n b\n"), ["a", "b"]);
 });
 
-test("headerState and splitAddr", () => {
-  assert.equal(headerState(true, true, null), "running");
-  assert.equal(headerState(false, false, null), "disabled");
-  assert.equal(headerState(true, false, null), "error");
-  assert.equal(headerState(null, null, null), "unknown");
+test("splitAddr", () => {
   assert.deepEqual(splitAddr("203.0.113.5:41001"), { ip: "203.0.113.5", port: "41001" });
 });
 
@@ -658,12 +655,7 @@ test("runSummary reads mapping, linkage and notices from the event alone", () =>
   assert.equal(runSummary({ running: true }, null, eventOf({ notice: "已通知" })).notice.code, "legacy");
 });
 
-test("statusWarnings and shownAddress", () => {
-  const failed = eventOf({ ok: false, steps: [stepResult({ status: "failed" })] });
-  assert.deepEqual(statusWarnings(statusOf([ruleStatus({ last_event: failed })])), ["linkage:qb"]);
-  assert.deepEqual(statusWarnings(statusOf([ruleStatus({ enabled: false, phase: "failing", last_event: failed })])), []);
-  assert.deepEqual(statusWarnings(statusOf([], { persist: { ok: false, message: "x", degraded: "" } })), ["persist"]);
-  assert.deepEqual(statusWarnings(statusOf([], { persist: { ok: true, message: "", degraded: "bad" } })), ["degraded"]);
+test("shownAddress", () => {
   assert.deepEqual(shownAddress(ruleStatus({})), { addr: ADDR, current: true });
   assert.deepEqual(shownAddress(ruleStatus({ phase: "failing", current: null, last_mapped: ADDR })), { addr: ADDR, current: false });
   assert.equal(shownAddress(ruleStatus({ current: null, mapped: null, history: [] })), null);

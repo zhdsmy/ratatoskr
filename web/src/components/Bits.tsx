@@ -107,7 +107,7 @@ export function StepReason({ step }: { step: StepResult }) {
           {reason && (target || kept) && " · "}
           {target ? (
             <span>
-              {tr(kept ? "events.keptTarget" : "events.target")}{" "}
+              {tr(kept ? "events.keptTarget" : "overview.dnatTarget")}{" "}
               <span data-raw-value="true" className="font-mono wrap-anywhere">{target}</span>
             </span>
           ) : kept ? (
@@ -312,7 +312,7 @@ export function EventItem({ ev, as: Tag = "div" }: { ev: EventRecord; as?: "div"
       {legacyDnat && <p className="text-xs text-kumo-subtle">{tr("events.legacyDnat")}</p>}
       {deliveries.length > 0 ? (
         <div className="grid gap-1.5">
-          <p className="text-xs font-medium text-kumo-subtle">{tr("events.deliveries")}</p>
+          <p className="text-xs font-medium text-kumo-subtle">{tr("rule.alerts")}</p>
           <ul className="grid gap-2">
             {deliveries.map((d, i) => <DeliveryLine key={`${d.kind}:${i}`} d={d} />)}
           </ul>

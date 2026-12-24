@@ -1,17 +1,18 @@
-// The run record of one rule, opened in place in the rule list: the current
-// mapping and target, the last run as recorded, and older runs on demand.
+// The details of one rule, opened in place in the rule list: what to do by
+// hand, raw errors, the last sync as recorded, and older ones on demand.
 // Static: nothing moves, nothing replays, nothing opens or scrolls by itself.
-import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState, type Ref } from "react";
+import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState } from "react";
 import { Badge } from "@cloudflare/kumo/components/badge";
 import { Banner } from "@cloudflare/kumo/components/banner";
 import { Button } from "@cloudflare/kumo/components/button";
 import { useApp } from "../../app/context";
-import { EventItem } from "../../components/Bits";
+import { Ago, EventItem } from "../../components/Bits";
 import { RunJump, RunLine, useRunText } from "../../components/RunSummary";
+import { DetailItem, DetailList } from "../../components/SectionCard";
 import { eventKey, formatTime, newerEvent, olderEvents, runSummary, SEVERITY_VARIANT, shownAddress } from "../../core/format";
 import { translateOr } from "../../i18n";
-import type { EventRecord, RuleStatus } from "../../core/types";
-import { AddressLine, TargetLine } from "../OverviewPage";
+import type { EventRecord, Rule, RuleStatus } from "../../core/types";
+import { useAction } from "../home/useAction";
 
 /** Who an event is, across revisions: its seq, else (old events) its place in the list. */
 function identity(ev: EventRecord, i: number): string {
@@ -102,7 +103,7 @@ function History({
   // A new run or a receipt that changed any run: read the list again, but
   // only while it is open and on screen; a hidden page catches up on return.
   const shownKey = useRef(watch);
-  const onScreen = open && tab === "rules" && visible;
+  const onScreen = open && tab === "overview" && visible;
   useEffect(() => {
     if (!onScreen) return;
     if (shownKey.current === watch && eventsRef.current !== null) return;
@@ -181,7 +182,7 @@ function History({
                         })
                       }
                     >
-                      {isOpen ? t("common.collapse") : t("run.details")}
+                      {isOpen ? t("common.collapse") : t("common.details")}
                     </Button>
                   </div>
                   {!isOpen && sum.linkage.code === "failed" && <RunLine sum={sum} />}
@@ -204,69 +205,98 @@ function OlderBadge({ ev }: { ev: EventRecord }) {
 
 export function RuleRunPanel({
   id,
-  ruleId,
-  name,
+  rule,
   live,
-  headingRef,
 }: {
   id: string;
-  ruleId: string;
-  name: string;
-  /** The rule's status; null when the daemon does not run or has no session for it. */
+  rule: Rule;
+  /** The rule's status; null when the service does not run or does not have the rule yet. */
   live: RuleStatus | null;
-  headingRef?: Ref<HTMLHeadingElement>;
 }) {
-  const { running, status, statusTime, statusLost, t } = useApp();
-  const { mapping } = useRunText();
+  const { lang, running, status, statusTime, statusLost, statusLive, t } = useApp();
+  const { pending, run } = useAction();
   const headingId = useId();
   // The newest run: from the status, or from the history read if that is newer.
   const [head, setHead] = useState<EventRecord | null>(null);
   const onEvents = useCallback((events: EventRecord[]) => setHead(events[0] ?? null), []);
   const ev = newerEvent(live?.last_event ?? null, head);
   const sum = runSummary({ running }, live, ev);
-  const shown = shownAddress(live);
+  // Writes wait until the daemon confirmed the status shown.
+  const ready = running === true && statusLive && rule.enabled && live !== null;
+  const canResync = ready && !live.busy && shownAddress(live)?.current === true;
+  const active = rule.enabled ? live : null;
+  const raw = (variant: "error" | "alert", title: string, text: string) => (
+    <Banner
+      variant={variant}
+      size="sm"
+      title={title}
+      description={<span data-raw-value="true" lang="zh-CN">{text}</span>}
+    />
+  );
   return (
     <section
       id={id}
       aria-labelledby={headingId}
       className="@container/run grid min-w-0 gap-3 border-t border-kumo-line pt-3"
     >
-      <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1">
-        <h3 id={headingId} ref={headingRef} tabIndex={-1} className="text-sm font-semibold text-kumo-strong outline-none focus-visible:ring-2 focus-visible:ring-kumo-ring rounded">
-          {t("run.title", { name })}
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <h3 id={headingId} tabIndex={-1} className="text-sm font-semibold text-kumo-strong outline-none focus-visible:ring-2 focus-visible:ring-kumo-ring rounded">
+          {t("run.title", { name: rule.name || rule.id })}
         </h3>
-        <span className="flex flex-wrap items-center gap-2 text-xs text-kumo-subtle">
-          <Badge variant={SEVERITY_VARIANT[sum.mapping.severity]}>{mapping(sum)}</Badge>
+        <div className="flex flex-wrap items-center gap-2">
+          <Button
+            size="sm"
+            variant="secondary"
+            loading={pending === "probe"}
+            disabled={!ready || pending !== null}
+            onClick={() => void run("probe", "probe", { rule: rule.id }, t("overview.probeSent"))}
+          >
+            {t("overview.probe")}
+          </Button>
+          <Button
+            size="sm"
+            variant="secondary"
+            loading={pending === "resync"}
+            disabled={!canResync || pending !== null}
+            onClick={() => void run("resync", "resync", { rule: rule.id }, t("overview.resyncSent"))}
+          >
+            {t("overview.resync")}
+          </Button>
+        </div>
+      </div>
+      {active?.error && raw(
+        "error",
+        active.phase === "conflict" && active.conflict ? translateOr(lang, "conflict", active.conflict) : translateOr(lang, "phase", active.phase),
+        active.error,
+      )}
+      {active?.keepalive && raw("alert", t("run.keepalive"), active.keepalive)}
+      {active?.quorum?.warning && raw("alert", t("run.quorum"), active.quorum.warning)}
+      <DetailList>
+        <DetailItem label={t("rule.localPort")}>
+          <span className="tabular-nums">{rule.local_port}</span>
+        </DetailItem>
+        {active && active.since > 0 && status && (
+          <DetailItem label={t("run.since")}>
+            <span className="tabular-nums">
+              {formatTime(active.since)} · <Ago secs={active.since} now={status.now} />
+            </span>
+          </DetailItem>
+        )}
+        {active?.proto === "tcp" && !!active.target_checked && active.target_ok !== null && (
+          <DetailItem label={t("run.target")}>
+            <span className="tabular-nums">{formatTime(active.target_checked)}</span>
+          </DetailItem>
+        )}
+      </DetailList>
+      <div className="grid gap-2">
+        <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1 text-xs text-kumo-subtle">
+          <h4 className="font-medium">{t("overview.lastSync")}</h4>
           {statusTime > 0 && running && (
             <span className="tabular-nums">
               {t(statusLost ? "run.statusOld" : "overview.statusAt", { time: formatTime(Math.floor(statusTime / 1000)) })}
             </span>
           )}
-        </span>
-      </div>
-      {live && status && (
-        <dl className="grid gap-x-6 gap-y-3 @[32rem]/run:grid-cols-[minmax(0,1fr)_minmax(0,1fr)]">
-          <div className="grid min-w-0 content-start gap-1">
-            <dt className="text-xs font-medium text-kumo-subtle">
-              {shown && !shown.current ? t("overview.lastMapped") : t("run.mapping")}
-            </dt>
-            <dd className="grid min-w-0 gap-1 text-sm">
-              <AddressLine rule={live} />
-              {live.since > 0 && shown?.current && (
-                <span className="text-xs text-kumo-subtle tabular-nums">{t("run.mappedAt", { time: formatTime(live.since) })}</span>
-              )}
-            </dd>
-          </div>
-          <div className="grid min-w-0 content-start gap-1">
-            <dt className="text-xs font-medium text-kumo-subtle">{t("run.target")}</dt>
-            <dd className="min-w-0 text-sm">
-              <TargetLine rule={live} />
-            </dd>
-          </div>
-        </dl>
-      )}
-      <div className="grid gap-2">
-        <h4 className="text-xs font-medium text-kumo-subtle">{t("run.last")}</h4>
+        </div>
         {live?.busy && <p className="text-xs text-kumo-subtle">{t("run.busy")}</p>}
         {ev ? (
           <>
@@ -274,11 +304,11 @@ export function RuleRunPanel({
             <RunJump sum={sum} />
           </>
         ) : (
-          <p className="text-sm text-kumo-subtle">{running ? t("run.none") : t("run.noLive")}</p>
+          <p className="text-sm text-kumo-subtle">{t(running ? "summary.linkage.none" : "run.noLive")}</p>
         )}
       </div>
       <History
-        ruleId={ruleId}
+        ruleId={rule.id}
         latest={ev}
         watch={`${live?.history_rev ?? 0}:${eventKey(live?.last_event)}`}
         onEvents={onEvents}

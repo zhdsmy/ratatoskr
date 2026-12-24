@@ -10,6 +10,8 @@ import { reasonKey, stepTitle } from "./Bits";
 
 export function useRunText() {
   const { lang, t } = useApp();
+  /** The text of the first of `keys` that exists. */
+  const first = (...keys: string[]) => t(keys.find(hasKey) as MessageKey);
 
   /** Why a step failed or was skipped, from its codes only. */
   const why = (step: StepResult): string => {
@@ -22,7 +24,7 @@ export function useRunText() {
   /** The run in one sentence: the failure first, else how it ended. */
   const sentence = (sum: RunSummary): string => {
     const { linkage } = sum;
-    let text = t(`summary.linkage.${linkage.code}` as MessageKey);
+    let text = first(`summary.linkage.${linkage.code}`, `summary.badge.${linkage.code}`);
     if ((linkage.code === "failed" || linkage.code === "staleFailed") && linkage.first) {
       const step = stepTitle(linkage.first, lang);
       const reason = why(linkage.first);
@@ -42,10 +44,7 @@ export function useRunText() {
   };
 
   // Mapping codes that are session phases read as the phase.
-  const mapping = (sum: RunSummary): string => {
-    const own = `summary.mapping.${sum.mapping.code}`;
-    return t((hasKey(own) ? own : `phase.${sum.mapping.code}`) as MessageKey);
-  };
+  const mapping = (sum: RunSummary): string => first(`summary.mapping.${sum.mapping.code}`, `phase.${sum.mapping.code}`);
 
   /** Every kind of notification outcome when there is more than one, e.g. "1 failed · 1 sending". */
   const counts = (sum: RunSummary): string => {

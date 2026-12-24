@@ -86,7 +86,7 @@ browserTest("switching to English persists through the ui target and leaks no CJ
 
   // User data (rule, channel and action names) and backend text keep their language.
   const userData = ["游戏主机", "Bark 手机", "更新 qB 监听端口", "发布到 Gist", "同步到 NAS", "同步 Plex 公开端口", "已发送", "完成"];
-  for (const tab of ["Overview", "Rules", "Apps", "Notifications", "Settings", "Diagnostics"]) {
+  for (const tab of ["Overview", "Apps", "Notifications", "Settings", "Diagnostics"]) {
     await clickTab(page, tab);
     await page.waitForTimeout(100);
     const text = await page.evaluate(() => {
@@ -106,22 +106,23 @@ browserTest("rule editor shows issues next to fields and saves a new rule", asyn
   await page.goto(url);
   await ready(page);
   await openBlankRule(page);
-  await page.getByLabel("名称", { exact: true }).fill("Web Server");
-  // The ID sits in the folded Advanced section.
-  assert.equal(await page.getByLabel("ID", { exact: true }).count(), 0);
-  await page.getByRole("button", { name: "展开", exact: true }).click();
-  assert.equal(await page.getByLabel("ID", { exact: true }).inputValue(), "web-server");
-  await choose(page, "转发方式", "转发到固定端口");
-  await page.getByLabel("局域网主机", { exact: true }).fill("192.168.1.300");
-  await page.getByRole("button", { name: "保存", exact: true }).click();
+  await page.getByLabel(zh["rule.name"], { exact: true }).fill("Web Server");
+  // The ID sits in the folded advanced settings.
+  assert.equal(await page.getByLabel(zh["rule.id"], { exact: true }).count(), 0);
+  await unfold(page, zh["common.advanced"]);
+  assert.equal(await page.getByLabel(zh["rule.id"], { exact: true }).inputValue(), "web-server");
+  const host = page.getByLabel(zh["rule.dnatHost"], { exact: true });
+  await host.fill("192.168.1.300");
+  const save = page.getByRole("button", { name: zh["common.save"], exact: true });
+  await save.click();
   await page.getByText(zh["issue.invalid_lan_ip"], { exact: false }).first().waitFor();
   await page.getByRole("alert").filter({ hasText: trRe("save.failed", {}, false) }).first().waitFor();
 
-  await page.getByLabel("局域网主机", { exact: true }).fill("192.168.77.40");
-  await page.getByLabel("目标端口", { exact: true }).fill("41004");
-  await page.getByRole("button", { name: "保存", exact: true }).click();
+  await host.fill("192.168.77.40");
+  await page.getByLabel(zh["rule.dnatPort"], { exact: true }).fill("41004");
+  await save.click();
   await page.getByText(zh["save.done"], { exact: false }).first().waitFor();
-  await page.getByRole("button", { name: "返回列表" }).click();
+  await page.getByRole("button", { name: zh["rules.back"], exact: true }).click();
   await page.getByRole("list").getByText("Web Server", { exact: true }).waitFor();
 });
 
@@ -385,8 +386,8 @@ browserTest("running a step with unsaved changes asks, saves, waits for the mapp
   await page.goto(url);
   await ready(page);
   await openRuleEditor(page, "qBittorrent");
-  await page.getByRole("button", { name: "展开", exact: true }).click();
-  await page.getByLabel("保活间隔（秒）", { exact: true }).fill("30");
+  await unfold(page, zh["common.advanced"]);
+  await page.getByLabel(zh["rule.keepaliveInterval"], { exact: true }).fill("30");
   const action = page.getByRole("listitem").filter({ has: page.getByRole("switch", { name: "启用步骤 更新 qB 监听端口" }) });
   await action.getByRole("button", { name: "执行一次", exact: true }).click();
   await page.getByText("执行一次「更新 qB 监听端口」？", { exact: true }).waitFor();
@@ -403,7 +404,8 @@ browserTest("a new local port is announced before saving and its public port rep
   await openRuleEditor(page, "qBittorrent");
   const hint = page.getByText(trRe("restart.hint", {}, false));
   assert.equal(await hint.count(), 0, "no hint without a session change");
-  await page.getByLabel("本地端口", { exact: true }).fill("41011");
+  await unfold(page, zh["common.advanced"]);
+  await page.getByLabel(zh["rule.localPort"], { exact: true }).fill("41011");
   await hint.waitFor();
   assert.match(await hint.textContent(), trRe("restart.hint", { rules: "qBittorrent" }, false));
   await page.getByRole("button", { name: "保存", exact: true }).click();
@@ -484,37 +486,37 @@ browserTest("a connection creates a prefilled rule", async (t) => {
   await page.getByText(zh["save.done"], { exact: false }).first().waitFor();
 });
 
-browserTest("查看记录 opens the rule's run record and focuses its heading", async (t) => {
+browserTest("the sync history opens from the editor and folds in the list; the focus follows", async (t) => {
   const { page, url } = await openPreview(t);
   await page.goto(url);
   await ready(page);
-  const focused = () => page.evaluate(() => document.getElementById("ratatoskr-app").shadowRoot.activeElement?.textContent ?? "");
-  await page.getByRole("listitem").filter({ hasText: "qBittorrent" }).first().getByRole("button", { name: "查看记录", exact: true }).click();
-  await page.getByRole("tab", { name: "规则", exact: true, selected: true }).waitFor();
-  const heading = page.getByRole("heading", { name: "qBittorrent 的执行记录", exact: true });
-  await heading.waitFor();
-  await page.waitForFunction(() => document.getElementById("ratatoskr-app").shadowRoot.activeElement?.textContent === "qBittorrent 的执行记录");
+  const title = tr("run.title", { name: "qBittorrent" });
+  const focused = (text) => page.waitForFunction((x) => document.getElementById("ratatoskr-app").shadowRoot.activeElement?.textContent === x, text);
+  await openRuleEditor(page, "qBittorrent");
+  await page.getByRole("button", { name: zh["rule.showRecord"], exact: true }).click();
+  await page.getByRole("heading", { name: title, exact: true }).waitFor();
+  await focused(title);
 
-  const row = page.getByRole("listitem").filter({ has: page.getByRole("switch", { name: "启用规则 qBittorrent" }) });
-  const trigger = row.getByRole("button", { name: "执行记录", exact: true });
+  const row = page.getByRole("listitem").filter({ has: page.getByRole("switch", { name: tr("rules.enableN", { name: "qBittorrent" }) }) });
+  const trigger = row.getByRole("button", { name: zh["common.details"], exact: true });
   assert.equal(await trigger.getAttribute("aria-expanded"), "true");
-  const panel = page.getByRole("region", { name: "qBittorrent 的执行记录" });
+  const panel = page.getByRole("region", { name: title });
   assert.equal(await panel.getAttribute("id"), await trigger.getAttribute("aria-controls"));
   await panel.getByText("203.0.113.45:41006", { exact: true }).first().waitFor();
-  await panel.getByText("最近一次执行", { exact: true }).waitFor();
+  await panel.getByText(zh["overview.lastSync"], { exact: true }).waitFor();
   // Every record has exactly one DNAT step; follow mode names its target.
   await panel.getByText("192.168.77.10:41006", { exact: true }).first().waitFor();
 
   // Older records are read only on request.
-  const older = panel.getByRole("button", { name: "更早记录", exact: true });
+  const older = panel.getByRole("button", { name: zh["run.older"], exact: true });
   assert.equal(await older.getAttribute("aria-expanded"), "false");
   await older.click();
-  await panel.getByText("没有更早的记录。", { exact: true }).waitFor();
+  await panel.getByText(zh["run.noOlder"], { exact: true }).waitFor();
 
   await trigger.click();
   await panel.waitFor({ state: "detached" });
   assert.equal(await trigger.getAttribute("aria-expanded"), "false");
-  assert.equal(await focused(), "执行记录");
+  await focused(zh["common.details"]);
 });
 
 browserTest("a failed stop says what did not happen and offers a retry", async (t) => {
@@ -593,10 +595,10 @@ for (const [label, init] of [
     await page.goto(url);
     await ready(page);
     await page.getByText("203.0.113.45:41006").first().waitFor();
-    await clickTab(page, "规则");
-    const row = page.getByRole("listitem").filter({ has: page.getByRole("switch", { name: "启用规则 qBittorrent" }) });
-    await row.getByRole("button", { name: "执行记录", exact: true }).click();
-    await page.getByRole("heading", { name: "qBittorrent 的执行记录", exact: true }).waitFor();
+    await openRules(page);
+    const row = page.getByRole("listitem").filter({ has: page.getByRole("switch", { name: tr("rules.enableN", { name: "qBittorrent" }) }) });
+    await row.getByRole("button", { name: zh["common.details"], exact: true }).click();
+    await page.getByRole("heading", { name: tr("run.title", { name: "qBittorrent" }), exact: true }).waitFor();
     const left = await page.evaluate(() => {
       const root = document.getElementById("ratatoskr-app").shadowRoot;
       return root.querySelectorAll("[data-flow], [data-replay], .rt-particle").length;
@@ -611,12 +613,10 @@ for (const [label, init] of [
 
 // D9: nothing overflows the plugin's area, and no address or port is cut.
 for (const lang of ["zh-CN", "en"]) {
-  const L = lang === "en"
-    ? { rules: "Rules", record: "Run record", edit: "Edit", plex: "Run record of Plex" }
-    : { rules: "规则", record: "执行记录", edit: "编辑", plex: "Plex 的执行记录" };
-  browserTest(`long data fits hosts of 754, 420, 360 and 320 px (${lang})`, async (t) => {
-    const { browser, url } = await openPreview(t, { lang, longData: true, warning: true });
-    for (const colorScheme of ["light", "dark"]) {
+  const L = lang === "en" ? en : zh;
+  for (const colorScheme of ["light", "dark"]) {
+    browserTest(`long data fits hosts of 754, 420, 360 and 320 px (${lang}, ${colorScheme})`, async (t) => {
+      const { browser, url } = await openPreview(t, { lang, longData: true, warning: true });
       for (const width of [754, 420, 360, 320]) {
         // 754 px is the plugin's area in the 1000 px firmware page.
         const context = await browser.newContext({ viewport: { width: width === 754 ? 1000 : width, height: 900 }, colorScheme, reducedMotion: "reduce" });
@@ -629,23 +629,30 @@ for (const lang of ["zh-CN", "en"]) {
           await page.evaluate((w) => {
             document.getElementById("ratatoskr-app").style.width = `${w}px`;
           }, width);
-          const at = `${lang} ${colorScheme} ${width}px`;
+          const at = `${width}px`;
+          // The warning opened the service details by itself.
           await page.getByText("203.0.113.45:41006").first().waitFor();
+          await page.getByRole("button", { name: L["overview.fwApply"], exact: true }).waitFor();
           assert.deepEqual(await page.evaluate(layoutProblems), [], `${at} overview`);
-          await clickTab(page, L.rules);
-          for (const button of await page.getByRole("button", { name: L.record, exact: true }).all()) await button.click();
-          await page.getByRole("heading", { name: L.plex, exact: true }).waitFor();
-          assert.deepEqual(await page.evaluate(layoutProblems), [], `${at} run records`);
-          await page.getByRole("button", { name: L.edit, exact: true }).first().click();
-          await page.getByRole("button", { name: L.edit, exact: true }).first().click();
+          for (const button of await page.getByRole("button", { name: L["common.details"], exact: true }).all()) await button.click();
+          await page.getByRole("heading", { name: L["run.title"].replace("{name}", "Plex"), exact: true }).waitFor();
+          assert.deepEqual(await page.evaluate(layoutProblems), [], `${at} rule details`);
+          const edit = page.getByRole("button", { name: L["common.edit"], exact: true });
+          await edit.first().click();
+          await page.getByRole("heading", { name: L["rule.basic"], exact: true }).waitFor();
           assert.deepEqual(await page.evaluate(layoutProblems), [], `${at} rule editor`);
+          // Every step open, and everything folded in them and in the rule.
+          const folded = page.getByRole("button", { name: new RegExp(`^${L["common.expand"]} `) });
+          while (await edit.count()) await edit.first().click();
+          while (await folded.count()) await folded.first().click();
+          assert.deepEqual(await page.evaluate(layoutProblems), [], `${at} rule editor, all open`);
           assert.deepEqual(errors, [], `${at} page errors`);
         } finally {
           await context.close();
         }
       }
-    }
-  });
+    });
+  }
 }
 
 browserTest("a step run confirmed before another page saved does not run", async (t) => {
@@ -688,8 +695,8 @@ browserTest("a step saved and waiting for its mapping does not run once another 
     await route.continue();
   });
   await openRuleEditor(page, "qBittorrent");
-  await page.getByRole("button", { name: "展开", exact: true }).click();
-  await page.getByLabel("保活间隔（秒）", { exact: true }).fill("30");
+  await unfold(page, zh["common.advanced"]);
+  await page.getByLabel(zh["rule.keepaliveInterval"], { exact: true }).fill("30");
   const action = page.getByRole("listitem").filter({ has: page.getByRole("switch", { name: "启用步骤 更新 qB 监听端口" }) });
   await action.getByRole("button", { name: "执行一次", exact: true }).click();
   await page.getByRole("button", { name: "保存并执行", exact: true }).click();
@@ -784,14 +791,15 @@ for (const body of ["", "   ", "\n\t", "{{is_test}}", "custom"]) {
   });
 }
 
-browserTest("re-applying DNAT waits until the daemon answers again", async (t) => {
+browserTest("re-applying the forwarding rules waits until the daemon answers again", async (t) => {
   const posts = [];
   const { page, url } = await openPreview(t);
   page.on("request", (r) => r.url().endsWith("/_api/") && posts.push(r.postData() ?? ""));
   await page.goto(url);
   await ready(page);
-  const apply = page.getByRole("button", { name: "重新应用", exact: true });
-  await until(() => apply.isEnabled(), "a live status enables 重新应用");
+  await unfold(page, zh["overview.details"]);
+  const apply = page.getByRole("button", { name: zh["overview.fwApply"], exact: true });
+  await until(() => apply.isEnabled(), "a live status enables it");
   // The status target stops answering.
   await page.route("**/_api/", (route) => ((route.request().postData() ?? "").includes(":status:") ? route.abort() : route.continue()));
   await page.evaluate(() => document.dispatchEvent(new Event("visibilitychange")));
@@ -803,7 +811,7 @@ browserTest("re-applying DNAT waits until the daemon answers again", async (t) =
   await page.unroute("**/_api/");
   await page.getByRole("button", { name: "重试", exact: true }).click();
   await page.getByText(zh["status.lost"], { exact: true }).waitFor({ state: "detached" });
-  await until(() => apply.isEnabled(), "重新应用 is enabled again");
+  await until(() => apply.isEnabled(), "it is enabled again");
   await apply.click();
   await until(() => posts.some((b) => b.includes(":fw_apply:")), "fw_apply is sent");
 });

@@ -561,6 +561,8 @@ export function createPreviewServer({
   lifeBusy = false,
   // test_step answers config_stale this many times first (the daemon has not loaded the file yet).
   staleTests = 0,
+  // Laid over what `status` reports, for states no other option has: top-level fields, `fw`, `persist`, and `rules` by ID.
+  statusPatch = {},
 
   // ---- The apps, the devices and the diagnostics ----
   // What `lan_hosts` lists; an empty list is a router that knows no device, null a backend without the target.
@@ -849,7 +851,7 @@ export function createPreviewServer({
   }
 
   function status() {
-    const rules = config.rules.map(ruleStatus);
+    const rules = config.rules.map((rule, i) => ({ ...ruleStatus(rule, i), ...statusPatch.rules?.[rule.id] }));
     // The follow rule whose last switch found its forward shadowed.
     const follow = shadowed ? config.rules.find((r) => r.enabled && r.dnat.mode === "follow" && mappings.has(r.id)) : undefined;
     snapshotSeq += 1;
@@ -864,6 +866,7 @@ export function createPreviewServer({
       now: nowSec(),
       wan: config.general.wan_interface || "ppp0",
       clock: true,
+      ...statusPatch,
       fw: {
         ok: !follow,
         message: follow ? `转发被拦截：${shadowLine(follow)}` : "",
@@ -874,8 +877,9 @@ export function createPreviewServer({
         forwards: rules.filter((r) => r.dnat && r.id !== follow?.id).length,
         forward_dnat: true,
         forward_detail: "",
+        ...statusPatch.fw,
       },
-      persist: { ok: true, message: "", degraded: "", quarantine_failed: false, held: 0 },
+      persist: { ok: true, message: "", degraded: "", quarantine_failed: false, held: 0, ...statusPatch.persist },
       rules,
       apps: config.apps.map(appStatus),
       notify: config.notify.channels.length > 0
