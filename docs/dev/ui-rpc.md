@@ -82,7 +82,7 @@
 | `plex_link` | a | `{"app": id}` | 见下文 |
 | `ui` | s | `{"lang": "zh-CN" \| "en", "mode": "dark" \| "light" \| "system"}` | 同输入 |
 
-`probe`、`resync`、`fw_apply`、`test_step` 需要守护进程在运行，否则返回错误「守护进程未运行」（`not_running`）。`test_step`、`test_channel`、`app_check`、`plex_link` 只读取已保存的配置：页面在测试或关联前先保存。`test_step` 和 `test_channel` 还要带上页面确认时的 `config_version`，只按这一版配置执行，见下文「`test_step`」。`test_channel` 不经过守护进程，守护进程没有运行时也能用。
+`probe`、`resync`、`fw_apply`、`test_step` 需要守护进程在运行，否则返回错误「后台服务没有运行」（`not_running`）。`test_step`、`test_channel`、`app_check`、`plex_link` 只读取已保存的配置：页面在测试或关联前先保存。`test_step` 和 `test_channel` 还要带上页面确认时的 `config_version`，只按这一版配置执行，见下文「`test_step`」。`test_channel` 不经过守护进程，守护进程没有运行时也能用。
 
 ### `load`
 
@@ -121,7 +121,7 @@
 - 用户主动查看脚本时，`inspect_step` 返回只读参考。配置内所有非空秘密按 UTF-8 字节数从长到短替换成 `***`，包括 1 至 3 字节的值。未登记的内嵌凭据可能仍可见。回复的配置版本必须匹配，期间编辑、切换或关闭步骤会使迟到回复失效。保存及保存后测试使用编辑框草稿，展示用掩码不会写回脚本。
 - 保存时脚本留空提交表示保留已存的原文。要清空，把脚本路径放进 `save` 的 `clear`；`fresh` 里的步骤不继承原文。
 
-`wan` 是实际使用的 WAN 接口：配置了 `general.wan_interface` 就是它，否则是自动检测的结果。`auto_wan` 总是自动检测的结果，页面用它显示「自动（ppp0）」。读不了 nvram 时，自动检测的结果和 `lan_ip` 为空字符串，诊断里有原因。
+`wan` 是实际使用的 WAN 接口：配置了 `general.wan_interface` 就是它，否则是自动检测的结果。`auto_wan` 总是自动检测的结果，页面用它显示「自动识别（当前 ppp0）」。读不了 nvram 时，自动检测的结果和 `lan_ip` 为空字符串，诊断里有原因。
 
 `lan_ip` 是路由器的局域网地址（nvram `lan_ipaddr`），引导文字用它。`defaults.templates` 是内置模板：配置里的模板为空时用它们，页面用它们做占位和「恢复默认」。
 
@@ -222,7 +222,7 @@
 | `no_mapping` | 会话当前没有有效映射（`RuleStatus.current` 为 `null`）。所有步骤都要当前映射，通知步骤也一样 |
 | `timeout` | 900 秒内没有结果 |
 
-拿不到配置锁时返回普通错误（「配置锁：…」）。后端不会用 `0.0.0.0:0` 或已保存的旧映射执行。`StepResult.message` 只是受控的摘要，见 §8「状态」末尾。
+拿不到配置锁时返回普通错误（「配置正被别的操作占用，稍后再试：…」）。后端不会用 `0.0.0.0:0` 或已保存的旧映射执行。`StepResult.message` 只是受控的摘要，见 §8「状态」末尾。
 
 ### `test_channel`
 
@@ -413,7 +413,7 @@
 
 步骤和通知的文本用 `{{name}}` 引用变量。各处可用的变量见 `load.template_vars`：
 
-- `notify`：通知标题和正文、Bark `copy`、Webhook 正文（Webhook 正文里的值按 JSON 字符串转义）。另有 `{{headline}}`（事件的一句话说明）、`{{note}}`（规则备注）、`{{down_for}}`（中断时长）、`{{error}}`（STUN 错误）、`{{is_test}}`（`test_channel` 和 `test_step` 发出的测试通知为 `true`，否则为空）。Webhook 的测试请求另带头 `X-Ratatoskr-Test: 1`，覆盖同名的自定义头。一行里的变量全部为空时，这一行不发送
+- `notify`：通知标题和正文、Bark `copy`、Webhook 正文（Webhook 正文里的值按 JSON 字符串转义）。另有 `{{headline}}`（事件的一句话说明）、`{{note}}`（规则备注）、`{{down_for}}`（中断时长）、`{{error}}`（STUN 错误，或应用登录失败的原因）、`{{is_test}}`（`test_channel` 和 `test_step` 发出的测试通知为 `true`，否则为空）。Webhook 的测试请求另带头 `X-Ratatoskr-Test: 1`，覆盖同名的自定义头。一行里的变量全部为空时，这一行不发送
 - `url`：HTTP 步骤的 URL，值会做百分号编码
 - `text`：请求体、头的值、Webhook 正文
 - `gist`：Gist 内容。变量同 `text`，另有 `{{secret}}`，取步骤自己的秘密字段 `secret`（例如代理密码）。内容用了 `{{secret}}` 而 `secret` 没有值时，保存报 `required`
@@ -555,7 +555,7 @@
 - `seq`：全局递增的事件编号，重启后继续增长。
 - `gen`：这次运行对应的映射代次。同一个地址 A→B→A 时，第二次 A 是新的代次，会重新执行流程。
 - 快照字段，记录事件发生时的规则设置：`proto`、`local_port`、`dnat_mode`（`none`/`fixed`/`follow`）、`alerts`（`default`、`off` 或 `custom:N`，N 是渠道数）。
-- `notice`：系统通知处理结果的中文摘要，例如「已排队」「已通知」「部分渠道已通知」「通知发送失败」「已并入通知步骤」「同一失败已通知过」。没有系统通知时为空。新事件以 `notice_delivery` 为准；旧事件只有 `notice`，它不证明送达，页面显示为「旧版记录，未记录送达情况」。
+- `notice`：系统通知处理结果的中文摘要，例如「已排队」「已通知」「部分渠道已通知」「通知发送失败」「已并入通知步骤」「同一失败已通知过」。没有系统通知时为空。新事件以 `notice_delivery` 为准；旧事件只有 `notice`，它不证明送达，页面显示为「旧版记录，没有送达结果」。
 - `rev`：同一事件的修订号。通知回执到达后守护进程更新 `notice_delivery` 并把 `rev` 加 1；`seq` 不变。页面比较 `(seq, rev)` 判断记录是否更新过。
 - `notice_delivery`：系统通知按类别的送达记录，没有系统通知时省略。每项：
 
@@ -612,7 +612,7 @@
 - `dnat_mode`：只在 DNAT 结果（`type` 和 `stage` 都是 `dnat`）上出现，`none`、`fixed`、`follow`。新事件恰有一条 DNAT 结果，位于同步和发布之间。
 - `target`：DNAT 结果的目标 `host:port`：核对或切换成功时是确认的目标；`sync_failed` 时是沿用的旧目标。
 - `params`：结果的结构化数据，页面用它代入说明文字。DNAT 成功时是 `{"target": "host:port"}`；通知步骤是 `{"total": 总渠道数, "attempts": {渠道 id: 次数}, "sent": [渠道 id], "pending": [未结算的渠道 id], "failed": [{"id": 渠道 id, "code": 原因码, "error": 去掉秘密的说明}]}`。旧记录可缺字段。摘要优先按步骤和系统通知中的逐渠道结果计数，并入步骤的投递只计一次。
-- `timed`：为 true 时 `ms` 是这一步实际执行的耗时；没执行的步骤（跳过）没有这个字段，`ms` 不可用来排时间线。`message` 不包含脚本或 SSH 的原始输出：成功是「完成（退出码 0）」，失败是「退出码 N」「超时」或「被信号终止」；SSH 已知的连接错误加一句固定说明（例如提示先在「SSH」中信任主机）。
+- `timed`：为 true 时 `ms` 是这一步实际执行的耗时；没执行的步骤（跳过）没有这个字段，`ms` 不可用来排时间线。`message` 不包含脚本或 SSH 的原始输出：成功是「完成（退出码 0）」，失败是「退出码 N」「超时」或「被信号终止」；SSH 已知的连接错误加一句固定说明（例如提示到「设置」里信任主机）。
 
 ### `app_check`
 

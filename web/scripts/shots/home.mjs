@@ -25,11 +25,11 @@ const editAll = async (page) => {
 // Everything the home page can complain about at once.
 const trouble = {
   clock: false,
-  fw: { ok: false, message: "缺少跳转规则", forward_dnat: false, warnings: ["-A PREROUTING -i ppp0 -p tcp --dport 41002 -j DNAT --to-destination 192.168.77.99:32400"] },
+  fw: { ok: false, message: "ppp0 上缺少插件的转发入口", forward_dnat: false, warnings: ["-A PREROUTING -i ppp0 -p tcp --dport 41002 -j DNAT --to-destination 192.168.77.99:32400"] },
   persist: { ok: false, message: "写入 state.json 失败：设备上没有空间", held: 3 },
   rules: {
     qb: { phase: "conflict", conflict: "external", current: null, error: "端口 41001 已被其他程序占用" },
-    plex: { target_ok: false, keepalive: "www.example.com:80 连接超时" },
+    plex: { target_ok: false, keepalive: "www.example.com:80：请求超时" },
   },
 };
 

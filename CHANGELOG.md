@@ -70,6 +70,11 @@ All notable changes are listed here. Versions follow [Semantic Versioning](https
 - The last problem alert on the Notifications tab gave its reason twice,
   showed the channel's ID instead of its name, and read "Failed" when one of
   two channels had received it.
+- The sync history named notification channels by their ID. It shows their
+  names.
+- A step without a name left a gap in a notification's list of results
+  ("✓" with nothing after it). The line names the step by its type, as the
+  page does. Steps made on the page have no name unless you give them one.
 - Trusting the key of a NAS while its connection was open for editing did not
   last: the next save dropped the key.
 - The question to save an app connection before linking Plex could turn into
