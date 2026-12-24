@@ -97,7 +97,8 @@ impl Qbit<'_> {
             .send(&Req::new("GET", &url, left(self.deadline)?).headers(self.headers()))
             .map_err(offline)?;
         match r.status {
-            200 => serde_json::from_str(&r.body).map_err(|_| Failure::from("设置不是 JSON")),
+            200 => serde_json::from_str(&r.body)
+                .map_err(|_| Failure::from("看不懂 qBittorrent 返回的内容，检查地址和端口")),
             // 5.2 and 5.3 answer a wrong key with 403, later versions with 401.
             401 | 403 if self.key.is_some() => Err(Failure::new(
                 Class::Auth,
@@ -113,7 +114,7 @@ impl Qbit<'_> {
                 if self.cookie.is_some() {
                     "qBittorrent 的登录已失效（HTTP 403）"
                 } else {
-                    "qBittorrent 要求登录：路由器 IP 不在免认证白名单里（HTTP 403）"
+                    "qBittorrent 要求登录：路由器 IP 不在免登录的白名单里（HTTP 403）"
                 },
             )
             .code("unauthorized")

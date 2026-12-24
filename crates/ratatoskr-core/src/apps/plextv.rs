@@ -194,7 +194,7 @@ fn server_token(http: &Http, dev: &Device, jwt: &str, machine: &str, deadline: I
     let url = format!("{API}/resources?includeHttps=1");
     let r = dev.send(http, Req::new("GET", &url, super::left(deadline)?), Some(jwt))?;
     let list: Vec<Value> =
-        serde_json::from_str(&r.body).map_err(|_| Failure::from("plex.tv 返回的服务器列表不是 JSON"))?;
+        serde_json::from_str(&r.body).map_err(|_| Failure::from("看不懂 plex.tv 返回的服务器列表"))?;
     pick_server(&list, machine)
 }
 
@@ -227,7 +227,8 @@ fn machine_id(http: &Http, base: &str, deadline: Instant) -> Result<String, Fail
     if r.status != 200 {
         return Err(super::status_failure("读取服务器 ID", &r));
     }
-    let v: Value = serde_json::from_str(&r.body).map_err(|_| Failure::from("服务器 ID 不是 JSON"))?;
+    let v: Value =
+        serde_json::from_str(&r.body).map_err(|_| Failure::from("看不懂 Plex 返回的内容，检查地址和端口"))?;
     v["MediaContainer"]["machineIdentifier"]
         .as_str()
         .filter(|m| !m.is_empty())
@@ -317,7 +318,7 @@ pub fn access_token(http: &Http, dev: &Device, base: &str, deadline: Instant, fr
 }
 
 fn body(r: &Reply) -> Result<Value, Failure> {
-    serde_json::from_str(&r.body).map_err(|_| Failure::from("plex.tv 的回复不是 JSON"))
+    serde_json::from_str(&r.body).map_err(|_| Failure::from("看不懂 plex.tv 返回的内容"))
 }
 
 #[cfg(test)]

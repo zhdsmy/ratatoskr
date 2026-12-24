@@ -77,7 +77,8 @@ impl Plex<'_> {
         if r.status != 200 {
             return Err(auth_or(&r));
         }
-        let v: Value = serde_json::from_str(&r.body).map_err(|_| Failure::from("设置不是 JSON"))?;
+        let v: Value =
+            serde_json::from_str(&r.body).map_err(|_| Failure::from("看不懂 Plex 返回的内容，检查地址和端口"))?;
         parse(&v)
     }
 }
@@ -86,7 +87,7 @@ fn auth_or(r: &crate::actions::Reply) -> Failure {
     if r.status == 401 {
         Failure::new(
             Class::Auth,
-            "Plex 拒绝访问（HTTP 401）：路由器 IP 不在「无需授权的网络」里，或令牌无效",
+            "Plex 拒绝访问（HTTP 401）：路由器 IP 不在「无需授权的 IP 地址和网络」里，或令牌无效",
         )
         .code("unauthorized")
         .param("status", 401)

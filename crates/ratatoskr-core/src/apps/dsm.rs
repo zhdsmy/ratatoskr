@@ -75,7 +75,8 @@ impl Dsm {
         if let Some(f) = outer_failure(r.status) {
             return Err(f);
         }
-        let v: Value = serde_json::from_str(&r.body).map_err(|_| Failure::from("DSM 回复不是 JSON"))?;
+        let v: Value =
+            serde_json::from_str(&r.body).map_err(|_| Failure::from("看不懂 DSM 返回的内容，检查地址和端口"))?;
         if v["success"] == Value::Bool(true) {
             Ok(v["data"].clone())
         } else {
