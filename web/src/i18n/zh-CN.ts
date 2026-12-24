@@ -610,6 +610,7 @@ export const zhCN = {
   "apps.link.code": "关联码",
   "apps.link.codeDesc": "在 plex.tv/link 用服务器所有者的账号登录，输入这个关联码。关联码 {n} 分钟内有效，页面会自动等待。",
   "apps.link.open": "打开 plex.tv/link",
+  "apps.link.stop": "停止关联",
   "apps.link.done": "已关联 Plex 账号",
   "apps.trust.stale": "检查结果已过期，请重新检查",
   "apps.source.api": "来自应用接口",

@@ -610,6 +610,7 @@ export const en: Record<MessageKey, string> = {
   "apps.link.code": "Link code",
   "apps.link.codeDesc": "Sign in at plex.tv/link with the server owner's account and enter this code. The code is valid for {n} minutes; this page waits for the result.",
   "apps.link.open": "Open plex.tv/link",
+  "apps.link.stop": "Stop linking",
   "apps.link.done": "Plex account linked",
   "apps.trust.stale": "The check is out of date. Check again",
   "apps.source.api": "read from the app",

@@ -45,6 +45,7 @@ function renameApp(config: Config, from: string, to: string): Config["rules"] {
 export function AppEditor({
   initial,
   index,
+  cancelLabel,
   onDone,
   check,
   onCheck,
@@ -56,7 +57,10 @@ export function AppEditor({
   initial: App;
   /** Position in `config.apps`; the length for a new connection. */
   index: number;
-  onDone: () => void;
+  /** What leaving without saving is called; Cancel when left out. */
+  cancelLabel?: string;
+  /** The editor is finished: saved, or left. A new connection is checked or linked right after `saved`. */
+  onDone: (saved: boolean) => void;
   check?: CheckState;
   /** Runs `app_check` on the saved connection with this ID; `data` is the config a save just read back. */
   onCheck: (id: string, data?: LoadData) => void;
@@ -157,7 +161,7 @@ export function AppEditor({
     }
     if (!out?.saved || !out.data) return null;
     setDirty(dirtyId, false);
-    onDone();
+    onDone(true);
     return out.data;
   }
 
@@ -325,32 +329,37 @@ export function AppEditor({
             onClick={() => {
               if (dirty && !isNew && !confirmDiscard([dirtyId])) return;
               setDirty(dirtyId, false);
-              onDone();
+              onDone(false);
             }}
           >
-            {t("common.cancel")}
+            {cancelLabel ?? t("common.cancel")}
           </Button>
-          <Button
-            variant="secondary"
-            loading={check?.running}
-            disabled={saving || check?.running}
-            onClick={(ev) => {
-              if (dirty) setPending({ anchor: ev.currentTarget, then: onCheck });
-              else onCheck(draft.id);
-            }}
-          >
-            {t("apps.check")}
-          </Button>
+          {!isNew && (
+            <Button
+              variant="secondary"
+              loading={check?.running}
+              disabled={saving || check?.running}
+              onClick={(ev) => {
+                if (dirty) setPending({ anchor: ev.currentTarget, then: onCheck });
+                else onCheck(draft.id);
+              }}
+            >
+              {t("apps.check")}
+            </Button>
+          )}
           <Button
             variant="primary"
             loading={saving}
             disabled={saving || !dirty}
-            onClick={() => {
+            onClick={async () => {
               const id = draft.id;
-              void save().then((saved) => saved && linkOnSave && onLink(id));
+              const saved = await save();
+              if (!saved) return;
+              if (linkOnSave) onLink(id);
+              else if (isNew) onCheck(id, saved);
             }}
           >
-            {linkOnSave ? t("apps.saveAndLink") : t("common.save")}
+            {t(linkOnSave ? "apps.saveAndLink" : isNew ? "apps.saveAndCheck" : "common.save")}
           </Button>
         </div>
       </div>

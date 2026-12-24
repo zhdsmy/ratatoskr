@@ -211,7 +211,7 @@ export function AppGuide({
 }
 
 /** The plex.tv link of a Plex connection: start, code, result. */
-function LinkPanel({
+export function LinkPanel({
   link,
   linked,
   onLink,
@@ -236,7 +236,7 @@ function LinkPanel({
             {t("apps.link.open")}
           </LinkButton>
           <Button size="sm" variant="secondary" onClick={link.cancel}>
-            {t("common.cancel")}
+            {t("apps.link.stop")}
           </Button>
         </span>
       </div>

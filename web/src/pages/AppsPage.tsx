@@ -1,6 +1,6 @@
 // The Apps tab (PLAN §4.6): connections to qBittorrent, Plex and Download
 // Station, with a setup guide, a read-only check and "create rule".
-import { useRef, useState } from "react";
+import { useState } from "react";
 import { Badge } from "@cloudflare/kumo/components/badge";
 import { Banner } from "@cloudflare/kumo/components/banner";
 import { Button } from "@cloudflare/kumo/components/button";
@@ -10,62 +10,29 @@ import { Ago, EmptyState } from "../components/Bits";
 import { ConfirmDialog } from "../components/ConfirmDialog";
 import { IssueList } from "../components/Fields";
 import { SectionCard } from "../components/SectionCard";
-import { appAuth, appRefs, newApp, ruleFromApp, stripMeta } from "../core/config";
+import { appAuth, appRefs, ruleFromApp } from "../core/config";
 import { formatTime } from "../core/format";
 import { translateOr } from "../i18n";
-import { RpcError } from "../core/rpc";
-import { APP_TYPES, type App, type AppCheck, type AppType, type Issue, type LoadData, type PlexLinkReply, type PlexPin } from "../core/types";
+import { APP_TYPES, type App, type AppType, type Issue } from "../core/types";
 import { AppEditor } from "./apps/AppEditor";
-import { AppGuide, PermissionNote, permKey, type CheckState, type LinkState } from "./apps/AppGuide";
-import { ReloadedNote } from "./rules/LuckyImport";
+import { AppGuide, PermissionNote, permKey } from "./apps/AppGuide";
+import { useConnections } from "./apps/useConnections";
 
 type Mode = "guide" | "edit";
 
 export function AppsPage() {
-  const {
-    config,
-    data,
-    savedSecrets,
-    status,
-    lang,
-    overlays,
-    call,
-    reload,
-    saveConfig,
-    openNewRule,
-    confirmDiscard,
-    notify,
-    t,
-    tError,
-  } = useApp();
+  const { config, savedSecrets, status, lang, overlays, saveConfig, openNewRule, confirmDiscard, t } = useApp();
   const [addType, setAddType] = useState<AppType>("qbittorrent");
   const [newDraft, setNewDraft] = useState<App | null>(null);
   // Open cards by connection ID.
   const [modes, setModes] = useState<Record<string, Mode>>({});
-  const [checks, setChecks] = useState<Record<string, CheckState>>({});
-  const [links, setLinks] = useState<Record<string, LinkState>>({});
-  const [trusting, setTrusting] = useState<string | null>(null);
+  // A check or a link shows its result in the guide.
+  const { draft, runCheck, runLink, bind } = useConnections((id) => setModes((m) => (m[id] ? m : { ...m, [id]: "guide" })));
   const [deleteTarget, setDeleteTarget] = useState<{ app: App; anchor: HTMLElement; issues?: Issue[] } | null>(null);
   const [deleting, setDeleting] = useState(false);
-  const seq = useRef(0);
 
   if (!config) return null;
   const now = status?.now ?? Math.floor(Date.now() / 1000);
-  /**
-   * What a check or a link is bound to: the saved connection, its sign-in, and
-   * the config version. After a save or a link, pass the data just read back:
-   * this render's `data` is the old one.
-   */
-  const snapshotOf = (id: string, d: LoadData | null = data) => {
-    const app = d?.config.apps.find((a) => a.id === id);
-    if (!d || !app) return "";
-    return `${d.config_version}|${appAuth(app, new Set(d.secrets))}|${JSON.stringify(stripMeta(app))}`;
-  };
-  /** The check of connection `id`, only while the connection is still as it was checked. */
-  const checkOf = (id: string): CheckState | undefined => {
-    const check = checks[id];
-    return check && (check.running || check.snapshot === snapshotOf(id)) ? check : undefined;
-  };
   const setMode = (app: App, mode: Mode | null) => {
     const id = app.id;
     // Leaving an editor with unsaved changes asks first.
@@ -78,81 +45,6 @@ export function AppsPage() {
     });
   };
   const users = (id: string) => appRefs(config, id);
-
-  async function runCheck(id: string, d: LoadData | null = data) {
-    const mine = ++seq.current;
-    const snapshot = snapshotOf(id, d);
-    setModes((m) => (m[id] ? m : { ...m, [id]: "guide" }));
-    setChecks((c) => ({ ...c, [id]: { ...c[id], seq: mine, snapshot, running: true } }));
-    const done = (next: CheckState) => setChecks((c) => (c[id]?.seq === mine ? { ...c, [id]: next } : c));
-    try {
-      const result = await call<AppCheck>("app_check", { app: id }, { async: true, timeoutMs: 90_000 });
-      done({ seq: mine, snapshot, running: false, result, time: Math.floor(Date.now() / 1000) });
-      if (result.resumed) notify({ title: t("apps.check.resumed"), variant: "success" });
-    } catch (err) {
-      done({ seq: mine, snapshot, running: false, error: tError(err) });
-    }
-  }
-
-  /** Links a Plex connection to the owner's account through plex.tv, then checks it. */
-  async function runLink(id: string) {
-    const mine = ++seq.current;
-    const stop = new AbortController();
-    // Only the newest link of a connection may change what the page shows.
-    const update = (next: LinkState | null) =>
-      setLinks((l) => {
-        if (l[id] && l[id].seq !== mine) return l;
-        const out = { ...l };
-        if (next) out[id] = next;
-        else delete out[id];
-        return out;
-      });
-    const cancel = () => {
-      stop.abort();
-      update(null);
-    };
-    setModes((m) => (m[id] ? m : { ...m, [id]: "guide" }));
-    setLinks((l) => ({ ...l, [id]: { seq: mine, running: true, cancel } }));
-    try {
-      // The code lives 15 minutes; the router gives up when it expires.
-      const reply = await call<PlexLinkReply>("plex_link", { app: id }, {
-        async: true,
-        timeoutMs: 31 * 60_000,
-        signal: stop.signal,
-        onProgress: (pin) => update({ seq: mine, running: true, pin: pin as PlexPin, cancel }),
-      });
-      update(null);
-      const reloaded = reply.reloaded;
-      notify({
-        title: t("apps.link.done"),
-        variant: reloaded === undefined || reloaded === true ? "success" : "warning",
-        description: reloaded === undefined || reloaded === true ? undefined : <ReloadedNote reloaded={reloaded} />,
-      });
-      const loaded = await reload();
-      // A newer link or check of this connection owns the result now.
-      if (loaded && seq.current === mine) void runCheck(id, loaded);
-    } catch (err) {
-      if (err instanceof RpcError && err.code === "aborted") return;
-      update({ seq: mine, running: false, error: tError(err) });
-    }
-  }
-
-  /** Saves `spki` as the pinned key of the saved connection the check ran on. */
-  async function trust(id: string, spki: string) {
-    if (!config) return;
-    const check = checkOf(id);
-    const app = config.apps.find((a) => a.id === id);
-    if (!app || !check || check.running || check.snapshot !== snapshotOf(id)) {
-      notify({ title: t("apps.trust.stale"), variant: "error" });
-      return;
-    }
-    setTrusting(id);
-    const apps = config.apps.map((a) => (a.$key === app.$key ? ({ ...a, fingerprint: spki } as App) : a));
-    const out = await saveConfig({ ...config, apps }, [], config);
-    setTrusting(null);
-    if (out && !out.saved && !out.reason) notify({ title: t("save.failed", { n: out.issues.length }), variant: "error" });
-    if (out?.saved && out.data) void runCheck(id, out.data);
-  }
 
   async function remove(target: { app: App; anchor: HTMLElement }) {
     if (!config) return;
@@ -183,9 +75,7 @@ export function AppsPage() {
             <Button
               variant="secondary"
               disabled={newDraft !== null}
-              onClick={() =>
-                setNewDraft(newApp(addType, config.apps.map((a) => a.id), data?.defaults.app_interval[addType] ?? 600))
-              }
+              onClick={() => setNewDraft(draft(addType))}
             >
               {t("apps.add")}
             </Button>
@@ -199,8 +89,8 @@ export function AppsPage() {
             {config.apps.map((app, i) => {
               const mode = modes[app.id];
               const live = status?.apps?.find((s) => s.id === app.id);
-              const check = checkOf(app.id);
-              const link = links[app.id];
+              const state = bind(app.id);
+              const { check, link } = state;
               const used = users(app.id);
               // A link in progress shows its step before the device key is saved.
               const auth = link ? "plex_tv" : appAuth(app, savedSecrets);
@@ -303,11 +193,8 @@ export function AppsPage() {
                           return next;
                         })
                       }
-                      check={check}
+                      {...state}
                       onCheck={(id, d) => void runCheck(id, d)}
-                      onTrust={(spki) => void trust(app.id, spki)}
-                      trusting={trusting === app.id}
-                      link={link}
                       onLink={(id) => void runLink(id)}
                     />
                   )}
@@ -317,12 +204,9 @@ export function AppsPage() {
                       <AppGuide
                         app={app}
                         auth={auth}
-                        check={check}
-                        link={link}
+                        {...state}
                         linked={savedSecrets.has(`apps/${app.id}/device_key`)}
                         onLink={() => void runLink(app.id)}
-                        trusting={trusting === app.id}
-                        onTrust={(spki) => void trust(app.id, spki)}
                       />
                       <div className="flex justify-end">
                         <Button size="sm" variant="secondary" onClick={() => setMode(app, null)}>
@@ -347,9 +231,8 @@ export function AppsPage() {
                   initial={newDraft}
                   index={config.apps.length}
                   onDone={() => setNewDraft(null)}
+                  {...bind(newDraft.id)}
                   onCheck={(id, d) => void runCheck(id, d)}
-                  onTrust={() => undefined}
-                  trusting={false}
                   onLink={(id) => void runLink(id)}
                 />
               </li>
