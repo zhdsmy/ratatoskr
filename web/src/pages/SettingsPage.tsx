@@ -155,13 +155,11 @@ function GeneralCard() {
           size="sm"
           title={t("settings.validateOne")}
           description={
-            single.length > 0 ? (
+            single.length > 0 && (
               <span>
                 {t("settings.validateOneRules")}
                 <span data-raw-value="true">{single.map((r) => r.name || r.id).join(", ")}</span>
               </span>
-            ) : (
-              t("settings.validateOneDesc")
             )
           }
         />

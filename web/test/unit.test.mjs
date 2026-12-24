@@ -108,9 +108,9 @@ test("readEnvelope waits, returns data, and maps errors", () => {
 });
 
 test("translateError uses the code, else the backend's explanation", () => {
-  assert.equal(translateError("en", "bridge_maintenance"), "Install or uninstall in progress. Try later");
+  assert.equal(translateError("en", "bridge_maintenance"), "An install or uninstall is in progress. Try again later");
   assert.equal(translateError("zh-CN", "daemon", "守护进程报错"), "守护进程报错");
-  assert.equal(translateError("en", "nope"), "Unknown error (nope)");
+  assert.equal(translateError("en", "nope"), "Something went wrong (nope). See the log under Diagnostics");
 });
 
 function fakeTransport(script) {

@@ -286,7 +286,7 @@ browserTest("a save queued behind another is refused, not sent with the newer ve
     await route.continue();
   });
   await clickTab(page, zh["tab.channels"]);
-  await page.getByLabel("中断多久后通知（分钟）", { exact: true }).fill("10");
+  await page.getByLabel("中断多久后通知", { exact: true }).fill("10");
   await page.getByRole("button", { name: "保存", exact: true }).click();
   await pausing;
 
@@ -295,19 +295,19 @@ browserTest("a save queued behind another is refused, not sent with the newer ve
   await page.getByRole("switch", { name: "核对公网地址", exact: true }).click();
   await page.getByRole("button", { name: "保存", exact: true }).click();
   release();
-  await page.getByText("这次没有保存：配置在排队期间已更新", { exact: true }).waitFor();
+  await page.getByText(zh["save.superseded"], { exact: true }).waitFor();
   // Its draft stays, and nothing was sent for it.
   assert.equal(await page.getByRole("switch", { name: "核对公网地址", exact: true }).isChecked(), false);
   const saves = requests.filter((b) => b.includes('"config"')).map((b) => JSON.parse(b));
   assert.equal(saves.length, 1);
   assert.match(saves[0].base_version, /^\d+-[0-9a-f]{16}$/);
   await clickTab(page, zh["tab.channels"]);
-  assert.equal(await page.getByLabel("中断多久后通知（分钟）", { exact: true }).inputValue(), "10");
+  assert.equal(await page.getByLabel("中断多久后通知", { exact: true }).inputValue(), "10");
   page.once("dialog", (d) => d.accept());
   await page.reload();
   await ready(page);
   await clickTab(page, zh["tab.channels"]);
-  assert.equal(await page.getByLabel("中断多久后通知（分钟）", { exact: true }).inputValue(), "10", "the threshold is not reverted to 5");
+  assert.equal(await page.getByLabel("中断多久后通知", { exact: true }).inputValue(), "10", "the threshold is not reverted to 5");
   await clickTab(page, zh["tab.settings"]);
   assert.equal(await page.getByRole("switch", { name: "核对公网地址", exact: true }).isChecked(), true);
 });
@@ -332,7 +332,7 @@ browserTest("a renamed channel shows its test after saving; the confirmation sit
   await ready(page);
   await clickTab(page, zh["tab.channels"]);
   // The toast of this save is still up: the next confirm must sit above it.
-  await page.getByLabel("中断多久后通知（分钟）", { exact: true }).fill("10");
+  await page.getByLabel("中断多久后通知", { exact: true }).fill("10");
   await page.getByRole("button", { name: "保存", exact: true }).click();
   await page.getByText("已保存并应用", { exact: true }).first().waitFor();
   await page.getByRole("listitem").filter({ hasText: "Bark 手机" }).getByRole("button", { name: "编辑", exact: true }).click();
@@ -429,7 +429,7 @@ browserTest("global notifications save the delay and restore a template", async 
   await page.goto(url);
   await ready(page);
   await clickTab(page, zh["tab.channels"]);
-  await page.getByLabel("中断多久后通知（分钟）", { exact: true }).fill("10");
+  await page.getByLabel("中断多久后通知", { exact: true }).fill("10");
   await unfold(page, "自定义通知内容");
   await page.getByRole("tab", { name: "同步失败", exact: true }).click();
   const title = page.getByLabel("标题", { exact: true });
@@ -539,20 +539,20 @@ browserTest("a save against a config changed elsewhere is refused and offers a r
   await other.goto(url);
   await ready(other);
   await clickTab(other, zh["tab.channels"]);
-  await other.getByLabel("中断多久后通知（分钟）", { exact: true }).fill("10");
+  await other.getByLabel("中断多久后通知", { exact: true }).fill("10");
   await other.getByRole("button", { name: "保存", exact: true }).click();
   await other.getByText("已保存并应用", { exact: false }).first().waitFor();
   await other.close();
 
   await clickTab(page, zh["tab.channels"]);
-  await page.getByLabel("中断多久后通知（分钟）", { exact: true }).fill("20");
+  await page.getByLabel("中断多久后通知", { exact: true }).fill("20");
   await page.getByRole("button", { name: "保存", exact: true }).click();
   await page.getByText("配置已在别处修改", { exact: true }).waitFor();
   // Reloading drops the unsaved draft, so the page asks first; the form then shows the saved value.
   page.once("dialog", (d) => d.accept());
   await page.getByRole("button", { name: "重新载入配置", exact: true }).first().click();
   await page.getByText("配置已在别处修改", { exact: true }).waitFor({ state: "detached" });
-  assert.equal(await page.getByLabel("中断多久后通知（分钟）", { exact: true }).inputValue(), "10");
+  assert.equal(await page.getByLabel("中断多久后通知", { exact: true }).inputValue(), "10");
 });
 
 browserTest("during an install, writes fail with a clear reason", async (t) => {
@@ -560,7 +560,7 @@ browserTest("during an install, writes fail with a clear reason", async (t) => {
   await page.goto(url);
   await ready(page);
   await clickTab(page, zh["tab.channels"]);
-  await page.getByLabel("中断多久后通知（分钟）", { exact: true }).fill("10");
+  await page.getByLabel("中断多久后通知", { exact: true }).fill("10");
   await page.getByRole("button", { name: "保存", exact: true }).click();
   await page.getByText("正在安装或卸载，请稍后再试", { exact: true }).first().waitFor();
 });

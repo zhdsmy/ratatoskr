@@ -50,6 +50,7 @@ export function NotifyCard() {
   const dirty = draft !== null && saved !== undefined && differs(draft, saved);
   // Whole minutes read as minutes; any other value is shown and edited in seconds.
   const [unit, setUnit] = useState<"m" | "s">(() => ((saved?.down_after ?? 300) % 60 === 0 ? "m" : "s"));
+  const secs = unit === "m" ? 60 : 1;
   useEffect(() => {
     setDirty("notify", dirty);
     return () => setDirty("notify", false);
@@ -162,27 +163,15 @@ export function NotifyCard() {
       </div>
 
       <div className="grid gap-4 @md:grid-cols-[minmax(0,18rem)_minmax(0,8rem)]">
-        {unit === "m" ? (
-          <NumberField
-            label={t("notify.downAfter")}
-            value={cur.down_after / 60}
-            errors={delayErr}
-            min={1}
-            max={1440}
-            description={t("notify.downAfterDesc")}
-            onChange={(min) => set({ down_after: min * 60 })}
-          />
-        ) : (
-          <NumberField
-            label={t("notify.downAfterSec")}
-            value={cur.down_after}
-            errors={delayErr}
-            min={60}
-            max={86400}
-            description={t("notify.downAfterSecDesc")}
-            onChange={(secs) => set({ down_after: secs })}
-          />
-        )}
+        <NumberField
+          label={t("notify.downAfter")}
+          value={cur.down_after / secs}
+          errors={delayErr}
+          min={60 / secs}
+          max={86400 / secs}
+          description={t("notify.downAfterDesc")}
+          onChange={(n) => set({ down_after: n * secs })}
+        />
         <SelectField<"m" | "s">
           label={t("notify.unit")}
           value={unit}
@@ -200,7 +189,7 @@ export function NotifyCard() {
         summary={
           reworded.length > 0
             ? t("notify.templatesCustom", { names: reworded.map((ev) => t(`notify.event.${ev}`)).join(" · ") })
-            : t("notify.templatesDesc")
+            : t("common.advancedHint")
         }
         forceOpen={NOTIFY_EVENTS.some(tplIssues)}
       >
@@ -228,7 +217,7 @@ export function NotifyCard() {
             disabled={!tpl.title && !tpl.body}
             onClick={() => setTpl({ title: "", body: "" })}
           >
-            {t("notify.restore")}
+            {t("settings.resetDefaults")}
           </Button>
         </div>
         {/* The other events say when they are sent next to their switches. */}

@@ -68,7 +68,6 @@ function TestResult({ test }: { test?: ChannelTest }) {
     <div className="grid gap-1 rounded-lg border border-kumo-line bg-kumo-recessed px-3 py-2 text-sm">
       {test.message !== undefined ? (
         <span className="flex flex-wrap items-center gap-2">
-          <span className="font-medium text-kumo-strong">{t("channel.testResult")}</span>
           <Badge variant="success">{t("channel.testSent")}</Badge>
           <span data-raw-value="true" className="text-xs break-all text-kumo-default">{test.message}</span>
         </span>
@@ -121,27 +120,13 @@ function ChannelEditor({
   });
   const err = (f: string) => fieldIssues(map, f);
   const refs = channelSecrets(draft);
-  const secret = (field: string) => {
-    const ref = refs.find((r) => r.field === field);
-    return ref ? secretState(ref, savedSecrets, clear) : "empty";
-  };
   const set = (patch: Partial<Channel>) => setDraft((d) => ({ ...d, ...patch }) as Channel);
-  const clearField = (field: string) => {
-    const ref = refs.find((r) => r.field === field);
-    if (!ref) return;
-    set({ [field]: "" } as Partial<Channel>);
-    setClear((c) => new Set([...c, ref.path]));
-  };
   const undoClear = (path: string) =>
     setClear((c) => {
       const next = new Set(c);
       next.delete(path);
       return next;
     });
-  const undoField = (field: string) => {
-    const ref = refs.find((r) => r.field === field);
-    if (ref) undoClear(ref.path);
-  };
   const taken = (config?.channels ?? []).filter((_, i) => i !== index).map((c) => c.id);
 
   const nameErr = useIssueTexts(err("name"));
@@ -158,6 +143,26 @@ function ChannelEditor({
     url: useIssueTexts(err("url")),
     method: useIssueTexts(err("method")),
     body: useIssueTexts(err("body")),
+  };
+
+  /** The key, token or address a channel is reached by: a secret of the channel itself. */
+  const secretField = (field: "key" | "token" | "url", value: string, label: string, description: string) => {
+    const ref = refs.find((r) => r.field === field)!;
+    return (
+      <SecretField
+        label={label}
+        value={value}
+        state={secretState(ref, savedSecrets, clear)}
+        errors={e[field]}
+        description={description}
+        onChange={(next) => set({ [field]: next } as Partial<Channel>)}
+        onClear={() => {
+          set({ [field]: "" } as Partial<Channel>);
+          setClear((c) => new Set([...c, ref.path]));
+        }}
+        onUndoClear={() => undoClear(ref.path)}
+      />
+    );
   };
 
   /** The config read back after the save and the version the save wrote; null when it did not save or could not read back. */
@@ -197,30 +202,10 @@ function ChannelEditor({
             set(idTouched ? { name } : { name, id: uniqueId(slugify(name), taken, draft.type) })
           }
         />
-        {draft.type === "bark" && (
-          <SecretField
-            label={t("channel.bark.key")}
-            value={draft.key}
-            state={secret("key")}
-            errors={e.key}
-            description={t("channel.bark.keyDesc")}
-            onChange={(key) => set({ key })}
-            onClear={() => clearField("key")}
-            onUndoClear={() => undoField("key")}
-          />
-        )}
+        {draft.type === "bark" && secretField("key", draft.key, t("channel.bark.key"), t("channel.bark.keyDesc"))}
         {draft.type === "telegram" && (
           <>
-            <SecretField
-              label={t("channel.telegram.token")}
-              value={draft.token}
-              state={secret("token")}
-              errors={e.token}
-              description={t("channel.telegram.tokenDesc")}
-              onChange={(token) => set({ token })}
-              onClear={() => clearField("token")}
-              onUndoClear={() => undoField("token")}
-            />
+            {secretField("token", draft.token, t("channel.telegram.token"), t("channel.telegram.tokenDesc"))}
             <TextField
               label={t("channel.telegram.chatId")}
               value={draft.chat_id}
@@ -231,18 +216,7 @@ function ChannelEditor({
             />
           </>
         )}
-        {draft.type === "webhook" && (
-          <SecretField
-            label={t("channel.webhook.url")}
-            value={draft.url}
-            state={secret("url")}
-            errors={e.url}
-            description={t("channel.webhook.urlDesc")}
-            onChange={(url) => set({ url })}
-            onClear={() => clearField("url")}
-            onUndoClear={() => undoField("url")}
-          />
-        )}
+        {draft.type === "webhook" && secretField("url", draft.url, t("channel.webhook.url"), t("channel.webhook.urlDesc"))}
       </div>
 
       <Advanced
@@ -627,7 +601,7 @@ export function ChannelsPage() {
             {newDraft && (
               <li className="grid gap-3 rounded-lg border border-kumo-line p-3 @md:p-4">
                 <span className="flex flex-wrap items-center gap-2">
-                  <span className="font-medium text-kumo-strong">{t("channels.new")}</span>
+                  <span className="font-medium text-kumo-strong">{t("channels.add")}</span>
                   <Badge variant="outline" className="border-kumo-line">
                     {translateOr(lang, "channel.type", newDraft.draft.type)}
                   </Badge>

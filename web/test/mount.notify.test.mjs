@@ -22,7 +22,7 @@ browserTest("the first channel of a new install gets the problem alerts; the nex
 
   for (const name of ["phone", "tablet"]) {
     await button(page, zh["channels.add"]).click();
-    const added = page.getByRole("listitem").filter({ hasText: zh["channels.new"] });
+    const added = page.getByRole("listitem").filter({ hasText: zh["channels.add"] });
     await added.getByLabel(zh["channel.name"], { exact: true }).fill(name);
     await added.getByLabel(zh["channel.bark.key"], { exact: true }).fill(`preview-${name}`);
     await button(added, zh["common.save"]).click();
