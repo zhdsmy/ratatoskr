@@ -467,12 +467,28 @@ fn failed(s: &Step, reason: &str, why: &str) -> StepResult {
     }
 }
 
+/// What a result line calls a step: the name the user gave it, else its
+/// type in the words of the page. The page creates steps without a name.
+fn label(r: &StepResult) -> &str {
+    if !r.name.is_empty() {
+        return &r.name;
+    }
+    match r.kind.as_str() {
+        "app" => "应用",
+        "http" => "HTTP 请求",
+        "gist" => "Gist",
+        "ssh" => "SSH 命令",
+        "script" => "路由器脚本",
+        _ => &r.id,
+    }
+}
+
 fn line(r: &StepResult) -> String {
     match r.status.as_str() {
         "ok" if r.kind == "dnat" => format!("✓ 转发 {}", r.message),
-        "ok" => format!("✓ {}", r.name),
-        "skipped" => format!("– {}：{}", r.name, r.message),
-        _ => format!("✗ {}：{}", r.name, r.message),
+        "ok" => format!("✓ {}", label(r)),
+        "skipped" => format!("– {}：{}", label(r), r.message),
+        _ => format!("✗ {}：{}", label(r), r.message),
     }
 }
 
@@ -895,5 +911,22 @@ mod tests {
         assert_eq!(done.record.steps[0].status, "skipped");
         assert_eq!(*switched.lock().unwrap(), [40001]);
         assert!(done.record.ok);
+    }
+
+    #[test]
+    fn a_result_line_names_a_step_without_a_name_by_its_type() {
+        let step = |kind: &str, name: &str, status: &str| StepResult {
+            id: "s1".into(),
+            name: name.into(),
+            kind: kind.into(),
+            status: status.into(),
+            message: "超时".into(),
+            ..StepResult::default()
+        };
+        assert_eq!(line(&step("app", "", "ok")), "✓ 应用");
+        assert_eq!(line(&step("script", "", "failed")), "✗ 路由器脚本：超时");
+        assert_eq!(line(&step("http", "", "skipped")), "– HTTP 请求：超时");
+        assert_eq!(line(&step("ssh", "NAS", "failed")), "✗ NAS：超时", "a name wins");
+        assert_eq!(line(&step("later", "", "ok")), "✓ s1", "an unknown type shows the ID");
     }
 }
