@@ -146,7 +146,7 @@ for (const lang of ["zh-CN", "en"]) {
     }],
     [{}, "tab.settings", async (page, fits) => {
       await fits("settings");
-      await field(page, "settings.stunServers").fill("stun.example.net:3478");
+      await field(page, "rule.servers").fill("stun.example.net:3478");
       await page.getByText(L["settings.validateOne"], { exact: true }).waitFor();
       await button(page, L["ssh.import"]).click();
       await field(page, "ssh.target").fill("admin@deny.example.net");

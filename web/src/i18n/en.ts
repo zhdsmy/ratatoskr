@@ -879,7 +879,6 @@ export const en: Record<MessageKey, string> = {
   "channel.webhook.bodyDesc": "The format the receiver needs, such as a group-chat bot's JSON. Special characters in variables are escaped.",
   "channel.test": "Send test",
   "channel.testSent": "Sent",
-  "channel.saveFirstDesc": "A test uses what is saved. The notification is sent right after the save.",
   "channel.webhook.testWarn": "The request body of {names} has no {{is_test}}, so the receiver may take this test for a real notification. The header X-Ratatoskr-Test: 1 marks it as a test.",
 
   "notify.title": "When to notify",
@@ -960,12 +959,8 @@ export const en: Record<MessageKey, string> = {
 
   "settings.general": "General",
   "settings.generalDesc": "Usually no need to change these. Rules use them unless they set their own.",
-  "settings.wan": "WAN interface",
   "settings.wanAuto": "Automatic (now {wan})",
   "settings.wanDesc": "How the router reaches the internet. Blank detects it; fill it in only if that is wrong, such as ppp0.",
-  "settings.stunServers": "STUN servers",
-  "settings.stunServersDesc": "They tell the plugin its public address. Change them if connecting often fails.",
-  "settings.keepaliveHosts": "Keepalive hosts",
   "settings.keepaliveHostsDesc": "TCP rules contact them regularly, so the provider keeps the public address open.",
   "settings.resetDefaults": "Restore defaults",
   "settings.validate": "Double-check the public address",

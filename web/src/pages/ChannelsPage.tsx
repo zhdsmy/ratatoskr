@@ -397,7 +397,7 @@ function ChannelEditor({
           if (!o) setTestAnchor(null);
         }}
         title={t("rule.saveFirst")}
-        description={t("channel.saveFirstDesc")}
+        description={t("rule.saveFirstDesc")}
         confirmLabel={t("rule.saveAndTest")}
         onConfirm={async () => {
           setTestAnchor(null);

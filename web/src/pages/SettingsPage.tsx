@@ -98,7 +98,7 @@ function GeneralCard() {
     <SectionCard title={t("settings.general")} description={t("settings.generalDesc")}>
       <fieldset disabled={saving} className="m-0 grid min-w-0 gap-4 border-0 p-0">
       <TextField
-        label={t("settings.wan")}
+        label={t("overview.wan")}
         className="@md:w-80"
         value={draft.wan_interface}
         errors={wanErr}
@@ -108,11 +108,11 @@ function GeneralCard() {
         onChange={(v) => set({ wan_interface: v.trim() })}
       />
       <ListField
-        label={t("settings.stunServers")}
+        label={t("rule.servers")}
         value={draft.stun_servers}
         errors={srvErr}
         rows={8}
-        description={<Lines first={t("settings.stunServersDesc")} second={t("field.serversDesc")} />}
+        description={<Lines first={t("rule.serversDesc")} second={t("field.serversDesc")} />}
         action={
           <Button
             size="sm"
@@ -126,7 +126,7 @@ function GeneralCard() {
         onChange={(stun_servers) => set({ stun_servers })}
       />
       <ListField
-        label={t("settings.keepaliveHosts")}
+        label={t("rule.keepaliveHosts")}
         value={draft.keepalive_hosts}
         errors={hostErr}
         rows={3}

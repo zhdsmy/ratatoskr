@@ -879,7 +879,6 @@ export const zhCN = {
   "channel.webhook.bodyDesc": "填对方要求的格式，例如群聊机器人的 JSON。变量里的特殊字符会自动转义。",
   "channel.test": "发送测试",
   "channel.testSent": "已发送",
-  "channel.saveFirstDesc": "测试只用已保存的内容。保存后会马上发送一条测试通知。",
   "channel.webhook.testWarn": "{names} 的请求内容里没有 {{is_test}}，对方可能把这条测试当成真的通知。请求头 X-Ratatoskr-Test: 1 会标明它是测试。",
 
   "notify.title": "什么时候通知",
@@ -960,12 +959,8 @@ export const zhCN = {
 
   "settings.general": "常规",
   "settings.generalDesc": "一般不用改。规则没有单独设置时，用这里的值。",
-  "settings.wan": "外网接口（WAN）",
   "settings.wanAuto": "自动识别（当前 {wan}）",
   "settings.wanDesc": "路由器用来上网的接口。留空会自动识别，认错了才需要填，例如 ppp0。",
-  "settings.stunServers": "STUN 服务器",
-  "settings.stunServersDesc": "用来查出公网地址的服务器。经常穿透失败时可以换。",
-  "settings.keepaliveHosts": "保活（keepalive）主机",
   "settings.keepaliveHostsDesc": "TCP 规则定时向它们发请求，让运营商不收回公网地址。",
   "settings.resetDefaults": "恢复默认",
   "settings.validate": "核对公网地址",
