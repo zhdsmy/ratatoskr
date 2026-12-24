@@ -249,10 +249,10 @@ browserTest("from a new install to a rule without typing an address or meeting j
   const { page, requests } = await open(t, { fresh: true, enabled: false, running: false });
   await openRules(page);
   assert.doesNotMatch(await page.getByRole("list", { name: "开始使用" }).innerText(), JARGON);
-  await button(page, "选择设备或应用").click();
+  await button(page, "添加规则").click();
   assert.doesNotMatch(await card(page, "添加规则").innerText(), JARGON);
   await choice(page, "其他设备或服务").click();
-  assert.equal(await focused(page.getByRole("heading", { name: "其他设备或服务" }).locator("span")), true);
+  assert.equal(await focused(page.getByRole("heading", { name: "其他设备或服务", exact: true })), true);
   await choose(page, "选择设备", "NAS · 192.168.77.10");
   await page.getByLabel("设备上的端口", { exact: true }).fill("5000");
   assert.equal(await page.getByLabel(zh["rule.name"], { exact: true }).inputValue(), "NAS");
@@ -576,7 +576,7 @@ for (const [lang, L] of Object.entries(DICTIONARY)) {
     await button(page, L["diag.natRun"]).first().click();
     await page.getByText(L["net.unknown"], { exact: true }).first().waitFor();
     await fits(page, "the guide with a result");
-    await press(page, L["onboard.add"]);
+    await press(page, L["wizard.title"]);
     await fits(page, "the first screen");
     await choice(page, L["wizard.device"]).click();
     await press(page, L["apps.createRule"]);

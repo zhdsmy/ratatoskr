@@ -529,7 +529,6 @@ export const en: Record<MessageKey, string> = {
   "onboard.net": "Test the network",
   "onboard.rule": "Add the first rule",
   "onboard.ruleDesc": "Choose the device or app to reach; the rest is set for you.",
-  "onboard.add": "Choose a device or app",
   "onboard.enable": "Enable the plugin",
   "onboard.enabledDesc": "Rules start working as soon as you add them.",
   "onboard.off": "Not enabled",

@@ -46,7 +46,7 @@ export function Onboarding({
             body: t("onboard.ruleDesc"),
             detail: (
               <span>
-                <Button variant="primary" onClick={onAdd}>{t("onboard.add")}</Button>
+                <Button variant="primary" onClick={onAdd}>{t("wizard.title")}</Button>
               </span>
             ),
           },

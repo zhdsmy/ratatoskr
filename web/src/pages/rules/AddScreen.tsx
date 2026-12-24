@@ -23,20 +23,28 @@ export function Screen({
   children: ReactNode;
 }) {
   const { t } = useApp();
-  const heading = useRef<HTMLSpanElement>(null);
-  useEffect(() => heading.current?.focus(), []);
+  const box = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    const heading = box.current?.querySelector("h2");
+    if (!heading) return;
+    heading.tabIndex = -1;
+    heading.focus();
+  }, []);
   return (
-    <SectionCard
-      title={<span ref={heading} tabIndex={-1} className="outline-none">{title}</span>}
-      description={description}
-      action={
-        <Button size="sm" variant="secondary" onClick={() => onCancel()}>
-          {t(leave)}
-        </Button>
-      }
-    >
-      {children}
-    </SectionCard>
+    // A grid of one column: something wide scrolls in place, whatever holds the wizard.
+    <div ref={box} className="grid grid-cols-1">
+      <SectionCard
+        title={title}
+        description={description}
+        action={
+          <Button size="sm" variant="secondary" onClick={() => onCancel()}>
+            {t(leave)}
+          </Button>
+        }
+      >
+        {children}
+      </SectionCard>
+    </div>
   );
 }
 

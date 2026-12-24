@@ -167,7 +167,7 @@ browserTest("a new install offers to add the first rule", async (t) => {
   await page.goto(url);
   await ready(page);
   await openRules(page);
-  await page.getByRole("button", { name: zh["onboard.add"], exact: true }).click();
+  await page.getByRole("button", { name: zh["wizard.title"], exact: true }).click();
   await page.getByRole("heading", { name: zh["wizard.title"], exact: true }).waitFor();
   // Every tab renders without rules, connections or channels.
   for (const key of Object.keys(zh).filter((k) => k.startsWith("tab."))) await clickTab(page, zh[key]);

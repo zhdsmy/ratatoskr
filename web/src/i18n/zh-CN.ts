@@ -529,7 +529,6 @@ export const zhCN = {
   "onboard.net": "检测网络",
   "onboard.rule": "添加第一条规则",
   "onboard.ruleDesc": "选好要访问的设备或应用，其余自动设置。",
-  "onboard.add": "选择设备或应用",
   "onboard.enable": "启用插件",
   "onboard.enabledDesc": "规则加好后马上开始工作。",
   "onboard.off": "未启用",
