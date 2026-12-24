@@ -84,7 +84,7 @@ export function AppEditor({
   const [issues, setIssues] = useState<Issue[]>([]);
   const [saving, setSaving] = useState(false);
   // "Save first" before a check or a link of unsaved changes.
-  const [pending, setPending] = useState<{ anchor: HTMLElement; then: (id: string, data?: LoadData) => void } | null>(null);
+  const [pending, setPending] = useState<{ anchor: HTMLElement; linking: boolean } | null>(null);
   const initialAuth = appAuth(initial, savedSecrets);
   const [auth, setAuth] = useState<AppAuth>(initialAuth);
   const isNew = initial.$orig === undefined;
@@ -313,11 +313,15 @@ export function AppEditor({
         link={link}
         linked={auth === "plex_tv" && linked}
         onLink={(anchor) => {
-          if (dirty) setPending({ anchor, then: onLink });
+          if (dirty) setPending({ anchor, linking: true });
           else onLink(draft.id);
         }}
         trusting={trusting}
-        onTrust={onTrust}
+        onTrust={(spki) => {
+          // Saved at once, on its own: the next save of this form must keep it.
+          set({ fingerprint: spki });
+          onTrust(spki);
+        }}
       />
 
       <div className="flex flex-wrap items-center justify-between gap-3">
@@ -346,7 +350,7 @@ export function AppEditor({
               loading={check?.running}
               disabled={saving || check?.running}
               onClick={(ev) => {
-                if (dirty) setPending({ anchor: ev.currentTarget, then: onCheck });
+                if (dirty) setPending({ anchor: ev.currentTarget, linking: false });
                 else onCheck(draft.id);
               }}
             >
@@ -375,15 +379,16 @@ export function AppEditor({
         onOpenChange={(o) => {
           if (!o) setPending(null);
         }}
-        title={t(pending?.then === onLink ? "apps.saveFirstLink" : "apps.saveFirst")}
+        title={t(pending?.linking ? "apps.saveFirstLink" : "apps.saveFirst")}
         description={t("apps.saveFirstDesc")}
-        confirmLabel={t(pending?.then === onLink ? "apps.saveAndLink" : "apps.saveAndCheck")}
+        confirmLabel={t(pending?.linking ? "apps.saveAndLink" : "apps.saveAndCheck")}
         onConfirm={async () => {
-          const then = pending?.then;
           setPending(null);
           const id = draft.id;
           const saved = await save();
-          if (saved && then) then(id, saved);
+          if (!saved) return;
+          if (pending?.linking) onLink(id);
+          else onCheck(id, saved);
         }}
       />
     </div>

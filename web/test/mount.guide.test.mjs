@@ -667,6 +667,53 @@ browserTest("a connection folds its rare settings; a refused one opens them", as
   await row.getByText("每 30 分钟检查一次", { exact: true }).waitFor();
 });
 
+for (const [where, save] of [["on the Apps page", "保存"], ["in the wizard", "保存并检查"]]) {
+  browserTest(`a key trusted while its connection is edited ${where} survives the next save`, async (t) => {
+    const { page, requests } = await open(t);
+    if (save === "保存") {
+      await clickTab(page, zh["tab.apps"]);
+      const row = page.getByRole("listitem").filter({ hasText: "https://192.168.77.20:5001" }).first();
+      await button(row, "编辑").click();
+      // The card's own button rests while the editor is open.
+      await button(row, "检查连接").last().click();
+    } else {
+      await openAddWizard(page);
+      await choice(page, "Download Station").click();
+      await choice(page, "用已有的连接").click();
+      await page.getByText("连接还没有通过检查", { exact: true }).waitFor();
+      await button(page, "编辑").click();
+    }
+    await button(page, "信任这台 NAS").click();
+    await page.getByText(/是信任过的那台 NAS/).waitFor();
+    assert.equal(await button(page, save).isDisabled(), true, "nothing is left to save");
+    await page.getByLabel("名称", { exact: true }).fill("NAS 下载");
+    await button(page, save).click();
+    await until(() => saves(requests).length === 2, "both saves are in");
+    const [trusted, renamed] = saves(requests).map((c) => c.apps.find((a) => a.id === "ds"));
+    assert.match(trusted.fingerprint, /^[0-9a-f]{64}$/);
+    assert.deepEqual([renamed.name, renamed.fingerprint], ["NAS 下载", trusted.fingerprint]);
+  });
+}
+
+browserTest("the question to save before linking stays the same while the page refreshes", async (t) => {
+  const { page } = await open(t);
+  await clickTab(page, zh["tab.apps"]);
+  const row = page.getByRole("listitem").filter({ hasText: "http://192.168.77.20:32400" }).first();
+  await button(row, "编辑").click();
+  await choose(page, "登录方式", "关联 Plex 账号（推荐）");
+  await button(row, "关联 Plex 账号").click();
+  const ask = page.getByRole("alertdialog");
+  await ask.getByText("先保存再关联", { exact: true }).waitFor();
+  // Coming back to the page reads the status at once.
+  const calls = countCalls(page, "status");
+  await page.evaluate(() => document.dispatchEvent(new Event("visibilitychange")));
+  await until(() => calls() > 0, "the status was read again");
+  await page.waitForTimeout(300);
+  assert.match(await ask.innerText(), /先保存再关联[^]*保存并关联/);
+  await button(ask, "保存并关联").click();
+  await page.getByText("已关联 Plex 账号", { exact: true }).first().waitFor();
+});
+
 browserTest("the access note fits the way of signing in", async (t) => {
   const { page } = await open(t);
   await clickTab(page, zh["tab.apps"]);
