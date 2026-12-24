@@ -932,7 +932,7 @@ export const en: Record<MessageKey, string> = {
   "delivery.state.queued": "Sending",
   "delivery.state.delivered": "Delivered",
   "delivery.state.partial": "Partly delivered",
-  "delivery.state.failed": "Failed",
+  "delivery.state.failed": "Not delivered",
   "delivery.state.merged": "Sent together",
   "delivery.state.skipped": "Not sent",
   "delivery.reason.offline_deferred": "The device or app is out of reach for now. You are told if the retry fails too",

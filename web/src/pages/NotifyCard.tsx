@@ -93,6 +93,8 @@ export function NotifyCard() {
   const toggleChannel = (id: string, on: boolean) =>
     set({ channels: on ? [...cur.channels.filter((c) => c !== id), id] : cur.channels.filter((c) => c !== id) });
   const last = status?.notify;
+  // `ok`: no channel failed. Otherwise some may still have it.
+  const sent = last?.ok ? "delivered" : last?.channels?.some((c) => c.state === "delivered") ? "partial" : "failed";
   const now = status?.now ?? Math.floor(Date.now() / 1000);
 
   async function save() {
@@ -263,8 +265,10 @@ export function NotifyCard() {
           ) : last ? (
             <span className="flex flex-wrap items-center gap-2 text-xs text-kumo-subtle">
               <span>{t("notify.last")}</span>
-              <Badge variant={last.ok ? "success" : "error"}>{last.ok ? t("result.ok") : t("result.failed")}</Badge>
               {last.kind && <span>{translateOr(lang, "notify.kind", last.kind)}</span>}
+              <Badge variant={sent === "delivered" ? "success" : sent === "partial" ? "warning" : "error"}>
+                {t(`delivery.state.${sent}`)}
+              </Badge>
               <Ago secs={last.time} now={now} />
               {last.message && !last.ok && !last.channels?.length && <span data-raw-value="true" lang="zh-CN">{last.message}</span>}
               {(last.channels ?? []).filter((c) => c.state !== "delivered").map((c) => (

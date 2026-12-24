@@ -80,13 +80,15 @@ browserTest("a refused notification text opens its section at the event that is 
   assert.equal(await fold.isDisabled(), true, "what must be fixed cannot be folded away");
 });
 
-browserTest("the last problem alert names the channel that failed, and says why once", async (t) => {
+browserTest("the last problem alert says what it was about, who did not get it, and why once", async (t) => {
   const { page, url } = await openPreview(t, { warning: true });
   await page.goto(url);
   await ready(page);
   await clickTab(page, zh["tab.channels"]);
   const last = page.getByText(zh["notify.last"], { exact: true }).locator("..");
   const text = await last.innerText();
+  // One channel got it. "Succeeded" beside "Sync failed" would read as a contradiction.
+  assert.match(text, new RegExp(`${zh["notify.kind.failure"]}\\s+${zh["delivery.state.partial"]}`));
   assert.ok(text.includes(`Telegram${zh["punct.colon"]}${zh["delivery.channel.failed"]}`), text);
   assert.equal(text.split("连接超时").length, 2, text);
 });
