@@ -1,14 +1,17 @@
 import assert from "node:assert/strict";
 import { readdir, readFile, stat } from "node:fs/promises";
 import { test } from "node:test";
+// Every helper of the fixture, so a test can use one without touching this list.
 import {
   browserTest,
   choose,
   CJK,
   clickTab,
   closeLucky,
+  en,
   hits,
   layoutProblems,
+  openAddWizard,
   openBlankRule,
   openLucky,
   openPreview,

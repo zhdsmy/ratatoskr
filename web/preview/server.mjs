@@ -529,29 +529,15 @@ function fakeKey(seed) {
 }
 
 export function createPreviewServer({
-  enabled: initialEnabled = process.env.RATATOSKR_STATE !== "disabled",
-  running: initialRunning = !["disabled", "stopped"].includes(process.env.RATATOSKR_STATE ?? ""),
-  // A failing rule, a failed channel, and a PREROUTING rule that may catch some traffic (fw.ok stays true).
-  warning = process.env.RATATOSKR_STATE === "warning",
-  // A PREROUTING rule above the jump catches the follow rule's traffic: its DNAT step fails (fw.ok false).
-  shadowed = process.env.RATATOSKR_STATE === "shadowed",
-  // A custom Webhook channel among the default channels; its body has no {{is_test}}.
-  webhook = false,
+  // ---- The whole page ----
   lang = "",
   mode = "",
-  sshKey = true,
   asyncStepMs = 700,
   loginExpires = false,
   // Install or uninstall in progress: write targets fail with bridge_maintenance.
   maintenance = false,
-  // `enable`/`disable` report this failure code (ui-rpc §3).
-  toggleFail = "",
-  // `enable`/`disable` cannot take the lifecycle lock: bridge_busy.
-  lifeBusy = false,
   // Names at their length limit, for layout tests.
   longData = false,
-  // What `lan_hosts` lists; an empty list is a router that knows no device.
-  lanHosts = LAN_HOSTS,
   // A new install: no rules, app connections or channels. It does not turn the
   // plugin off; pass `enabled: false` too for the state right after an install.
   fresh = false,
@@ -559,10 +545,31 @@ export function createPreviewServer({
   onUpload,
   // Tests: called when test_step or test_channel actually runs, with (target, input).
   onRun,
-  // test_step answers config_stale this many times first (the daemon has not loaded the file yet).
-  staleTests = 0,
   pageFile = new URL("../dist/Module_ratatoskr.asp", import.meta.url),
   resources = new URL("../dist/res/", import.meta.url),
+
+  // ---- The status, the rules and their steps ----
+  enabled: initialEnabled = process.env.RATATOSKR_STATE !== "disabled",
+  running: initialRunning = !["disabled", "stopped"].includes(process.env.RATATOSKR_STATE ?? ""),
+  // A failing rule, a failed channel, and a PREROUTING rule that may catch some traffic (fw.ok stays true).
+  warning = process.env.RATATOSKR_STATE === "warning",
+  // A PREROUTING rule above the jump catches the follow rule's traffic: its DNAT step fails (fw.ok false).
+  shadowed = process.env.RATATOSKR_STATE === "shadowed",
+  // `enable`/`disable` report this failure code (ui-rpc §3).
+  toggleFail = "",
+  // `enable`/`disable` cannot take the lifecycle lock: bridge_busy.
+  lifeBusy = false,
+  // test_step answers config_stale this many times first (the daemon has not loaded the file yet).
+  staleTests = 0,
+
+  // ---- The apps, the devices and the diagnostics ----
+  // What `lan_hosts` lists; an empty list is a router that knows no device.
+  lanHosts = LAN_HOSTS,
+
+  // ---- The notifications and the settings ----
+  // A custom Webhook channel among the default channels; its body has no {{is_test}}.
+  webhook = false,
+  sshKey = true,
 } = {}) {
   const nowSec = () => Math.floor(Date.now() / 1000);
   const started = nowSec() - 3 * 3600 - 17 * 60;
