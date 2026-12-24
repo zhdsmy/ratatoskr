@@ -2,44 +2,62 @@
 
 [中文](README.md)
 
-Ratatoskr is a STUN NAT-traversal plugin for the KoolCenter / Koolshare
-software center on Asuswrt-Merlin 386/388 builds (HND platform, aarch64). It
-opens a public port from behind carrier-grade NAT, keeps the mapping alive,
-and runs a fixed sequence of stages when the public port changes: sync →
-DNAT → publish → notify.
+Reach devices at home from the internet, without a public IP.
 
-- **Port forwarding on the router**: DNAT in the plugin's own iptables
-  chains, never in the firmware's port-forward list (`vts_rulelist`). A
-  firewall rebuild re-applies the chains without dropping the mapping.
-- **App connections**: built-in adapters for qBittorrent, Download Station
-  and Plex write the public port into the app's settings, read it back and
-  reconcile it periodically. Each connection has setup steps and a read-only
-  "Check connection".
-- **Notifications**: Bark, Telegram, generic webhooks. A notify step in the
-  flow sends the new address when every earlier step succeeded. The system
-  reports failures, STUN outages and recoveries; each rule follows the
-  global channels, picks its own or turns them off. A repeated failure is
-  sent only once.
-- **Custom steps**: HTTP callbacks, SSH commands (pinned host keys) and
-  local scripts in the sync or publish stage; GitHub Gist in the publish
-  stage.
-- **Follow the public port**: the DNAT target port can follow the public
-  port. The sync stage (for example, changing a downstream app's listen
-  port) runs first; the forward switches only when all of it succeeds.
-- **Run record**: the overview and the rule list show each rule's full
-  public address, its forward target and the outcome of its last run, with
-  the reason when it failed. A rule's run record lists every step result and
-  notification receipt; older runs load on request.
+Ratatoskr is a NAT-traversal plugin for the KoolCenter / Koolshare software
+center on Asuswrt-Merlin 386/388 builds (HND platform, aarch64). It uses STUN
+to get a public address (an IP and a port) from behind carrier-grade NAT, and
+forwards what arrives there to the device you choose. The public port changes
+now and then. The plugin then does what has to follow: it sets the app's
+port, switches the forward, updates other services and sends you the new
+address.
+
+Not every network can do this; symmetric NAT cannot, for example. The network
+check on the Diagnostics tab tells you.
+
+## What it does
+
+- **The overview starts with the answer**: one line says whether everything
+  is fine. If not, each problem comes with its reason and what to do next.
+  Below it, every rule shows its public address (with a copy button), the
+  device it forwards to and its last sync.
+- **Adding a rule**: a wizard asks what you want to reach from the internet:
+  qBittorrent, Download Station, Plex, or another device or service. Pick the
+  device from the ones the router knows, or type its IP. The full rule editor
+  is there when you need more control.
+- **Forwarding**: to a fixed port on the device, or to the same port as the
+  public one. The plugin uses its own iptables chains and never changes the
+  router's own port forwarding list (`vts_rulelist`). When the router
+  rebuilds its firewall, the forwards come back and the public address stays.
+- **Apps**: qBittorrent, Download Station and Plex are built in. The plugin
+  writes the new public port into the app's settings, reads it back and then
+  checks it from time to time. Each connection has setup steps and a
+  read-only "Check connection".
+- **Notifications**: Bark, Telegram and webhooks. After a sync the plugin
+  sends you the new address. Problem alerts report a failed sync, an
+  interruption and its end; the same failure is reported once. Each rule uses
+  the default settings, picks its own channels or sends none.
+- **Custom steps**: HTTP requests, SSH commands (with a pinned host key) and
+  router scripts, run before or after the forward switches. When a step
+  before the switch fails, the old forward stays. A GitHub Gist can be
+  updated after the switch.
+- **Sync history**: a rule's details show what each step of a sync did, how
+  it ended and whether the notifications arrived, with the reason when
+  something failed.
+- **Diagnostics**: the network check says whether your network allows this,
+  for TCP and UDP separately. The environment check finds port conflicts, a
+  firewall that does not allow forwarding and the like. The log is here too.
 
 The page is available in Chinese and English, in dark and light appearance,
-with diagnostics (NAT type, port conflicts, firewall chain checks), logs and
-an importer for Lucky STUN rules.
+and can import STUN rules from Lucky.
 
 ## Install
 
 1. Download `ratatoskr-<version>-hnd-arm64.tar.gz` from [Releases](../../releases).
 2. Software center → offline install, upload the package.
-3. Open the Ratatoskr page, add rules and enable the plugin.
+3. Open the Ratatoskr page. On first use it guides you through checking the
+   network, adding a rule and enabling the plugin.
+4. Once the rule says "Ready", try it from your phone on mobile data.
 
 To upgrade, install the new package the same way. Upgrades keep
 `/koolshare/configs/ratatoskr/` (rules, channels, secrets) and the current
@@ -60,21 +78,22 @@ The public key is in `packaging/keys/`.
 
 ## Moving from Lucky
 
-1. On the Ratatoskr page choose "Import from Lucky": enter Lucky's address
-   and OpenToken, or paste an exported JSON.
-2. Imported rules start disabled, because Lucky holds the same local ports.
+1. On the Overview tab choose "Add rule", then "Import from Lucky". Enter
+   Lucky's address and OpenToken, or paste an exported JSON.
+2. Imported rules start disabled, because Lucky holds the same router ports.
    They use the WAN interface the plugin detects, not the interface set in
    Lucky (on PPPoE, Lucky often names `eth0` while traffic uses `ppp0`).
-   Lucky callback scripts become "local script" steps in the publish stage,
-   marked for review, with `${ipAddr}` replaced by `${PUBLIC_ADDR}`; they do
-   not run until you confirm them.
+   With "Also import callback scripts" ticked, Lucky callback scripts become
+   "Router script" steps that run after the switch, marked "Needs review",
+   with `${ipAddr}` replaced by `${PUBLIC_ADDR}`; they do not run until you
+   confirm them.
 3. Disable one rule in Lucky, enable its counterpart in Ratatoskr, then check
-   the mapping, the forward and the step results.
+   the public address, the forward and the last sync.
 
 ## App connection access
 
-An app connection gives the router write access to the app. The Apps tab
-states this next to each connection. To revoke it, change the app:
+An app connection gives the router write access to the app. Each connection
+on the Apps tab states this under "Access". To revoke it, change the app:
 
 | App | Access the router has | How to revoke |
 |---|---|---|
@@ -90,7 +109,7 @@ access.
 
 The plugin installs `/koolshare/bin/ratatoskrctl`; `ratatoskrctl help` lists
 every command (`status`, `ping`, `probe`, `resync`, `doctor`, `nat-check`,
-`logs`, `import-lucky`, …). `ping` tells scripts whether the daemon runs:
+`logs`, `import-lucky`, …). `ping` tells scripts whether the service runs:
 exit 0 running, 3 not running, 4 starting or stopping, 1 cannot tell.
 Messages on the router are in Chinese.
 

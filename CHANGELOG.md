@@ -4,6 +4,76 @@ All notable changes are listed here. Versions follow [Semantic Versioning](https
 
 ## [Unreleased]
 
+### Added
+
+- Pick the device a rule forwards to by name, from the devices the router
+  knows. Typing an IP still works. The new read-only call `lan_hosts` merges
+  the ARP table, DHCP leases and reservations, prefers the names set in the
+  router, and returns no MAC addresses.
+- "Add rule" opens a wizard that asks what you want to reach from the
+  internet: qBittorrent, Download Station, Plex, or another device or
+  service. Importing from Lucky and an empty rule are there too.
+- While there are no rules, the overview guides you through checking the
+  network, adding the first rule and enabling the plugin.
+- The network check ends with a conclusion: whether your network allows
+  this, for TCP and UDP separately. It says nothing about reaching a device
+  from the internet; try that from a phone on mobile data.
+- The overview says in one line whether everything is fine. If not, it lists
+  what needs attention, each with its next step and a button to the place
+  that fixes it.
+
+### Changed
+
+- The page no longer expects you to know NAT, STUN or DNAT. No setting is
+  gone; those that rarely change are folded under "Advanced". The config
+  format and what the daemon does are the same.
+- Five tabs instead of six: the rules are on the overview. A rule's details
+  hold its sync history (was "Run record"), "Refresh address" (was "Probe
+  again") and "Sync again" (was "Resync"). "Delete rule" is at the bottom of
+  the rule editor.
+- Rule editor: the common settings come first, and forwarding is a choice of
+  three sentences. Steps are grouped as "Before the switch" and "After the
+  switch". New rules start enabled and forward to a fixed port; a rule made
+  from an app connection forwards the way that app needs. Rules imported
+  from Lucky still start disabled.
+- Notifications tab: one card for how messages are sent, one for when. The
+  first channel you add becomes the default one, because without a default
+  no problem alert goes out. A channel's ID and rarely used fields are
+  folded, and so is the wording of the notifications.
+- Settings tab: every item says what it is for. The form that trusts an SSH
+  host appears once there is a key to log in with.
+- Apps tab: a connection names the rule that uses it, and a connection's ID,
+  check interval and certificate fields are folded.
+- Diagnostics tab: the network check comes first. The environment check
+  starts with how many items need attention, lists those first and folds the
+  rest.
+- The page, the notifications and the messages use the same plain words, for
+  example "public address" (was mapping), "router port" (local port), "the
+  service" (daemon), "sync" (flow) and "problem alerts" (system
+  notifications). Log lines and config fields keep the technical terms.
+- The default titles and bodies of the notifications are reworded. They
+  apply where a template is blank; templates you wrote yourself stay as they
+  are. If something on the receiving side matches the old default text,
+  update it. A notification still waiting during the upgrade goes out once
+  with its old words.
+- The default failure notification has a line for `{{error}}`. The
+  notification about an app that cannot log in uses this template and now
+  says why.
+- Messages from the daemon, the installer and the uninstaller say what
+  happened and what to do next, and the plugin's entry in the software
+  center says in one sentence what it is for.
+
+### Fixed
+
+- The answer of a single STUN server was in English on the Chinese page and
+  in interruption notifications.
+- The last problem alert on the Notifications tab gave its reason twice and
+  showed the channel's ID instead of its name.
+- Trusting the key of a NAS while its connection was open for editing did not
+  last: the next save dropped the key.
+- The question to save an app connection before linking Plex could turn into
+  the one about checking the connection.
+
 ## [0.5.2] - 2026-12-19
 
 ### Fixed
