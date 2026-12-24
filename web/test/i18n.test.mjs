@@ -115,50 +115,11 @@ test("every contract code has a translation", () => {
   }
 });
 
-test("every key built from a value exists", () => {
-  const steps = {
-    qbittorrent: ["webui", "apikey", "login", "whitelist", "random", "upnp", "port"],
-    plex: ["server", "link", "network", "token", "manual", "port"],
-    downloadstation: ["account", "password", "admin", "https", "port"],
-  };
+// Keys the page builds from a value at run time are listed per area, next to
+// the pages that build them: i18n.home, i18n.guide and i18n.notify.
+test("every key built from a shared value exists", () => {
   const keys = [];
-  for (const [type, list] of Object.entries(steps)) {
-    keys.push(`apps.type.${type}`);
-    for (const part of ["can", "who", "revoke"]) keys.push(`apps.perm.${type}.${part}`);
-    for (const step of list) keys.push(`apps.guide.${type}.${step}`, `apps.guide.${type}.${step}Desc`);
-  }
-  for (const ev of ["success", "failure", "down", "up"]) keys.push(`notify.event.${ev}`, `notify.event.${ev}Desc`);
-  for (const st of ["ok", "warn", "fail", "skip"]) keys.push(`appcheck.status.${st}`);
   for (const unit of ["s", "m", "h", "d"]) keys.push(`dur.${unit}`);
-  for (const [type, auths] of Object.entries({
-    qbittorrent: ["api_key", "login", "whitelist"],
-    plex: ["plex_tv", "network", "token"],
-    downloadstation: ["login"],
-  })) {
-    for (const auth of auths) if (type !== "downloadstation") keys.push(`conn.auth.${auth}`);
-  }
-  for (const type of ["notify", "http", "gist", "ssh", "script", "app", "dnat"]) keys.push(`step.type.${type}`);
-  for (const stage of ["sync", "publish", "notify"]) keys.push(`stage.${stage}`, `stage.${stage}Desc`);
-  for (const mode of ["none", "fixed", "follow"]) {
-    keys.push(`dnat.mode.${mode}`, `rule.dnat.${mode}Desc`, `rule.between.${mode}`);
-  }
-  for (const type of ["http", "gist", "ssh", "script", "app"]) keys.push(`rule.effect.${type}`);
-  for (const stage of ["sync", "publish"]) keys.push(`step.stage.${stage}`);
-  for (const mode of ["default", "off"]) keys.push(`events.alerts.${mode}`);
-  for (const kind of ["explicit", "inherited", "alerts", "alertsDefault"]) keys.push(`ref.kind.${kind}`);
-  for (const state of ["disabled", "review"]) keys.push(`ref.state.${state}`);
-  // Run summary codes (core/format.ts runSummary).
-  const linkage = ["running", "blocked", "none", "failed", "staleFailed", "review", "skipped", "legacy", "ok", "staleOk"];
-  for (const code of linkage) keys.push(`summary.linkage.${code}`, `summary.badge.${code}`);
-  for (const code of ["queued", "failed", "partial", "review"]) keys.push(`summary.badge.notice.${code}`);
-  for (const kind of ["delivered", "failed", "queued", "review"]) keys.push(`summary.count.${kind}`);
-  keys.push("test.conflict", "test.conflictDesc", "channel.webhook.testWarn");
-  for (const conflict of ["self", "external"]) keys.push(`conflict.${conflict}`);
-  for (const source of ["api", "tcp"]) keys.push(`apps.source.${source}`);
-  const mapping = ["unknown", "offline", "none", "disabled", "mapped", "starting", "down", "failing", "conflict", "error"];
-  for (const code of mapping) keys.push(zhCN[`summary.mapping.${code}`] ? `summary.mapping.${code}` : `phase.${code}`);
-  for (const phase of ["conflict", "error"]) keys.push(`phase.${phase}Title`);
-  for (const mode of ["global", "custom", "off"]) keys.push(`rule.alerts.${mode}`);
   assert.deepEqual(keys.filter((k) => !(k in zhCN)), []);
 });
 
