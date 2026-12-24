@@ -103,7 +103,8 @@ export function RuleEditor({
 }: {
   initial: Rule;
   initialIssues?: Issue[];
-  onClose: () => void;
+  /** Leave the editor; `id` is the rule as it is saved, none when it is not (any more). */
+  onClose: (id?: string) => void;
   /** A save changed the rule's ID. */
   onRenamed: (from: string, to: string) => void;
   /** Leave the editor for the rule's run record. */
@@ -139,6 +140,7 @@ export function RuleEditor({
   const testSeq = useRef(0);
   const [confirm, setConfirm] = useState<Confirm>(null);
   const [adoptId, setAdoptId] = useState<string | null>(null);
+  const [deleting, setDeleting] = useState<{ anchor: HTMLElement; issues?: Issue[] } | null>(null);
 
   // The saved copy of this rule, matched by its loaded ID.
   const savedIndex = config?.rules.findIndex((r) => draft.$orig !== undefined && r.id === draft.$orig) ?? -1;
@@ -231,6 +233,16 @@ export function RuleEditor({
     } finally {
       setSaving(false);
     }
+  }
+
+  async function remove(anchor: HTMLElement) {
+    if (!config || !saved) return;
+    setSaving(true);
+    const out = await saveConfig({ ...config, rules: config.rules.filter((r) => r.id !== saved.id) }, [], config);
+    setSaving(false);
+    if (out?.saved) return onClose();
+    if (out?.reason === "conflict") setConflict(true);
+    setDeleting(out && !out.reason ? { anchor, issues: out.issues } : null);
   }
 
   /** The test identity of `step` in config `version`: a new version (even a secret-only save) drops old results. */
@@ -383,7 +395,7 @@ export function RuleEditor({
     <div ref={box} className="grid gap-4">
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="flex min-w-0 flex-wrap items-center gap-2">
-          <Button size="sm" variant="ghost" onClick={() => leave(onClose)}>
+          <Button size="sm" variant="ghost" onClick={() => leave(() => onClose(saved?.id))}>
             <ArrowLeftIcon size={14} aria-hidden />
             {t("rules.back")}
           </Button>
@@ -714,7 +726,12 @@ export function RuleEditor({
           )}
         </div>
         <div className="flex flex-wrap items-center gap-2">
-          <Button variant="secondary" onClick={() => leave(onClose)}>
+          {saved && (
+            <Button variant="secondary-destructive" disabled={saving} onClick={(e) => setDeleting({ anchor: e.currentTarget })}>
+              {t("rules.delete")}
+            </Button>
+          )}
+          <Button variant="secondary" onClick={() => leave(() => onClose(saved?.id))}>
             {dirty ? t("common.cancel") : t("common.close")}
           </Button>
           <Button
@@ -756,6 +773,23 @@ export function RuleEditor({
         }}
       >
         {confirm?.save && warnText && <p className="text-xs text-kumo-warning">{warnText}</p>}
+      </ConfirmDialog>
+      <ConfirmDialog
+        open={deleting !== null}
+        anchor={deleting?.anchor ?? null}
+        onOpenChange={(o) => {
+          if (!o) setDeleting(null);
+        }}
+        title={t("rules.deleteConfirm", { name: saved ? saved.name || saved.id : "" })}
+        description={t("rules.deleteConfirmDesc")}
+        confirmLabel={t("common.delete")}
+        confirmVariant="destructive"
+        confirmLoading={saving}
+        onConfirm={() => {
+          if (deleting) void remove(deleting.anchor);
+        }}
+      >
+        {!!deleting?.issues?.length && <IssueList issues={deleting.issues} />}
       </ConfirmDialog>
     </div>
   );
@@ -806,7 +840,7 @@ function StepRow({
     if (app && (app.name || app.id) !== translateOr(lang, "apps.type", app.type)) meta.push(translateOr(lang, "apps.type", app.type));
   } else if (isCustom(a)) {
     if (a.name) meta.push(translateOr(lang, "step.type", a.type));
-    meta.push(t(`step.stage.${a.stage === "sync" ? "sync" : "publish"}`));
+    meta.push(t(`stage.${a.stage === "sync" ? "sync" : "publish"}`));
   }
   if (policy) meta.push(policy);
   const writes = WRITES.has(a.type);
@@ -958,7 +992,7 @@ function AddStepMenu({ taken, onAdd }: { taken: string[]; onAdd: (step: Step) =>
                       <span data-raw-value="true">{app.name || app.id}</span>
                       <span className="text-xs text-kumo-subtle">
                         {(app.name || app.id) !== type ? `${type} · ` : ""}
-                        {t(`step.stage.${stage}`)}
+                        {t(`stage.${stage}`)}
                       </span>
                     </>,
                     () => add({ ...newStep("app", stage, taken, app.id), id: uniqueId(app.id, taken, "app") }),

@@ -1,6 +1,6 @@
 // Display helpers that do not depend on the language: they return codes the
 // pages translate.
-import type { EventRecord, RuleStatus, Status, StepResult } from "./types.ts";
+import type { EventRecord, Rule, RuleStatus, Status, StepResult } from "./types.ts";
 
 const pad = (n: number) => String(n).padStart(2, "0");
 
@@ -32,15 +32,6 @@ export function ago(secs: number, now: number): [number, "s" | "m" | "h" | "d"] 
 export type HeaderState = "running" | "disabled" | "unknown" | "error" | "warning";
 export type BadgeVariant = "success" | "warning" | "error" | "info" | "secondary";
 
-/** One header state from `load.enabled` plus the last `status` reply. */
-export function headerState(enabled: boolean | null, running: boolean | null, status: Status | null): HeaderState {
-  if (enabled === null || running === null) return "unknown";
-  if (!enabled) return running ? "warning" : "disabled";
-  if (!running) return "error";
-  if (status && statusWarnings(status).length > 0) return "warning";
-  return "running";
-}
-
 export const HEADER_VARIANT: Record<HeaderState, BadgeVariant> = {
   running: "success",
   disabled: "secondary",
@@ -48,44 +39,6 @@ export const HEADER_VARIANT: Record<HeaderState, BadgeVariant> = {
   error: "error",
   warning: "warning",
 };
-
-/**
- * Problems worth the "warning" header state: firewall, clock, saved state,
- * and enabled rules whose session or newest run failed. Disabled rules and
- * runs for an address the rule no longer holds do not count.
- */
-export function statusWarnings(status: Status): string[] {
-  const out: string[] = [];
-  if (!status.fw.ok) out.push("fw");
-  if (status.fw.forward_dnat === false) out.push("forward");
-  if (!status.clock) out.push("clock");
-  if (status.persist && !status.persist.ok) out.push("persist");
-  if (status.persist?.degraded) out.push("degraded");
-  for (const r of status.rules) {
-    if (!r.enabled) continue;
-    if (r.phase === "failing" || r.phase === "conflict" || r.phase === "error") out.push(`rule:${r.id}`);
-    else if (r.target_ok === false) out.push(`target:${r.id}`);
-    const sum = runSummary({ running: true }, r, r.last_event);
-    if (sum.linkage.severity === "error") out.push(`linkage:${r.id}`);
-  }
-  return out;
-}
-
-export function phaseVariant(rule: Pick<RuleStatus, "enabled" | "phase">): BadgeVariant {
-  if (!rule.enabled) return "secondary";
-  switch (rule.phase) {
-    case "mapped":
-      return "success";
-    case "starting":
-      return "info";
-    case "failing":
-    case "conflict":
-    case "error":
-      return "error";
-    default:
-      return "secondary";
-  }
-}
 
 /** `ip:port` split for display; anything else is returned as the host. */
 export function splitAddr(addr: string): { ip: string; port: string } {
@@ -341,6 +294,148 @@ export function runSummary(
   const notice = noticePart(ev);
   const active = service.running === true && rule !== null && rule.enabled;
   return { mapping, linkage, notice, severity: active ? worst([mapping, linkage, notice]) : "neutral", active };
+}
+
+// ---- the home page's conclusion --------------------------------------------
+
+/**
+ * What can need the user, with how bad it is and where to act on it: the
+ * rule's details (`record`) or editor (`edit`), or another page. The page
+ * says each as `overview.todo.<code>` with the next step in `….next`.
+ */
+const PROBLEMS = {
+  // The plugin as a whole.
+  fw: ["error", "diagnostics"],
+  fwWarnings: ["warn", "diagnostics"],
+  forward: ["error", "diagnostics"],
+  clock: ["warn", null],
+  persist: ["error", null],
+  quarantine: ["error", null],
+  degraded: ["warn", null],
+  // One rule: its public address, then its last sync.
+  failing: ["error", "diagnostics"],
+  down: ["error", "diagnostics"],
+  conflict: ["error", "edit"],
+  conflictSelf: ["error", "record"],
+  error: ["error", "record"],
+  target: ["warn", "edit"],
+  keepalive: ["warn", "record"],
+  quorum: ["warn", "edit"],
+  dnat: ["error", "diagnostics"],
+  auth: ["error", "apps"],
+  sync: ["error", "record"],
+  paused: ["warn", null],
+  review: ["warn", "edit"],
+  skipped: ["warn", "record"],
+  notice: ["warn", "channels"],
+} as const satisfies Record<string, readonly ["error" | "warn", "record" | "edit" | "diagnostics" | "apps" | "channels" | null]>;
+export type ProblemCode = keyof typeof PROBLEMS;
+export const PROBLEM_CODES = Object.keys(PROBLEMS) as ProblemCode[];
+
+export interface Problem {
+  code: ProblemCode;
+  severity: "error" | "warn";
+  go: (typeof PROBLEMS)[ProblemCode][1];
+  /** The rule it is about; null for the plugin as a whole. */
+  rule: Rule | null;
+}
+
+/** The home page's first line (`overview.home.<code>`) and the header state it stands for. */
+const HOME = {
+  reading: "running",
+  disabled: "disabled",
+  lingering: "warning",
+  stopped: "error",
+  lost: "warning",
+  starting: "running",
+  stopping: "running",
+  attention: "warning",
+  empty: "running",
+  idle: "running",
+  connecting: "running",
+  ok: "running",
+} as const satisfies Record<string, HeaderState>;
+export type HomeCode = keyof typeof HOME;
+export const HOME_CODES = Object.keys(HOME) as HomeCode[];
+
+export interface HomeState {
+  code: HomeCode;
+  header: HeaderState;
+  /** Problems to act on, rules waiting for an address, or rules running, as the code says. */
+  n: number;
+  problems: Problem[];
+}
+
+/** What needs the user in a confirmed status, for the rules enabled in `rules`; errors first. */
+function problemsOf(status: Status, rules: Rule[]): Problem[] {
+  const out: Problem[] = [];
+  const add = (code: ProblemCode, rule: Rule | null = null) =>
+    out.push({ code, severity: PROBLEMS[code][0], go: PROBLEMS[code][1], rule });
+  const { fw, persist } = status;
+  if (!fw.ok) add("fw");
+  if (fw.warnings?.length) add("fwWarnings");
+  if (fw.forward_dnat === false) add("forward");
+  if (!status.clock) add("clock");
+  if (persist?.quarantine_failed) add("quarantine");
+  else if (persist && !persist.ok) add("persist");
+  else if (persist?.degraded) add("degraded");
+  for (const rule of rules) {
+    const live = status.rules.find((r) => r.id === rule.id);
+    // Waiting steps are known without a run; the rest needs a session.
+    const waiting = rule.steps.some((s) => s.review);
+    if (!live?.enabled) {
+      if (waiting) add("review", rule);
+      continue;
+    }
+    const { mapping, linkage, notice } = runSummary({ running: true }, live, live.last_event);
+    if (mapping.code === "conflict") add(live.conflict === "self" ? "conflictSelf" : "conflict", rule);
+    else if (mapping.code === "failing" || mapping.code === "down" || mapping.code === "error") add(mapping.code, rule);
+    else {
+      // Without an address these two follow from its absence.
+      if (live.target_ok === false) add("target", rule);
+      if (live.keepalive) add("keepalive", rule);
+    }
+    if (live.quorum?.warning) add("quorum", rule);
+    if (linkage.code === "failed") {
+      const { type, class: cls } = linkage.first ?? {};
+      add(type === "dnat" ? "dnat" : type === "app" && cls === "auth" ? "auth" : "sync", rule);
+    }
+    // A failed save already says that syncing is paused.
+    if (linkage.code === "blocked" && persist?.ok !== false) add("paused", rule);
+    if (waiting || linkage.code === "review" || notice?.code === "review") add("review", rule);
+    else if (linkage.code === "skipped") add("skipped", rule);
+    if (notice?.code === "failed" || notice?.code === "partial") add("notice", rule);
+  }
+  return out.sort((a, b) => RANK[b.severity] - RANK[a.severity]);
+}
+
+/**
+ * The one sentence the home page and the header start from: whether the
+ * plugin works and, when not, how many things need the user. `rules` is the
+ * saved config: a disabled rule never counts. Only a status the daemon
+ * confirmed (`live`) says anything about rules; `lost` means the last
+ * attempt to read it failed.
+ */
+export function homeState(
+  service: { enabled: boolean | null; running: boolean | null; live: boolean; lost: boolean },
+  status: Status | null,
+  rules: Rule[],
+): HomeState {
+  const state = (code: HomeCode, n = 0, problems: Problem[] = []): HomeState => ({ code, header: HOME[code], n, problems });
+  const { enabled, running, live, lost } = service;
+  if (enabled === null || running === null) return { ...state("reading"), header: "unknown" };
+  if (!enabled) return state(running ? "lingering" : "disabled");
+  if (!running) return state("stopped");
+  if (lost) return state("lost");
+  if (!live || !status) return state("reading");
+  if (status.phase === "starting" || status.phase === "stopping") return state(status.phase);
+  const on = rules.filter((r) => r.enabled);
+  const problems = problemsOf(status, on);
+  if (problems.length > 0) return state("attention", problems.length, problems);
+  if (on.length === 0) return state(rules.length === 0 ? "empty" : "idle");
+  const mapped = on.filter((r) => status.rules.some((s) => s.id === r.id && s.enabled && s.phase === "mapped"));
+  if (mapped.length < on.length) return state("connecting", on.length - mapped.length);
+  return state("ok", on.length);
 }
 
 /** The address a rule shows: the current mapping, else the last one saved (stale). */

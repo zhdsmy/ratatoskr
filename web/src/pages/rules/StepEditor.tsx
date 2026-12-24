@@ -228,7 +228,7 @@ export function StepEditor({
           <SelectField<"sync" | "publish">
             label={t("step.stage")}
             value={action.stage === "sync" ? "sync" : "publish"}
-            items={{ sync: t("step.stage.sync"), publish: t("step.stage.publish") }}
+            items={{ sync: t("stage.sync"), publish: t("stage.publish") }}
             errors={stageErr}
             description={t("step.stageDesc")}
             onChange={(stage) => set({ stage })}
@@ -491,7 +491,9 @@ export function StepEditor({
             return (
               <>
                 <p className="text-xs text-kumo-subtle">
-                  {t(appDnatMode(app.type) === "follow" ? "step.app.listen" : "step.app.publish")}
+                  {t(appDnatMode(app.type) === "follow" ? "step.app.listen" : "step.app.publish", {
+                    dnat: t(`dnat.mode.${appDnatMode(app.type)}`),
+                  })}
                 </p>
                 {/* The rule's forwarding does not suit this app: show the exact change, apply only on request. */}
                 {need && (

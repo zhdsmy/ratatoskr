@@ -164,9 +164,9 @@ export async function unfold(scope, title) {
 // Navigation. Where a thing sits on the page may change; a test that only
 // needs to get there calls these, and the page that moves it updates them.
 
-/** Opens the list of rules. */
+/** Opens the home page, which lists the rules (or the first-run guide without any). */
 export async function openRules(page) {
-  await clickTab(page, zh["tab.rules"]);
+  await clickTab(page, zh["tab.overview"]);
 }
 
 /** Opens the add wizard. */
@@ -186,7 +186,7 @@ export async function openBlankRule(page) {
 /** Opens the editor of the rule called `name`; `last` picks the newest of several. */
 export async function openRuleEditor(page, name, { last = false } = {}) {
   await openRules(page);
-  const rows = page.getByRole("listitem").filter({ hasText: name });
+  const rows = page.getByRole("listitem").filter({ has: page.getByRole("switch", { name: tr("rules.enableN", { name }), exact: true }) });
   await (last ? rows.last() : rows).getByRole("button", { name: zh["common.edit"], exact: true }).click();
 }
 

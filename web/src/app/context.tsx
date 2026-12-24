@@ -16,7 +16,7 @@ import { TooltipProvider } from "@cloudflare/kumo/components/tooltip";
 import { localizeKumoLabels } from "../i18n/kumo-labels";
 import { getKumoTranslations, t as translate, translateError, type MessageKey } from "../i18n";
 import { annotate, freshList, hasInvalidNumber, headerRows, stripMeta } from "../core/config";
-import { isStatus, loadGate, newerSnapshot } from "../core/format";
+import { homeState, isStatus, loadGate, newerSnapshot, type HomeState } from "../core/format";
 import { createClient, RpcError, type CallOptions, type Client, type GetOutcome } from "../core/rpc";
 import type {
   Config,
@@ -32,7 +32,7 @@ import type {
   UiMode,
 } from "../core/types";
 
-export type TabId = "overview" | "rules" | "apps" | "channels" | "settings" | "diagnostics";
+export type TabId = "overview" | "apps" | "channels" | "settings" | "diagnostics";
 
 export const STATUS_FILE_POLL_MS = 5_000;
 export const STATUS_CALL_MS = 30_000;
@@ -70,11 +70,11 @@ export interface AppContextValue {
   overlays: HTMLElement;
   tab: TabId;
   setTab: (tab: TabId) => void;
-  /** Rule the Rules tab should open: a saved one by ID (overview Edit) or a new draft (an app's Create rule). */
+  /** Rule the home page should open in the editor: a saved one by ID or a new draft (an app's Create rule). */
   editRequest: { id: string; draft?: Rule; seq: number } | null;
   openRuleEditor: (id: string) => void;
   openNewRule: (draft: Rule) => void;
-  /** Rule whose run record the Rules tab should expand and focus. */
+  /** Rule whose details the home page should open, with the focus on its run record. */
   runRequest: { id: string; seq: number } | null;
   openRunRecord: (id: string) => void;
   data: LoadData | null;
@@ -595,17 +595,17 @@ function Inner({ themeRoot, overlays, client, children }: {
 
   const openRuleEditor = useCallback((id: string) => {
     setEditRequest((prev) => ({ id, seq: (prev?.seq ?? 0) + 1 }));
-    setTab("rules");
+    setTab("overview");
   }, []);
 
   const openNewRule = useCallback((draft: Rule) => {
     setEditRequest((prev) => ({ id: draft.id, draft, seq: (prev?.seq ?? 0) + 1 }));
-    setTab("rules");
+    setTab("overview");
   }, []);
 
   const openRunRecord = useCallback((id: string) => {
     setRunRequest((prev) => ({ id, seq: (prev?.seq ?? 0) + 1 }));
-    setTab("rules");
+    setTab("overview");
   }, []);
 
   const refusedTest = useCallback(async (reply: unknown) => {
@@ -667,4 +667,10 @@ export function useApp(): AppContextValue {
   const ctx = useContext(AppContext);
   if (!ctx) throw new Error("useApp must be used inside AppProvider");
   return ctx;
+}
+
+/** The conclusion the header and the home page share. */
+export function useHomeState(): HomeState {
+  const { config, enabled, running, status, statusLive, statusLost } = useApp();
+  return homeState({ enabled, running, live: statusLive, lost: statusLost }, status, config?.rules ?? []);
 }

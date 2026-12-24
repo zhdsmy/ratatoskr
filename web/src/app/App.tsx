@@ -8,11 +8,10 @@ import { Banner } from "@cloudflare/kumo/components/banner";
 import { Button } from "@cloudflare/kumo/components/button";
 import { Select } from "@cloudflare/kumo/components/select";
 import { Tabs } from "@cloudflare/kumo/components/tabs";
-import { AppProvider, useApp, type TabId } from "./context";
-import { HEADER_VARIANT, formatTime, headerState } from "../core/format";
+import { AppProvider, useApp, useHomeState, type TabId } from "./context";
+import { HEADER_VARIANT, formatTime } from "../core/format";
 import type { UiLang, UiMode } from "../core/types";
 import { OverviewPage } from "../pages/OverviewPage";
-import { RulesPage } from "../pages/RulesPage";
 import { AppsPage } from "../pages/AppsPage";
 import { ChannelsPage } from "../pages/ChannelsPage";
 import { SettingsPage } from "../pages/SettingsPage";
@@ -26,7 +25,6 @@ declare global {
 
 const PAGES: Record<TabId, () => React.JSX.Element | null> = {
   overview: OverviewPage,
-  rules: RulesPage,
   apps: AppsPage,
   channels: ChannelsPage,
   settings: SettingsPage,
@@ -35,7 +33,7 @@ const PAGES: Record<TabId, () => React.JSX.Element | null> = {
 
 function AppShell() {
   const {
-    lang, mode, overlays, tab, setTab, data, enabled, running, status, loadError, loginExpired,
+    lang, mode, overlays, tab, setTab, data, running, loadError, loginExpired,
     savingUi, uiError, changeLang, changeMode, configStale, configConflict, statusLost, statusTime,
     reload, refreshStatus, confirmDiscard, t,
   } = useApp();
@@ -54,7 +52,7 @@ function AppShell() {
   const [visited, setVisited] = useState<Set<TabId>>(() => new Set([tab]));
   if (!visited.has(tab)) setVisited(new Set([...visited, tab]));
 
-  const state = headerState(enabled, running, status);
+  const { header: state } = useHomeState();
   const langItems: Record<UiLang, string> = { "zh-CN": t("header.language.zhCN"), en: t("header.language.en") };
   const modeItems: Record<UiMode, string> = {
     dark: t("header.mode.dark"),
@@ -63,7 +61,6 @@ function AppShell() {
   };
   const tabItems: Array<{ value: TabId; label: string }> = [
     { value: "overview", label: t("tab.overview") },
-    { value: "rules", label: t("tab.rules") },
     { value: "apps", label: t("tab.apps") },
     { value: "channels", label: t("tab.channels") },
     { value: "settings", label: t("tab.settings") },
