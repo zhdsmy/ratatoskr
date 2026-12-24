@@ -610,6 +610,9 @@ for (const [lang, L] of Object.entries(DICTIONARY)) {
     await choice(page, phrase("wizard.use")).click();
     await page.getByText(L["wizard.failed"], { exact: true }).waitFor();
     await fits(page, "a failed check");
+    await press(page, L["common.edit"]);
+    await button(page, L["apps.saveAndCheck"]).waitFor();
+    await fits(page, "the connection to correct");
   });
 }
 
