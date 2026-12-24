@@ -26,11 +26,11 @@ export function AddWizard({ onClose, onOpenEditor }: AddWizardProps) {
   const [path, setPath] = useState<AppType | "device" | "lucky" | null>(null);
   if (!config) return null;
   const back = () => setPath(null);
-  if (path === "lucky") return <LuckyImport onClose={back} />;
+  if (path === "lucky") return <LuckyImport onBack={back} onClose={onClose} />;
   if (path === "device") return <AddDevice config={config} onBack={back} onClose={onClose} onOpenEditor={onOpenEditor} />;
   if (path) return <AddApp config={config} type={path} onBack={back} onClose={onClose} />;
   return (
-    <Screen title={t("wizard.title")} description={t("wizard.ask")} onCancel={() => onClose()}>
+    <Screen title={t("wizard.title")} description={t("wizard.ask")} onCancel={onClose}>
       <div className="grid gap-3 @md:grid-cols-2">
         {APPS.map((type) => (
           <Choice key={type} title={t(`apps.type.${type}`)} description={t(`wizard.${type}`)} onClick={() => setPath(type)} />

@@ -72,7 +72,7 @@ function worst(items: AppCheckItem[]): CheckStatus | null {
 export function checkText(lang: "zh-CN" | "en", item: AppCheckItem): string {
   const key = `check.${item.key}.${item.code}`;
   if (!hasKey(key)) {
-    if (item.status === "skip") return translate(lang, "appcheck.skipped");
+    if (item.status === "skip") return translate(lang, "check.auth.skipped");
     // A failure without its own code (`error`) carries the backend's message.
     if (typeof item.params.message === "string" && item.params.message) return item.params.message;
     return translate(lang, "appcheck.unknown", { key: item.key, code: item.code });
@@ -193,7 +193,7 @@ export function AppGuide({
         {t("apps.check.at", { time: formatTime(check.time ?? 0) })}
         {" · "}
         {check.result.port !== null
-          ? t("apps.check.port", { port: check.result.port })
+          ? t("check.port.ok", { port: check.result.port })
           : t("apps.check.noPort")}
       </p>
     );
@@ -255,7 +255,7 @@ export function LinkPanel({
           disabled={link?.running}
           onClick={(ev) => onLink(ev.currentTarget)}
         >
-          {link?.running ? t("apps.link.requesting") : linked ? t("apps.link.again") : t("apps.link.button")}
+          {link?.running ? t("apps.link.requesting") : linked ? t("apps.link.again") : t("apps.guide.plex.link")}
         </Button>
       </span>
     </div>

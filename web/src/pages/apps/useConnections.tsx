@@ -76,11 +76,11 @@ export function useConnections(onStart?: (id: string) => void) {
         onProgress: (pin) => update({ seq: mine, running: true, pin: pin as PlexPin, cancel }),
       });
       update(null);
-      const reloaded = reply.reloaded;
+      const applied = (reply.reloaded ?? true) === true;
       notify({
         title: t("apps.link.done"),
-        variant: reloaded === undefined || reloaded === true ? "success" : "warning",
-        description: reloaded === undefined || reloaded === true ? undefined : <ReloadedNote reloaded={reloaded} />,
+        variant: applied ? "success" : "warning",
+        description: applied ? undefined : <ReloadedNote reloaded={reply.reloaded} />,
       });
       const loaded = await reload();
       // A newer link or check of this connection owns the result now.
@@ -96,7 +96,7 @@ export function useConnections(onStart?: (id: string) => void) {
     if (!config) return;
     const check = checkOf(id);
     const app = config.apps.find((a) => a.id === id);
-    if (!app || !check || check.running || check.snapshot !== snapshotOf(id)) {
+    if (!app || !check || check.running) {
       notify({ title: t("apps.trust.stale"), variant: "error" });
       return;
     }

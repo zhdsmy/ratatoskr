@@ -396,7 +396,10 @@ browserTest("every way out of the wizard leads back", async (t) => {
   await button(page, zh["rules.new"]).waitFor();
   // The expert entries.
   await openLucky(page);
+  await button(page, "返回").click();
+  await button(page, "从 Lucky 导入").click();
   await closeLucky(page);
+  await button(page, zh["rules.new"]).waitFor();
   await openAddWizard(page);
   await button(page, "空白规则（高级）").click();
   await page.getByRole("heading", { name: zh["rules.newTitle"], exact: true }).waitFor();
@@ -453,6 +456,37 @@ browserTest("a rule can be created on a connection that failed its check", async
   assert.deepEqual([rule.enabled, rule.dnat.mode, rule.steps[0].app], [true, "follow", "ds"]);
 });
 
+browserTest("a mistake in a new connection is corrected from its failed check", async (t) => {
+  const { page, requests } = await open(t, { fresh: true });
+  await openAddWizard(page);
+  await choice(page, "Plex").click();
+  await page.getByLabel(zh["conn.url"], { exact: true }).fill("http://192.168.77.20:32400");
+  await choose(page, "登录方式", "路由器 IP 免登录");
+  await button(page, "保存并检查").click();
+  const refused = page.getByText(/没有登录权限（HTTP 401），检查登录方式/);
+  await refused.waitFor();
+  await page.getByText(/连接填错了，点「编辑」改/).waitFor();
+  const form = page.getByRole("heading", { name: "连接 Plex", exact: true });
+  await button(page, "编辑").click();
+  await form.waitFor();
+  assert.equal(await page.getByLabel(zh["conn.url"], { exact: true }).inputValue(), "http://192.168.77.20:32400");
+  // Back shows the check it came from, still with its result.
+  await button(page, "返回").click();
+  await refused.waitFor();
+  await button(page, "编辑").click();
+  await choose(page, "登录方式", "手动填写令牌");
+  await page.getByLabel("令牌（X-Plex-Token）", { exact: true }).fill("wizard-plex-token");
+  await button(page, "保存并检查").click();
+  await page.getByText("连接正常，可以创建规则", { exact: true }).waitFor();
+  await button(page, "创建规则").click();
+  await page.getByRole("heading", { name: "Plex", exact: true }).waitFor({ state: "detached" });
+  const sent = saves(requests);
+  assert.deepEqual(sent.map((c) => c.apps.map((a) => [a.id, a.token])), [
+    [["plex", ""]], [["plex", "wizard-plex-token"]], [["plex", ""]],
+  ], "one connection, corrected in place; its token was sent once");
+  assert.deepEqual(sent.map((c) => c.rules.length), [0, 0, 1]);
+});
+
 browserTest("a new Plex connection is linked and checked, then the rule is created", async (t) => {
   // Slow enough for the page, which asks once a second, to see the code.
   const { page, requests } = await open(t, { asyncStepMs: 300 });
@@ -466,6 +500,9 @@ browserTest("a new Plex connection is linked and checked, then the rule is creat
   await page.getByText("连接已保存。现在离开的话，它会留在「应用」页。", { exact: true }).waitFor();
   await page.getByText("K7QX", { exact: true }).waitFor();
   assert.equal(await page.getByText("连接还没有通过检查", { exact: true }).count(), 0, "nothing to check yet");
+  // Until the code is used there is only that to do, or to stop.
+  for (const name of ["编辑", "检查连接", "创建规则"]) assert.equal(await button(page, name).count(), 0, name);
+  await button(page, "停止关联").waitFor();
   await page.getByText("连接正常，可以创建规则", { exact: true }).waitFor();
   await button(page, "创建规则").click();
   await page.getByRole("heading", { name: "Plex 2", exact: true }).waitFor({ state: "detached" });
@@ -562,7 +599,7 @@ for (const [lang, L] of Object.entries(DICTIONARY)) {
     await fits(page, "a connection being linked");
     // Stopping leaves the choice: link again, or create the rule as it is.
     await press(page, L["apps.link.stop"]);
-    await button(page, L["apps.link.button"]).waitFor();
+    await button(page, L["apps.guide.plex.link"]).waitFor();
     await page.getByText(L["wizard.failed"], { exact: true }).waitFor();
   });
 
@@ -652,7 +689,7 @@ for (const [lang, L] of Object.entries(DICTIONARY)) {
     await button(page, L["apps.trust.button"]).waitFor();
     await fits(page, "the guide with a failed check");
     await row.getByRole("button", { name: L["common.edit"], exact: true }).click();
-    await row.getByRole("button", { name: `${L["common.expand"]} ${L["conn.more"]}`, exact: true }).click();
+    await row.getByRole("button", { name: `${L["common.expand"]} ${L["common.advanced"]}`, exact: true }).click();
     await fits(page, "the editor with everything open");
   });
 

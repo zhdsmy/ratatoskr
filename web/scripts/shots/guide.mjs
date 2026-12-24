@@ -101,7 +101,7 @@ export default async function shots(capture) {
     lang: "en", tab: "apps", width: 360, host: 360,
     after: async (page) => {
       await page.getByRole("button", { name: en["common.edit"], exact: true }).last().click();
-      await press(page, `${en["common.expand"]} ${en["conn.more"]}`);
+      await press(page, `${en["common.expand"]} ${en["common.advanced"]}`);
     },
   });
   await capture("apps-empty-light-420", { tab: "apps", mode: "light", width: 420, host: 420, server: FRESH });

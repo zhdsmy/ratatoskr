@@ -12,13 +12,15 @@ import type { App, AppType, Config } from "../../core/types";
 import { AppEditor } from "../apps/AppEditor";
 import { AppGuide, LinkPanel } from "../apps/AppGuide";
 import { useConnections } from "../apps/useConnections";
-import { Actions, Choice, Screen, useCreateRule } from "./AddScreen";
+import { Actions, Choice, LastRow, Screen, useCreateRule } from "./AddScreen";
 
+/** The check of a saved connection. `fresh`: saved just now; `link`: it signs in through plex.tv. */
+type Check = { at: "check"; id: string; fresh?: boolean; link?: boolean };
 type Step =
   | { at: "choose" }
-  | { at: "connect"; draft: App }
-  // `fresh`: made just now; `link`: it signs in through plex.tv.
-  | { at: "check"; id: string; fresh?: boolean; link?: boolean };
+  // `from`: the check that led back to the form of its connection.
+  | { at: "connect"; draft: App; from?: Check }
+  | Check;
 
 export function AddApp({
   config,
@@ -40,20 +42,22 @@ export function AddApp({
   const app = t(`apps.type.${type}`);
 
   if (step.at === "connect") {
+    const { draft, from } = step;
+    const index = config.apps.findIndex((a) => a.id === from?.id);
     return (
       <Screen
         key="connect"
         title={t("wizard.connect", { app })}
         description={t("wizard.connectDesc")}
-        onCancel={() => onClose()}
+        onCancel={onClose}
       >
         <AppEditor
-          key={step.draft.$key}
-          initial={step.draft}
-          index={config.apps.length}
-          cancelLabel={t("wizard.back")}
-          onDone={(saved) => saved || back()}
-          {...connections.bind(step.draft.id)}
+          key={draft.$key}
+          initial={config.apps[index] ?? draft}
+          index={index < 0 ? config.apps.length : index}
+          guided
+          onDone={(saved) => saved || (from ? setStep(from) : back())}
+          {...connections.bind(draft.id)}
           onCheck={(id, data) => {
             setStep({ at: "check", id, fresh: true });
             void connections.runCheck(id, data);
@@ -74,9 +78,9 @@ export function AddApp({
         key="check"
         config={config}
         app={chosen}
-        fresh={step.fresh}
-        link={step.link}
+        step={step}
         connections={connections}
+        onEdit={() => setStep({ at: "connect", draft: chosen, from: step })}
         onBack={back}
         onClose={onClose}
       />
@@ -84,7 +88,7 @@ export function AddApp({
   }
 
   return (
-    <Screen key="choose" title={app} description={t("wizard.chooseDesc")} onCancel={() => onClose()}>
+    <Screen key="choose" title={app} description={t("wizard.chooseDesc")} onCancel={onClose}>
       <div className="grid gap-3 @md:grid-cols-2">
         {known.filter((a) => !connections.usedBy(a.id)).map((a) => (
           <Choice
@@ -109,9 +113,7 @@ export function AddApp({
           <p key={a.id} className="text-xs text-kumo-subtle">{t("wizard.inUse", { name: a.name || a.id, rule })}</p>
         );
       })}
-      <div>
-        <Button variant="secondary" onClick={onBack}>{t("wizard.back")}</Button>
-      </div>
+      <LastRow onBack={onBack} />
     </Screen>
   );
 }
@@ -120,17 +122,17 @@ export function AddApp({
 function Ready({
   config,
   app,
-  fresh,
-  link: linking = false,
+  step: { fresh, link: linking },
   connections: { bind, runCheck, runLink },
+  onEdit,
   onBack,
   onClose,
 }: {
   config: Config;
   app: App;
-  fresh?: boolean;
-  link?: boolean;
+  step: Check;
   connections: ReturnType<typeof useConnections>;
+  onEdit: () => void;
   onBack: () => void;
   onClose: (created?: string) => void;
 }) {
@@ -149,44 +151,52 @@ function Ready({
     <Screen
       title={app.name || app.id}
       description={fresh ? t("wizard.kept") : undefined}
-      onCancel={() => onClose()}
+      onCancel={onClose}
     >
       <div ref={form.box} className="grid gap-4">
         {linking && !linked && <LinkPanel link={link} linked={false} onLink={() => void runLink(app.id)} />}
-        {check?.running ? (
-          <Running label={t("diag.running")} />
-        ) : link?.running ? null : (
-          <Banner
-            variant={passed ? "default" : "alert"}
-            role="status"
-            title={t(passed ? "wizard.passed" : "wizard.failed")}
-            description={passed ? undefined : t("wizard.failedDesc")}
-          />
+        {/* While a link waits for its code there is only that to do: a change of the connection would break it. */}
+        {!link?.running && (
+          <>
+            {check?.running ? (
+              <Running label={t("diag.running")} />
+            ) : (
+              <Banner
+                variant={passed ? "default" : "alert"}
+                role="status"
+                title={t(passed ? "wizard.passed" : "wizard.failed")}
+                description={passed ? undefined : t("wizard.failedDesc")}
+              />
+            )}
+            {!known && (
+              <HostPicker
+                label={t("wizard.host")}
+                value={host}
+                errors={hostErr}
+                description={t("wizard.hostDesc")}
+                onChange={setHost}
+              />
+            )}
+            <Actions
+              form={form}
+              rule={{ ...draft, enabled: true, dnat: known ? draft.dnat : { ...draft.dnat, host } }}
+              fields={known ? [] : ["dnat.host"]}
+              onBack={onBack}
+            >
+              <Button variant="secondary" disabled={form.saving} onClick={onEdit}>
+                {t("common.edit")}
+              </Button>
+              <Button
+                variant="secondary"
+                loading={check?.running}
+                disabled={check?.running || form.saving}
+                onClick={() => void runCheck(app.id)}
+              >
+                {t("apps.check")}
+              </Button>
+            </Actions>
+          </>
         )}
-        {!known && (
-          <HostPicker
-            label={t("wizard.host")}
-            value={host}
-            errors={hostErr}
-            description={t("wizard.hostDesc")}
-            onChange={setHost}
-          />
-        )}
-        <Actions
-          form={form}
-          rule={{ ...draft, enabled: true, dnat: known ? draft.dnat : { ...draft.dnat, host } }}
-          fields={known ? [] : ["dnat.host"]}
-          onBack={onBack}
-        >
-          <Button
-            variant="secondary"
-            loading={check?.running}
-            disabled={check?.running || form.saving}
-            onClick={() => void runCheck(app.id)}
-          >
-            {t("apps.check")}
-          </Button>
-        </Actions>
       </div>
       <div className="border-t border-kumo-line pt-4">
         <AppGuide app={app} auth={linking ? "plex_tv" : appAuth(app, savedSecrets)} {...state} />

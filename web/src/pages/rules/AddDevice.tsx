@@ -59,7 +59,7 @@ export function AddDevice({
   const portErr = useIssueTexts(form.issuesOf("dnat.port"));
   const nameErr = useIssueTexts(form.issuesOf("name"));
   return (
-    <Screen title={t("wizard.device")} description={t("wizard.deviceAuto")} onCancel={() => onClose()}>
+    <Screen title={t("wizard.device")} description={t("wizard.deviceAuto")} onCancel={onClose}>
       <div ref={form.box} className="grid gap-4">
         <fieldset disabled={form.saving} className="m-0 grid min-w-0 gap-4 border-0 p-0">
         <fieldset disabled={router} className="m-0 grid min-w-0 gap-4 border-0 p-0 disabled:opacity-50 @md:grid-cols-2">

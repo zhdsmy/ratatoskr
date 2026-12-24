@@ -11,9 +11,9 @@ import { CHECKBOX_RING } from "../../components/checkbox";
 import { Field, TextAreaField, TextField } from "../../components/Fields";
 import { RpcError } from "../../core/rpc";
 import type { LuckyImportReply } from "../../core/types";
-import { Screen } from "./AddScreen";
+import { LastRow, Screen } from "./AddScreen";
 
-export function LuckyImport({ onClose }: { onClose: () => void }) {
+export function LuckyImport({ onBack, onClose }: { onBack: () => void; onClose: () => void }) {
   const { call, reload, notify, t, tError } = useApp();
   const [source, setSource] = useState<"api" | "json">("api");
   const [url, setUrl] = useState("");
@@ -51,7 +51,7 @@ export function LuckyImport({ onClose }: { onClose: () => void }) {
 
   const ready = source === "api" ? url.trim() !== "" && token !== "" : json.trim() !== "";
   return (
-    <Screen title={t("lucky.open")} description={t("lucky.desc")} cancelLabel={t("common.close")} onCancel={onClose}>
+    <Screen title={t("lucky.open")} description={t("lucky.desc")} leave="common.close" onCancel={onClose}>
       <Tabs
         variant="segmented"
         tabs={[
@@ -174,11 +174,11 @@ export function LuckyImport({ onClose }: { onClose: () => void }) {
           )}
         </div>
       )}
-      <div className="flex justify-end">
+      <LastRow onBack={onBack}>
         <Button variant="primary" loading={running} disabled={running || !ready} onClick={() => void run()}>
           {t("lucky.run")}
         </Button>
-      </div>
+      </LastRow>
     </Screen>
   );
 }

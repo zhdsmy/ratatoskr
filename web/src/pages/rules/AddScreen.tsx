@@ -8,17 +8,17 @@ import { SectionCard } from "../../components/SectionCard";
 import { fieldIssues, issuesUnder } from "../../core/config";
 import type { Issue, Rule } from "../../core/types";
 
-/** One screen: its heading takes the focus when it opens, and Cancel leaves the wizard. */
+/** One screen: its heading takes the focus when it opens, and `leave` leaves the wizard. */
 export function Screen({
   title,
   description,
-  cancelLabel,
+  leave = "common.cancel",
   onCancel,
   children,
 }: {
   title: string;
   description?: string;
-  cancelLabel?: string;
+  leave?: "common.cancel" | "common.close";
   onCancel: () => void;
   children: ReactNode;
 }) {
@@ -30,8 +30,8 @@ export function Screen({
       title={<span ref={heading} tabIndex={-1} className="outline-none">{title}</span>}
       description={description}
       action={
-        <Button size="sm" variant="secondary" onClick={onCancel}>
-          {cancelLabel ?? t("common.cancel")}
+        <Button size="sm" variant="secondary" onClick={() => onCancel()}>
+          {t(leave)}
         </Button>
       }
     >
@@ -51,6 +51,19 @@ export function Choice({ title, description, onClick }: { title: string; descrip
       <span className="text-sm font-medium break-words text-kumo-strong">{title}</span>
       <span className="text-xs text-kumo-subtle">{description}</span>
     </button>
+  );
+}
+
+/** The last row of a screen: a step back, then `children` to go on. */
+export function LastRow({ disabled, onBack, children }: { disabled?: boolean; onBack: () => void; children?: ReactNode }) {
+  const { t } = useApp();
+  return (
+    <div className="flex flex-wrap items-center justify-between gap-2">
+      <Button variant="secondary" disabled={disabled} onClick={onBack}>
+        {t("common.back")}
+      </Button>
+      <span className="flex flex-wrap items-center gap-2">{children}</span>
+    </div>
   );
 }
 
@@ -79,7 +92,7 @@ export function useCreateRule(onClose: (created?: string) => void) {
   return { box, saving, create, refused, issuesOf: (field: string) => fieldIssues(map, field) };
 }
 
-/** The last row: Back, `children`, Create rule, and above them what the save refused. `fields` show their own issues. */
+/** The last row with Create rule after `children`, and above it what the save refused. `fields` show their own issues. */
 export function Actions({
   form: { refused, saving, create },
   rule,
@@ -102,17 +115,12 @@ export function Actions({
           <IssueList issues={refused.issues.filter((i) => !fields.some((f) => i.path === `${refused.at}.${f}`))} />
         </div>
       )}
-      <div className="flex flex-wrap items-center justify-between gap-2">
-        <Button variant="secondary" disabled={saving} onClick={onBack}>
-          {t("wizard.back")}
+      <LastRow disabled={saving} onBack={onBack}>
+        {children}
+        <Button variant="primary" loading={saving} disabled={saving} onClick={() => void create(rule)}>
+          {t("apps.createRule")}
         </Button>
-        <span className="flex flex-wrap items-center gap-2">
-          {children}
-          <Button variant="primary" loading={saving} disabled={saving} onClick={() => void create(rule)}>
-            {t("apps.createRule")}
-          </Button>
-        </span>
-      </div>
+      </LastRow>
     </div>
   );
 }

@@ -50,7 +50,7 @@ export const intervalText = (secs: number, t: AppContextValue["t"]) =>
 export function AppEditor({
   initial,
   index,
-  cancelLabel,
+  guided = false,
   onDone,
   check,
   onCheck,
@@ -62,8 +62,8 @@ export function AppEditor({
   initial: App;
   /** Position in `config.apps`; the length for a new connection. */
   index: number;
-  /** What leaving without saving is called; Cancel when left out. */
-  cancelLabel?: string;
+  /** A screen of the add wizard: leaving is a step back, and every save goes on to the check. */
+  guided?: boolean;
   /** The editor is finished: saved, or left. A new connection is checked or linked right after `saved`. */
   onDone: (saved: boolean) => void;
   check?: CheckState;
@@ -253,7 +253,7 @@ export function AppEditor({
       )}
 
       <Advanced
-        title={t("conn.more")}
+        title={t("common.advanced")}
         summary={`${t("conn.id")} ${draft.id} · ${intervalText(draft.interval, t)}`}
         forceOpen={[e.id, e.interval, e.tls_name, e.fingerprint].some((x) => x.length > 0) || Number.isNaN(draft.interval)}
       >
@@ -338,7 +338,7 @@ export function AppEditor({
               onDone(false);
             }}
           >
-            {cancelLabel ?? t("common.cancel")}
+            {t(guided ? "common.back" : "common.cancel")}
           </Button>
           {!isNew && (
             <Button
@@ -362,10 +362,10 @@ export function AppEditor({
               const saved = await save();
               if (!saved) return;
               if (linkOnSave) onLink(id);
-              else if (isNew) onCheck(id, saved);
+              else if (isNew || guided) onCheck(id, saved);
             }}
           >
-            {t(linkOnSave ? "apps.saveAndLink" : isNew ? "apps.saveAndCheck" : "common.save")}
+            {t(linkOnSave ? "apps.saveAndLink" : isNew || guided ? "apps.saveAndCheck" : "common.save")}
           </Button>
         </div>
       </div>

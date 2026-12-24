@@ -131,7 +131,7 @@ export function AppsPage() {
                         <span className="text-xs text-kumo-subtle">
                           {t("apps.lastCheck")} <Ago secs={live.checked} now={now} />
                           {" · "}
-                          {live.port !== null ? t("apps.check.port", { port: live.port }) : t("apps.check.noPort")}
+                          {live.port !== null ? t("check.port.ok", { port: live.port }) : t("apps.check.noPort")}
                           {live.source && <> · {translateOr(lang, "apps.source", live.source)}</>}
                         </span>
                       )}
@@ -201,8 +201,8 @@ export function AppsPage() {
                         })
                       }
                       {...state}
-                      onCheck={(id, d) => void runCheck(id, d)}
-                      onLink={(id) => void runLink(id)}
+                      onCheck={runCheck}
+                      onLink={runLink}
                     />
                   )}
                   {mode === "guide" && (
@@ -239,8 +239,8 @@ export function AppsPage() {
                   index={config.apps.length}
                   onDone={() => setNewDraft(null)}
                   {...bind(newDraft.id)}
-                  onCheck={(id, d) => void runCheck(id, d)}
-                  onLink={(id) => void runLink(id)}
+                  onCheck={runCheck}
+                  onLink={runLink}
                 />
               </li>
             )}
