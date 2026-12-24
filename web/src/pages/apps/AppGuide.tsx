@@ -72,7 +72,7 @@ function worst(items: AppCheckItem[]): CheckStatus | null {
 export function checkText(lang: "zh-CN" | "en", item: AppCheckItem): string {
   const key = `check.${item.key}.${item.code}`;
   if (!hasKey(key)) {
-    if (item.status === "skip") return translate(lang, "appcheck.skipped");
+    if (item.status === "skip") return translate(lang, "check.auth.skipped");
     // A failure without its own code (`error`) carries the backend's message.
     if (typeof item.params.message === "string" && item.params.message) return item.params.message;
     return translate(lang, "appcheck.unknown", { key: item.key, code: item.code });
@@ -86,10 +86,10 @@ export function checkText(lang: "zh-CN" | "en", item: AppCheckItem): string {
   return text;
 }
 
-/** `apps.perm.<type>.<part>`, or its variant for one sign-in method. */
+/** The note for one sign-in method, else for the app, else for every app. */
 export function permKey(type: AppType, auth: AppAuth, part: "can" | "who" | "revoke") {
-  const own = `apps.perm.${type}.${auth}.${part}`;
-  return (hasKey(own) ? own : `apps.perm.${type}.${part}`) as `apps.perm.${AppType}.${typeof part}`;
+  const own = [`apps.perm.${type}.${auth}.${part}`, `apps.perm.${type}.${part}`].find(hasKey);
+  return (own ?? `apps.perm.${part}`) as "apps.perm.who";
 }
 
 export function PermissionNote({ type, auth }: { type: AppType; auth: AppAuth }) {
@@ -141,7 +141,8 @@ export function AppGuide({
   const steps: GuideStep[] = stepKeys(app, method).map(({ key, checks }) => {
     const mine = items.filter((i) => checks.includes(i.key));
     for (const i of mine) claimed.add(i.key);
-    const s = step(`apps.guide.${app.type}.${key}`, key, mine);
+    // The last step is the plugin's own, the same for every app.
+    const s = step(key === "port" ? "apps.guide.port" : `apps.guide.${app.type}.${key}`, key, mine);
     if (key !== "link" || !onLink) return s;
     const panel = <LinkPanel link={link} linked={linked} onLink={onLink} />;
     return { ...s, detail: s.detail ? <div className="grid gap-2">{panel}{s.detail}</div> : panel };
@@ -192,7 +193,7 @@ export function AppGuide({
         {t("apps.check.at", { time: formatTime(check.time ?? 0) })}
         {" · "}
         {check.result.port !== null
-          ? t("apps.check.port", { port: check.result.port })
+          ? t("check.port.ok", { port: check.result.port })
           : t("apps.check.noPort")}
       </p>
     );
@@ -211,7 +212,7 @@ export function AppGuide({
 }
 
 /** The plex.tv link of a Plex connection: start, code, result. */
-function LinkPanel({
+export function LinkPanel({
   link,
   linked,
   onLink,
@@ -236,7 +237,7 @@ function LinkPanel({
             {t("apps.link.open")}
           </LinkButton>
           <Button size="sm" variant="secondary" onClick={link.cancel}>
-            {t("common.cancel")}
+            {t("apps.link.stop")}
           </Button>
         </span>
       </div>
@@ -254,7 +255,7 @@ function LinkPanel({
           disabled={link?.running}
           onClick={(ev) => onLink(ev.currentTarget)}
         >
-          {link?.running ? t("apps.link.requesting") : linked ? t("apps.link.again") : t("apps.link.button")}
+          {link?.running ? t("apps.link.requesting") : linked ? t("apps.link.again") : t("apps.guide.plex.link")}
         </Button>
       </span>
     </div>

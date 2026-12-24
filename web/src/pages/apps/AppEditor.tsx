@@ -3,7 +3,8 @@
 import { useEffect, useMemo, useState } from "react";
 import { Banner } from "@cloudflare/kumo/components/banner";
 import { Button } from "@cloudflare/kumo/components/button";
-import { useApp } from "../../app/context";
+import { useApp, type AppContextValue } from "../../app/context";
+import { Advanced } from "../../components/Advanced";
 import { ConfirmDialog } from "../../components/ConfirmDialog";
 import { IssueList, NumberField, SecretField, SelectField, TextField, useErrorFocus, useIssueTexts } from "../../components/Fields";
 import {
@@ -27,7 +28,7 @@ import { AppGuide, PermissionNote, type CheckState, type LinkState } from "./App
 
 const APP_FIELDS = /^(id|name|url|api_key|username|password|token|tls_name|fingerprint|interval)$/;
 
-const URL_PLACEHOLDER: Record<App["type"], string> = {
+const URL_EXAMPLE: Record<App["type"], string> = {
   qbittorrent: "http://192.168.77.10:8080",
   plex: "http://192.168.77.10:32400",
   downloadstation: "https://192.168.77.10:5001",
@@ -42,9 +43,14 @@ function renameApp(config: Config, from: string, to: string): Config["rules"] {
   }));
 }
 
+/** How often the app's port is compared with the public one. */
+export const intervalText = (secs: number, t: AppContextValue["t"]) =>
+  secs > 0 ? t("apps.every", { n: Math.max(1, Math.round(secs / 60)) }) : t("apps.reconcileOff");
+
 export function AppEditor({
   initial,
   index,
+  guided = false,
   onDone,
   check,
   onCheck,
@@ -56,7 +62,10 @@ export function AppEditor({
   initial: App;
   /** Position in `config.apps`; the length for a new connection. */
   index: number;
-  onDone: () => void;
+  /** A screen of the add wizard: leaving is a step back, and every save goes on to the check. */
+  guided?: boolean;
+  /** The editor is finished: saved, or left. A new connection is checked or linked right after `saved`. */
+  onDone: (saved: boolean) => void;
   check?: CheckState;
   /** Runs `app_check` on the saved connection with this ID; `data` is the config a save just read back. */
   onCheck: (id: string, data?: LoadData) => void;
@@ -75,12 +84,13 @@ export function AppEditor({
   const [issues, setIssues] = useState<Issue[]>([]);
   const [saving, setSaving] = useState(false);
   // "Save first" before a check or a link of unsaved changes.
-  const [pending, setPending] = useState<{ anchor: HTMLElement; then: (id: string, data?: LoadData) => void } | null>(null);
+  const [pending, setPending] = useState<{ anchor: HTMLElement; linking: boolean } | null>(null);
   const initialAuth = appAuth(initial, savedSecrets);
   const [auth, setAuth] = useState<AppAuth>(initialAuth);
   const isNew = initial.$orig === undefined;
   const dirty = isNew || differs(draft, initial) || clear.size > 0 || auth !== initialAuth;
-  const dirtyId = `app:${initial.$key ?? initial.id}`;
+  // Whatever takes the wizard's place asks about "add-wizard".
+  const dirtyId = guided ? "add-wizard" : `app:${initial.$key ?? initial.id}`;
   useEffect(() => {
     setDirty(dirtyId, dirty);
     return () => setDirty(dirtyId, false);
@@ -157,7 +167,7 @@ export function AppEditor({
     }
     if (!out?.saved || !out.data) return null;
     setDirty(dirtyId, false);
-    onDone();
+    onDone(true);
     return out.data;
   }
 
@@ -185,8 +195,6 @@ export function AppEditor({
     );
   }
 
-  const plain = /^http:\/\//i.test(draft.url.trim());
-
   return (
     <div ref={box} className="grid gap-4 border-t border-kumo-line pt-4">
       <fieldset disabled={saving} className="m-0 grid min-w-0 gap-4 border-0 p-0">
@@ -201,36 +209,14 @@ export function AppEditor({
           }
         />
         <TextField
-          label={t("conn.id")}
-          value={draft.id}
-          errors={e.id}
-          mono
-          description={isNew ? t("field.idDesc") : t("conn.idChangeDesc")}
-          onChange={(id) => {
-            setIdTouched(true);
-            set({ id });
-          }}
-        />
-        <TextField
           label={t("conn.url")}
           value={draft.url}
           errors={e.url}
           mono
           inputMode="url"
-          placeholder={URL_PLACEHOLDER[draft.type]}
-          description={t("conn.urlDesc")}
+          description={t("conn.urlDesc", { example: URL_EXAMPLE[draft.type] })}
           onChange={(url) => set({ url: url.trim() })}
         />
-        <NumberField
-          label={t("conn.interval")}
-          min={0}
-          max={86400}
-          value={draft.interval}
-          errors={e.interval}
-          description={t("conn.intervalDesc", { n: defaultInterval })}
-          onChange={(interval) => set({ interval })}
-        />
-
         {draft.type !== "downloadstation" && (
           <SelectField<AppAuth>
             label={t("conn.auth")}
@@ -258,40 +244,65 @@ export function AppEditor({
           secretField(refs[refs.length - 1], t("conn.password"), e.password)}
         {draft.type === "plex" && auth === "token" &&
           secretField(refs[0], t("conn.plex.token"), e.token, t("conn.plex.tokenDesc"))}
-        {draft.type === "downloadstation" && (
-          <>
-            <TextField
-              label={t("conn.ds.tlsName")}
-              value={draft.tls_name}
-              errors={e.tls_name}
-              mono
-              placeholder="nas.example.com"
-              description={t("conn.ds.tlsNameDesc")}
-              onChange={(tls_name) => set({ tls_name: tls_name.trim() })}
-            />
-            <TextField
-              label={t("conn.ds.fingerprint")}
-              value={draft.fingerprint}
-              errors={e.fingerprint}
-              mono
-              placeholder={t("common.optionalHint")}
-              description={t("conn.ds.fingerprintDesc")}
-              onChange={(fingerprint) => set({ fingerprint: fingerprint.trim().toLowerCase() })}
-            />
-          </>
-        )}
       </div>
 
       {draft.type === "qbittorrent" && auth === "whitelist" && (
-        <Banner variant="alert" title={t("conn.qb.whitelistTitle")} description={t("conn.qb.whitelistDesc")} />
+        <Banner variant="alert" size="sm" title={t("conn.qb.whitelist")} />
       )}
-      {draft.type === "downloadstation" && plain && (
+      {draft.type === "downloadstation" && /^http:\/\//i.test(draft.url.trim()) && (
         <Banner variant="alert" size="sm" title={t("conn.ds.plainHttp")} />
       )}
-      {draft.type === "downloadstation" && !plain && !draft.tls_name && !draft.fingerprint && (
-        <p className="text-xs text-kumo-subtle">{t("conn.ds.tlsEither")}</p>
-      )}
 
+      <Advanced
+        title={t("common.advanced")}
+        summary={`${t("conn.id")} ${draft.id} · ${intervalText(draft.interval, t)}`}
+        forceOpen={[e.id, e.interval, e.tls_name, e.fingerprint].some((x) => x.length > 0) || Number.isNaN(draft.interval)}
+      >
+        <div className="grid gap-4 @md:grid-cols-2">
+          <TextField
+            label={t("conn.id")}
+            value={draft.id}
+            errors={e.id}
+            mono
+            description={isNew ? t("field.idDesc") : t("conn.idChangeDesc")}
+            onChange={(id) => {
+              setIdTouched(true);
+              set({ id });
+            }}
+          />
+          <NumberField
+            label={t("conn.interval")}
+            min={0}
+            max={86400}
+            value={draft.interval}
+            errors={e.interval}
+            description={t("conn.intervalDesc", { n: defaultInterval })}
+            onChange={(interval) => set({ interval })}
+          />
+          {draft.type === "downloadstation" && (
+            <>
+              <TextField
+                label={t("conn.ds.tlsName")}
+                value={draft.tls_name}
+                errors={e.tls_name}
+                mono
+                placeholder="nas.example.com"
+                description={t("conn.ds.tlsNameDesc")}
+                onChange={(tls_name) => set({ tls_name: tls_name.trim() })}
+              />
+              <TextField
+                label={t("conn.ds.fingerprint")}
+                value={draft.fingerprint}
+                errors={e.fingerprint}
+                mono
+                placeholder={t("common.optionalHint")}
+                description={t("conn.ds.fingerprintDesc")}
+                onChange={(fingerprint) => set({ fingerprint: fingerprint.trim().toLowerCase() })}
+              />
+            </>
+          )}
+        </div>
+      </Advanced>
       </fieldset>
 
       <PermissionNote type={draft.type} auth={auth} />
@@ -303,11 +314,15 @@ export function AppEditor({
         link={link}
         linked={auth === "plex_tv" && linked}
         onLink={(anchor) => {
-          if (dirty) setPending({ anchor, then: onLink });
+          if (dirty) setPending({ anchor, linking: true });
           else onLink(draft.id);
         }}
         trusting={trusting}
-        onTrust={onTrust}
+        onTrust={(spki) => {
+          // Saved at once, on its own: the next save of this form must keep it.
+          set({ fingerprint: spki });
+          onTrust(spki);
+        }}
       />
 
       <div className="flex flex-wrap items-center justify-between gap-3">
@@ -325,32 +340,37 @@ export function AppEditor({
             onClick={() => {
               if (dirty && !isNew && !confirmDiscard([dirtyId])) return;
               setDirty(dirtyId, false);
-              onDone();
+              onDone(false);
             }}
           >
-            {t("common.cancel")}
+            {t(guided ? "common.back" : "common.cancel")}
           </Button>
-          <Button
-            variant="secondary"
-            loading={check?.running}
-            disabled={saving || check?.running}
-            onClick={(ev) => {
-              if (dirty) setPending({ anchor: ev.currentTarget, then: onCheck });
-              else onCheck(draft.id);
-            }}
-          >
-            {t("apps.check")}
-          </Button>
+          {!isNew && (
+            <Button
+              variant="secondary"
+              loading={check?.running}
+              disabled={saving || check?.running}
+              onClick={(ev) => {
+                if (dirty) setPending({ anchor: ev.currentTarget, linking: false });
+                else onCheck(draft.id);
+              }}
+            >
+              {t("apps.check")}
+            </Button>
+          )}
           <Button
             variant="primary"
             loading={saving}
             disabled={saving || !dirty}
-            onClick={() => {
+            onClick={async () => {
               const id = draft.id;
-              void save().then((saved) => saved && linkOnSave && onLink(id));
+              const saved = await save();
+              if (!saved) return;
+              if (linkOnSave) onLink(id);
+              else if (isNew || guided) onCheck(id, saved);
             }}
           >
-            {linkOnSave ? t("apps.saveAndLink") : t("common.save")}
+            {t(linkOnSave ? "apps.saveAndLink" : isNew || guided ? "apps.saveAndCheck" : "common.save")}
           </Button>
         </div>
       </div>
@@ -360,15 +380,16 @@ export function AppEditor({
         onOpenChange={(o) => {
           if (!o) setPending(null);
         }}
-        title={t(pending?.then === onLink ? "apps.saveFirstLink" : "apps.saveFirst")}
-        description={t(pending?.then === onLink ? "apps.saveFirstLinkDesc" : "apps.saveFirstDesc")}
-        confirmLabel={t(pending?.then === onLink ? "apps.saveAndLink" : "apps.saveAndCheck")}
+        title={t(pending?.linking ? "apps.saveFirstLink" : "apps.saveFirst")}
+        description={t("apps.saveFirstDesc")}
+        confirmLabel={t(pending?.linking ? "apps.saveAndLink" : "apps.saveAndCheck")}
         onConfirm={async () => {
-          const then = pending?.then;
           setPending(null);
           const id = draft.id;
           const saved = await save();
-          if (saved && then) then(id, saved);
+          if (!saved) return;
+          if (pending?.linking) onLink(id);
+          else onCheck(id, saved);
         }}
       />
     </div>

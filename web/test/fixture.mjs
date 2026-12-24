@@ -208,9 +208,7 @@ export async function openLucky(page) {
 
 /** Leaves the Lucky import: back to the list of rules. */
 export async function closeLucky(page) {
-  const main = page.getByRole("main");
-  await main.getByRole("button", { name: zh["common.close"], exact: true }).click();
-  await main.getByRole("button", { name: zh["common.cancel"], exact: true }).click();
+  await page.getByRole("main").getByRole("button", { name: zh["common.close"], exact: true }).click();
 }
 
 /** Saves another notification delay from `page`: a newer config version. */
