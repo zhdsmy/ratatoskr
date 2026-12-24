@@ -298,50 +298,55 @@ export function runSummary(
 
 // ---- the home page's conclusion --------------------------------------------
 
+type Go = "record" | "edit" | "diagnostics" | "apps" | "channels" | null;
+
 /**
  * What can need the user, with how bad it is and where to act on it: the
  * rule's details (`record`) or editor (`edit`), or another page. The page
- * says each as `overview.todo.<code>` with the next step in `….next`.
+ * says each as `overview.todo.<code>` and what to do in `….next`, which
+ * several can share: the plugin tries again by itself (`retry`), or the
+ * devices are out of reach (`cut`).
  */
-const PROBLEMS = {
+export const PROBLEMS = {
   // The plugin as a whole.
   fw: ["error", "diagnostics"],
   fwWarnings: ["warn", "diagnostics"],
-  forward: ["error", "diagnostics"],
+  forward: ["error", "diagnostics", "cut"],
   clock: ["warn", null],
   persist: ["error", null],
   quarantine: ["error", null],
   degraded: ["warn", null],
   // One rule: its public address, then its last sync.
-  failing: ["error", "diagnostics"],
-  down: ["error", "diagnostics"],
+  failing: ["error", "diagnostics", "retry"],
+  down: ["error", "diagnostics", "retry"],
   conflict: ["error", "edit"],
   conflictSelf: ["error", "record"],
-  error: ["error", "record"],
+  error: ["error", "record", "retry"],
   target: ["warn", "edit"],
   keepalive: ["warn", "record"],
   quorum: ["warn", "edit"],
-  dnat: ["error", "diagnostics"],
+  dnat: ["error", "diagnostics", "cut"],
   auth: ["error", "apps"],
-  sync: ["error", "record"],
+  sync: ["error", "record", "retry"],
   paused: ["warn", null],
   review: ["warn", "edit"],
   skipped: ["warn", "record"],
   notice: ["warn", "channels"],
-} as const satisfies Record<string, readonly ["error" | "warn", "record" | "edit" | "diagnostics" | "apps" | "channels" | null]>;
+} as const satisfies Record<string, readonly ["error" | "warn", Go, ("retry" | "cut")?]>;
 export type ProblemCode = keyof typeof PROBLEMS;
-export const PROBLEM_CODES = Object.keys(PROBLEMS) as ProblemCode[];
 
 export interface Problem {
   code: ProblemCode;
   severity: "error" | "warn";
-  go: (typeof PROBLEMS)[ProblemCode][1];
+  go: Go;
+  /** Which `overview.todo.<next>.next` says what to do. */
+  next: string;
   /** The rule it is about; null for the plugin as a whole. */
   rule: Rule | null;
 }
 
 /** The home page's first line (`overview.home.<code>`) and the header state it stands for. */
-const HOME = {
+export const HOME = {
   reading: "running",
   disabled: "disabled",
   lingering: "warning",
@@ -356,7 +361,6 @@ const HOME = {
   ok: "running",
 } as const satisfies Record<string, HeaderState>;
 export type HomeCode = keyof typeof HOME;
-export const HOME_CODES = Object.keys(HOME) as HomeCode[];
 
 export interface HomeState {
   code: HomeCode;
@@ -369,8 +373,10 @@ export interface HomeState {
 /** What needs the user in a confirmed status, for the rules enabled in `rules`; errors first. */
 function problemsOf(status: Status, rules: Rule[]): Problem[] {
   const out: Problem[] = [];
-  const add = (code: ProblemCode, rule: Rule | null = null) =>
-    out.push({ code, severity: PROBLEMS[code][0], go: PROBLEMS[code][1], rule });
+  const add = (code: ProblemCode, rule: Rule | null = null) => {
+    const [severity, go, next = code]: readonly ["error" | "warn", Go, string?] = PROBLEMS[code];
+    out.push({ code, severity, go, next, rule });
+  };
   const { fw, persist } = status;
   if (!fw.ok) add("fw");
   if (fw.warnings?.length) add("fwWarnings");

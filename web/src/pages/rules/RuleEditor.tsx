@@ -137,8 +137,6 @@ export function RuleEditor({
     }
     return keys;
   });
-  const [customServers, setCustomServers] = useState(initial.stun_servers.length > 0);
-  const [customHosts, setCustomHosts] = useState(initial.keepalive_hosts.length > 0);
   const [tests, setTests] = useState<Record<string, Test>>({});
   const testSeq = useRef(0);
   const [confirm, setConfirm] = useState<Confirm>(null);
@@ -412,7 +410,7 @@ export function RuleEditor({
 
       {/* Nothing can change while a save is on its way, so the reply never drops new input. */}
       <fieldset disabled={saving} className="m-0 grid min-w-0 gap-4 border-0 p-0">
-        <SectionCard title={t("rule.basic")} description={t("rule.basicDesc")}>
+        <SectionCard title={t("rule.basic")}>
           <div className="grid gap-4 @md:grid-cols-2">
             <TextField
               label={t("rule.name")}
@@ -443,7 +441,6 @@ export function RuleEditor({
 
         <SectionCard
           title={t("rule.actions")}
-          description={t("rule.actionsDesc")}
           action={
             <AddStepMenu
               taken={takenSteps}
@@ -468,7 +465,7 @@ export function RuleEditor({
           })}
         </SectionCard>
 
-        <SectionCard title={t("rule.notifySection")} description={t("rule.notifySectionDesc")}>
+        <SectionCard title={t("common.notifications")}>
           <div className="grid gap-6 @2xl:grid-cols-2">
             <section className="grid content-start gap-3">
               <div className="flex flex-wrap items-center justify-between gap-2">
@@ -485,9 +482,6 @@ export function RuleEditor({
                   {t("rule.addNotify")}
                 </Button>
               </div>
-              {!notifySteps.some((i) => draft.steps[i].enabled) && draft.alerts.mode !== "off" && (
-                <p className="text-xs text-kumo-subtle">{t("rule.successOffAlertsOn")}</p>
-              )}
               {notifySteps.length === 0 ? (
                 <p className="text-sm text-kumo-subtle">{t("rule.successOff")}</p>
               ) : (
@@ -516,7 +510,7 @@ export function RuleEditor({
           defaultOpen={live?.phase === "conflict" || !!live?.quorum?.warning}
           forceOpen={advancedIssue}
         >
-          <div className="grid gap-4 @md:grid-cols-2">
+          <div className="grid gap-4 @lg:grid-cols-2">
             <NumberField
               label={t("rule.localPort")}
               value={draft.local_port}
@@ -535,70 +529,28 @@ export function RuleEditor({
               description={t("rule.interfaceDesc")}
               onChange={(v) => set({ interface: v.trim() })}
             />
-            <TextField
-              label={t("rule.id")}
-              value={draft.id}
-              errors={idErr}
-              mono
-              description={saved ? t("rule.idChangeDesc") : t("field.idDesc")}
-              onChange={(id) => {
-                setIdTouched(true);
-                set({ id });
-              }}
-            />
-          </div>
-          <SelectField<"inherit" | "custom">
-            label={t("rule.servers")}
-            className="@md:w-72"
-            value={customServers ? "custom" : "inherit"}
-            items={{ inherit: t("rule.inherit", { n: general?.stun_servers.length ?? 0 }), custom: t("rule.custom") }}
-            description={t("rule.serversDesc")}
-            errors={customServers ? undefined : srvErr}
-            onChange={(v) => {
-              setCustomServers(v === "custom");
-              set({ stun_servers: v === "custom" ? [...(general?.stun_servers ?? [])] : [] });
-            }}
-          />
-          {customServers && (
-            <ListField
-              label={t("rule.serversList")}
+            <OwnList
+              label={t("rule.servers")}
+              description={t("rule.serversDesc")}
+              listLabel={t("rule.serversList")}
+              listDescription={t("field.serversDesc")}
+              general={general?.stun_servers ?? []}
               value={draft.stun_servers}
               errors={srvErr}
-              rows={5}
-              description={t("field.serversDesc")}
               onChange={(stun_servers) => set({ stun_servers })}
             />
-          )}
-          {draft.proto === "tcp" && (
-            <>
-              <SelectField<"inherit" | "custom">
+            {draft.proto === "tcp" && (
+              <OwnList
                 label={t("rule.keepaliveHosts")}
-                className="@md:w-72"
-                value={customHosts ? "custom" : "inherit"}
-                items={{
-                  inherit: t("rule.inherit", { n: general?.keepalive_hosts.length ?? 0 }),
-                  custom: t("rule.custom"),
-                }}
                 description={t("rule.keepaliveHostsDesc")}
-                errors={customHosts ? undefined : hostsErr}
-                onChange={(v) => {
-                  setCustomHosts(v === "custom");
-                  set({ keepalive_hosts: v === "custom" ? [...(general?.keepalive_hosts ?? [])] : [] });
-                }}
+                listLabel={t("rule.keepaliveList")}
+                listDescription={t("field.keepaliveDesc")}
+                general={general?.keepalive_hosts ?? []}
+                value={draft.keepalive_hosts}
+                errors={hostsErr}
+                onChange={(keepalive_hosts) => set({ keepalive_hosts })}
               />
-              {customHosts && (
-                <ListField
-                  label={t("rule.keepaliveList")}
-                  value={draft.keepalive_hosts}
-                  errors={hostsErr}
-                  rows={3}
-                  description={t("field.keepaliveDesc")}
-                  onChange={(keepalive_hosts) => set({ keepalive_hosts })}
-                />
-              )}
-            </>
-          )}
-          <div className="grid gap-4 @md:grid-cols-2">
+            )}
             <NumberField
               label={t("rule.keepaliveInterval")}
               value={draft.keepalive_interval}
@@ -634,6 +586,17 @@ export function RuleEditor({
               max={3600}
               description={t("rule.retryIntervalDesc")}
               onChange={(retry_interval) => set({ retry_interval })}
+            />
+            <TextField
+              label={t("rule.id")}
+              value={draft.id}
+              errors={idErr}
+              mono
+              description={saved ? t("rule.idChangeDesc") : t("field.idDesc")}
+              onChange={(id) => {
+                setIdTouched(true);
+                set({ id });
+              }}
             />
           </div>
         </Advanced>
@@ -798,7 +761,7 @@ function StepRow({
           <div className="grid min-w-0 gap-0.5">
             <span className="flex flex-wrap items-center gap-2">
               <span data-raw-value="true" className="min-w-0 font-medium break-words text-kumo-strong">{name}</span>
-              {a.review && <Badge variant="warning">{t("step.review.badge")}</Badge>}
+              {a.review && <Badge variant="warning">{t("summary.badge.review")}</Badge>}
               {issues.size > 0 && <Badge variant="error">{t("rule.stepHasIssues")}</Badge>}
             </span>
             {meta.length > 0 && (
@@ -1055,6 +1018,50 @@ function PortField({ value, errors, onChange }: { value: number; errors: string[
         onChange(read(next));
       }}
     />
+  );
+}
+
+/** A list of servers: the one in Settings, or one for this rule alone. */
+function OwnList({
+  label,
+  description,
+  listLabel,
+  listDescription,
+  general,
+  value,
+  errors,
+  onChange,
+}: {
+  label: string;
+  description: string;
+  listLabel: string;
+  listDescription: string;
+  /** The list in Settings, which a new own list starts from. */
+  general: string[];
+  /** Empty: the one in Settings. */
+  value: string[];
+  errors: string[];
+  onChange: (value: string[]) => void;
+}) {
+  const { t } = useApp();
+  // An own list stays in sight while it is being emptied.
+  const [chosen, setChosen] = useState(value.length > 0);
+  const own = chosen || value.length > 0;
+  return (
+    <div className="grid content-start gap-4">
+      <SelectField<"inherit" | "custom">
+        label={label}
+        value={own ? "custom" : "inherit"}
+        items={{ inherit: t("rule.inherit", { n: general.length }), custom: t("rule.custom") }}
+        description={description}
+        errors={own ? undefined : errors}
+        onChange={(v) => {
+          setChosen(v === "custom");
+          onChange(v === "custom" ? [...general] : []);
+        }}
+      />
+      {own && <ListField label={listLabel} value={value} errors={errors} description={listDescription} onChange={onChange} />}
+    </div>
   );
 }
 

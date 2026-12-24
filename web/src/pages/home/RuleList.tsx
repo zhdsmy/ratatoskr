@@ -171,8 +171,8 @@ function RuleCard({
             {!!active?.down_since && status && (
               <span className="text-xs text-kumo-warning">{t("overview.downFor", { d: duration(status.now - active.down_since) })}</span>
             )}
-            {active?.busy && <Badge variant="info">{t("overview.busy")}</Badge>}
-            {rule.steps.some((s) => s.review) && <Badge variant="warning">{t("step.review.badge")}</Badge>}
+            {active?.busy && <Badge variant="info">{t("summary.badge.running")}</Badge>}
+            {rule.steps.some((s) => s.review) && <Badge variant="warning">{t("summary.badge.review")}</Badge>}
           </span>
         </div>
         <div className="flex flex-wrap items-center gap-2">

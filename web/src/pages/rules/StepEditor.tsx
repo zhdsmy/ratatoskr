@@ -179,7 +179,7 @@ export function StepEditor({
         <Banner variant="alert" title={t("step.review.title")} description={t("step.review.desc")} />
         {redacted && inspected.script === undefined ? (
           <div className="grid gap-2">
-            <p className="text-xs text-kumo-subtle">{t("step.review.hidden")}</p>
+            <p className="text-xs text-kumo-subtle">{t("step.script.hidden")}</p>
             <div>
               <Button variant="secondary" loading={inspected.loading} onClick={() => void inspect()}>
                 {t("step.review.show")}
@@ -245,7 +245,7 @@ export function StepEditor({
               title={t("step.notify.noChannel")}
               action={
                 <Button size="sm" variant="secondary" onClick={() => setTab("channels")}>
-                  {t("step.notify.goChannels")}
+                  {t("jump.channels")}
                 </Button>
               }
             />
@@ -258,7 +258,7 @@ export function StepEditor({
               [
                 "",
                 (config?.notify.channels.length ?? 0) > 0
-                  ? t("step.notify.defaultChannels", { names: channelNames(config, config?.notify.channels ?? []) })
+                  ? t("rule.notifyDefault", { names: channelNames(config, config?.notify.channels ?? []) })
                   : t("step.notify.pick"),
               ],
               ...(config?.channels ?? []).map((c) => [c.id, c.name ? `${c.name} (${c.id})` : c.id]),
@@ -267,9 +267,7 @@ export function StepEditor({
                 : []),
             ])}
             errors={e1}
-            description={
-              action.channel === "" && (config?.notify.channels.length ?? 0) === 0 ? t("step.notify.pickDesc") : t("step.notify.desc")
-            }
+            description={action.channel === "" && !config?.notify.channels.length && t("step.notify.pickDesc")}
             onChange={(channel) => set({ channel })}
           />
           <TextField
@@ -462,7 +460,7 @@ export function StepEditor({
               title={t("step.app.noApp")}
               action={
                 <Button size="sm" variant="secondary" onClick={() => setTab("apps")}>
-                  {t("step.app.goApps")}
+                  {t("jump.apps")}
                 </Button>
               }
             />
@@ -491,9 +489,7 @@ export function StepEditor({
             return (
               <>
                 <p className="text-xs text-kumo-subtle">
-                  {t(appDnatMode(app.type) === "follow" ? "step.app.listen" : "step.app.publish", {
-                    dnat: t(`dnat.mode.${appDnatMode(app.type)}`),
-                  })}
+                  {t(appDnatMode(app.type) === "follow" ? "step.app.listen" : "step.app.publish")}
                 </p>
                 {/* The rule's forwarding does not suit this app: show the exact change, apply only on request. */}
                 {need && (
@@ -528,7 +524,7 @@ export function StepEditor({
             <Badge variant="success">{t("step.script.reviewed")}</Badge>
             <code data-raw-value="true" className="font-mono break-all">{stored.path}</code>
           </span>
-          <span className="text-kumo-warning">{t("step.script.hidden")}</span>
+          <span className="text-kumo-warning">{t("step.script.hidden")}{lang === "en" && " "}{t("step.script.keep")}</span>
           {inspected.script === undefined && (
             <span>
               <Button size="sm" variant="secondary" loading={inspected.loading} onClick={() => void inspect()}>
@@ -570,7 +566,7 @@ export function StepEditor({
       )}
 
       <TextField
-        label={t("step.name")}
+        label={t("rule.name")}
         className="@md:w-1/2"
         value={action.name}
         errors={nameErr}
@@ -583,7 +579,7 @@ export function StepEditor({
         <div className="grid gap-4 @md:grid-cols-3">
           {isNew ? (
             <TextField
-              label={t("step.id")}
+              label={t("rule.id")}
               value={action.id}
               errors={idErr}
               mono
@@ -592,7 +588,7 @@ export function StepEditor({
             />
           ) : (
             <div className="grid min-w-0 content-start gap-1.5">
-              <span className="text-sm font-medium text-kumo-strong">{t("step.id")}</span>
+              <span className="text-sm font-medium text-kumo-strong">{t("rule.id")}</span>
               <span data-raw-value="true" className="flex h-9 items-center font-mono text-sm break-all text-kumo-default">
                 {action.id}
               </span>

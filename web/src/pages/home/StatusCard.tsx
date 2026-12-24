@@ -10,7 +10,7 @@ import { Advanced } from "../../components/Advanced";
 import { ConfirmDialog } from "../../components/ConfirmDialog";
 import { DetailItem, SectionCard } from "../../components/SectionCard";
 import { formatTime, type HeaderState, type Problem } from "../../core/format";
-import { hasKey, translateOr } from "../../i18n";
+import { hasKey, translateOr, type MessageKey } from "../../i18n";
 import type { ToggleReply } from "../../core/types";
 import { useAction } from "./useAction";
 
@@ -54,7 +54,7 @@ export function StatusCard() {
         if (next && !reply.running) {
           notify({ title: t("overview.enabledNotRunning"), variant: "warning" });
         } else {
-          notify({ title: t(next ? "overview.enabledToast" : "overview.disabledToast"), variant: "success" });
+          notify({ title: t(next ? "common.enabled" : "common.disabled"), variant: "success" });
         }
       }
     } catch (err) {
@@ -161,7 +161,7 @@ export function StatusCard() {
 /** One thing to deal with: what it is, what to do next, and a button that goes there. */
 function ProblemItem({ problem }: { problem: Problem }) {
   const { openRuleEditor, openRunRecord, setTab, t } = useApp();
-  const { code, severity, go, rule } = problem;
+  const { code, severity, go, next, rule } = problem;
   const button = (label: string, act: () => void) => (
     <Button size="sm" variant="secondary" onClick={act}>
       {label}
@@ -173,7 +173,7 @@ function ProblemItem({ problem }: { problem: Problem }) {
         variant={severity === "error" ? "error" : "alert"}
         size="sm"
         title={(rule ? (rule.name || rule.id) + t("punct.colon") : "") + t(`overview.todo.${code}`, { port: rule?.local_port ?? 0 })}
-        description={t(`overview.todo.${code}.next`)}
+        description={t(`overview.todo.${next}.next` as MessageKey)}
         action={
           go === null ? undefined
           : rule && go === "record" ? button(t("overview.todo.record"), () => openRunRecord(rule.id))
@@ -235,7 +235,7 @@ function ServiceDetails() {
         {persist ? (
           <span className="grid gap-1">
             <Badge variant={persist.ok && !persist.degraded ? "success" : "error"}>
-              {!persist.ok ? t("overview.persistFailed") : persist.degraded ? t("overview.persistDegraded") : t("overview.persistOk")}
+              {!persist.ok ? t("overview.persistFailed") : persist.degraded ? t("overview.persistDegraded") : t("level.ok")}
             </Badge>
             {!persist.ok && persist.message && (
               <span data-raw-value="true" lang="zh-CN" className="text-xs text-kumo-subtle">{persist.message}</span>

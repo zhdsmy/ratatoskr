@@ -502,7 +502,7 @@ browserTest("the sync history opens from the editor and folds in the list; the f
   const panel = page.getByRole("region", { name: title });
   assert.equal(await panel.getAttribute("id"), await trigger.getAttribute("aria-controls"));
   await panel.getByText("203.0.113.45:41006", { exact: true }).first().waitFor();
-  await panel.getByText(zh["run.last"], { exact: true }).waitFor();
+  await panel.getByText(zh["overview.lastSync"], { exact: true }).waitFor();
   // Every record has exactly one DNAT step; follow mode names its target.
   await panel.getByText("192.168.77.10:41006", { exact: true }).first().waitFor();
 

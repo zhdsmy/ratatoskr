@@ -1,7 +1,7 @@
 // The home page's logic without a browser: the one-sentence conclusion and the list of what needs the user.
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { HOME_CODES, homeState, PROBLEM_CODES } from "../src/core/format.ts";
+import { HOME, homeState, PROBLEMS } from "../src/core/format.ts";
 
 const ADDR = "203.0.113.5:41001";
 const step = (patch) => ({ id: "s", name: "", type: "http", stage: "sync", status: "ok", message: "", attempts: 1, ms: 5, ...patch });
@@ -127,6 +127,6 @@ test("a disabled rule never counts; a problem names its rule and where to go", (
 });
 
 test("the tests above reach every conclusion and every problem", () => {
-  assert.deepEqual(HOME_CODES.filter((c) => !reached.home.has(c)), []);
-  assert.deepEqual(PROBLEM_CODES.filter((c) => !reached.problem.has(c)), []);
+  assert.deepEqual(Object.keys(HOME).filter((c) => !reached.home.has(c)), []);
+  assert.deepEqual(Object.keys(PROBLEMS).filter((c) => !reached.problem.has(c)), []);
 });

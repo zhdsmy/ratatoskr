@@ -182,7 +182,7 @@ function History({
                         })
                       }
                     >
-                      {isOpen ? t("common.collapse") : t("run.details")}
+                      {isOpen ? t("common.collapse") : t("common.details")}
                     </Button>
                   </div>
                   {!isOpen && sum.linkage.code === "failed" && <RunLine sum={sum} />}
@@ -270,11 +270,7 @@ export function RuleRunPanel({
         active.error,
       )}
       {active?.keepalive && raw("alert", t("run.keepalive"), active.keepalive)}
-      {active?.quorum?.warning && raw(
-        "alert",
-        t("run.quorum", { need: active.quorum.need, servers: active.quorum.servers }),
-        active.quorum.warning,
-      )}
+      {active?.quorum?.warning && raw("alert", t("run.quorum"), active.quorum.warning)}
       <DetailList>
         <DetailItem label={t("rule.localPort")}>
           <span className="tabular-nums">{rule.local_port}</span>
@@ -294,7 +290,7 @@ export function RuleRunPanel({
       </DetailList>
       <div className="grid gap-2">
         <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1 text-xs text-kumo-subtle">
-          <h4 className="font-medium">{t("run.last")}</h4>
+          <h4 className="font-medium">{t("overview.lastSync")}</h4>
           {statusTime > 0 && running && (
             <span className="tabular-nums">
               {t(statusLost ? "run.statusOld" : "overview.statusAt", { time: formatTime(Math.floor(statusTime / 1000)) })}
@@ -308,7 +304,7 @@ export function RuleRunPanel({
             <RunJump sum={sum} />
           </>
         ) : (
-          <p className="text-sm text-kumo-subtle">{running ? t("run.none") : t("run.noLive")}</p>
+          <p className="text-sm text-kumo-subtle">{t(running ? "summary.linkage.none" : "run.noLive")}</p>
         )}
       </div>
       <History

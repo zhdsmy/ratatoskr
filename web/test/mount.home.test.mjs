@@ -143,7 +143,7 @@ browserTest("a blank rule is on and forwards to a port on a device; only a save 
   await openBlankRule(page);
   assert.deepEqual(
     await page.getByRole("heading", { level: 2 }).allTextContents(),
-    ["rules.newTitle", "rule.basic", "rule.actions", "rule.notifySection"].map((k) => zh[k]),
+    ["rules.newTitle", "rule.basic", "rule.actions", "common.notifications"].map((k) => zh[k]),
   );
   assert.equal(await page.getByRole("switch", { name: zh["rule.enabled"], exact: true }).isChecked(), true);
   assert.equal(await way(page, "fixed").isChecked(), true);
@@ -208,7 +208,7 @@ browserTest("steps sit under the moment they run at, which says what it is for",
   await page.getByText(zh["rule.noActions"], { exact: true }).waitFor();
 });
 
-browserTest("a box without a number in range keeps the advanced settings open", async (t) => {
+browserTest("the advanced settings stay open for a box without a number in range and open for a refused field", async (t) => {
   const page = await open(t);
   await openRuleEditor(page, "Plex");
   const port = field(page, "rule.localPort");
@@ -222,6 +222,12 @@ browserTest("a box without a number in range keeps the advanced settings open", 
   await port.waitFor({ state: "detached" });
   await unfold(page, zh["common.advanced"]);
   assert.equal(await port.inputValue(), "41009");
+  // The port of another rule: the save is refused, and the folded field comes into sight with the focus.
+  await port.fill("41001");
+  await fold.click();
+  await button(page, "common.save").click();
+  await focused(port);
+  assert.equal(await fold.isDisabled(), true);
 });
 
 // ---- The conclusion ----------------------------------------------------------
@@ -355,6 +361,13 @@ for (const lang of ["zh-CN", "en"]) {
             await page.getByRole("button", { name: L["wizard.title"], exact: true }).click();
             await page.getByRole("heading", { name: L["wizard.title"], exact: true }).waitFor();
             assert.deepEqual(await page.evaluate(layoutProblems), [], `add wizard ${width}px`);
+            await page.getByRole("button", { name: L["wizard.blank"], exact: true }).click();
+            await page.getByRole("heading", { name: L["rules.newTitle"], exact: true }).waitFor();
+            assert.deepEqual(await page.evaluate(layoutProblems), [], `new rule ${width}px`);
+            // Refused: every message shows by its field.
+            await page.getByRole("button", { name: L["common.save"], exact: true }).click();
+            await page.locator('[aria-invalid="true"]').first().waitFor();
+            assert.deepEqual(await page.evaluate(layoutProblems), [], `refused rule ${width}px`);
           }
           await page.close();
         }
