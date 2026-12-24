@@ -13,6 +13,7 @@ import {
   openLucky,
   openPreview,
   openRuleEditor,
+  openRules,
   otherPage,
   ready,
   saveElsewhere,
@@ -152,6 +153,17 @@ browserTest("async targets go through running and show their result", async (t) 
   await page.getByRole("button", { name: "运行检查" }).click();
   await page.getByText("固件端口转发", { exact: true }).waitFor();
   await page.getByText("警告", { exact: true }).first().waitFor();
+});
+
+browserTest("a new install offers to add the first rule", async (t) => {
+  const { page, url } = await openPreview(t, { fresh: true, enabled: false, running: false });
+  await page.goto(url);
+  await ready(page);
+  await openRules(page);
+  await page.getByRole("button", { name: zh["wizard.title"], exact: true }).click();
+  await page.getByRole("heading", { name: zh["wizard.title"], exact: true }).waitFor();
+  // Every tab renders without rules, connections or channels.
+  for (const key of Object.keys(zh).filter((k) => k.startsWith("tab."))) await clickTab(page, zh[key]);
 });
 
 browserTest("an expired login shows a banner", async (t) => {

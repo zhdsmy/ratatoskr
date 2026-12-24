@@ -552,6 +552,9 @@ export function createPreviewServer({
   longData = false,
   // What `lan_hosts` lists; an empty list is a router that knows no device.
   lanHosts = LAN_HOSTS,
+  // A new install: no rules, app connections or channels. It does not turn the
+  // plugin off; pass `enabled: false` too for the state right after an install.
+  fresh = false,
   // Tests: sees every uploaded request body.
   onUpload,
   // Tests: called when test_step or test_channel actually runs, with (target, input).
@@ -564,6 +567,12 @@ export function createPreviewServer({
   const nowSec = () => Math.floor(Date.now() / 1000);
   const started = nowSec() - 3 * 3600 - 17 * 60;
   let config = sampleConfig(longData);
+  if (fresh) {
+    config.rules = [];
+    config.apps = [];
+    config.channels = [];
+    config.notify.channels = [];
+  }
   if (webhook || webhook === "") {
     config.channels.push({
       id: "hook", name: "Webhook", type: "webhook", url: "https://hooks.example.com/ratatoskr/preview-hook", method: "POST",

@@ -111,7 +111,11 @@ const assets = [
 for (const { extension, data, limit } of assets) {
   console.log(`ratatoskr-app.${extension}: ${data.length} bytes (gzip ${gzipSync(data).length})`);
   if (data.length > limit) {
-    throw new Error(`ratatoskr-app.${extension} (${data.length} bytes) exceeds ${limit} bytes`);
+    const message = `ratatoskr-app.${extension} (${data.length} bytes) exceeds ${limit} bytes`;
+    // Work in progress may build over the budget to run its other tests: the
+    // size test still fails on it, and no release sets this.
+    if (process.env.RATATOSKR_BUDGET !== "warn") throw new Error(message);
+    console.warn(`WARNING: ${message}`);
   }
 }
 
