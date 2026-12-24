@@ -22,7 +22,8 @@ function NetReport({ report }: { report: NatReport }) {
   return (
     <div className="grid gap-3">
       <h3 className="text-sm font-medium text-kumo-strong">{report.proto.toUpperCase()}</h3>
-      {report.summary && (
+      {/* The rows below say what a result is. Only one that could not tell needs the backend's words for why. */}
+      {report.summary && report.mapping === "unknown" && (
         <p data-raw-value="true" lang="zh-CN" className="text-xs text-kumo-subtle">{report.summary}</p>
       )}
       <DetailList>

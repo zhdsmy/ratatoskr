@@ -104,6 +104,9 @@ browserTest("a network test without an answer says why and can run again", async
   assert.match(await verdict(page, "unknown").innerText(), /无法判断[^]*TCP[^]*UDP[^]*再检测一次/);
   assert.equal(await verdict(page, "yes").count(), 0);
   assert.equal(await verdict(page, "no").count(), 0);
+  // The details say why in the backend's words: the rows only read "unknown".
+  await unfold(page, "检测选项和详情");
+  await page.getByText("应答的服务器不到两台，没法判断能不能穿透。NAT 类型未定，TCP 不检测过滤方式", { exact: true }).waitFor();
   // The old result goes when the next test starts.
   await start.click();
   await page.getByText("正在检测 TCP…", { exact: true }).waitFor();
@@ -123,7 +126,8 @@ browserTest("one protocol and port can be tested; the details keep every finding
   for (const text of ["端口受限锥形（NAT3）", "203.0.113.45:41008", "访问不同服务器，公网地址不变", "只收联系过的地址和端口", "41005", "stun.example.net:3478"]) {
     await page.getByText(text, { exact: true }).first().waitFor();
   }
-  await page.getByText("公网端口对所有目标都一样，可以穿透。NAT3 端口受限锥形，按地址和端口过滤外来的连接", { exact: true }).waitFor();
+  // The rows say it all: the backend's sentence would only repeat them.
+  assert.equal(await page.getByText("公网端口对所有目标都一样，可以穿透", { exact: false }).count(), 0);
   // A full test replaces it with both protocols.
   await choose(page, zh["rule.proto"], "TCP");
   await page.getByRole("button", { name: "开始检测", exact: true }).click();

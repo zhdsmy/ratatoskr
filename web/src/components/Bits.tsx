@@ -1,7 +1,7 @@
 // Small display pieces shared by several pages.
 import { Badge } from "@cloudflare/kumo/components/badge";
 import { useApp } from "../app/context";
-import { restartedRules } from "../core/config";
+import { channelNames, restartedRules } from "../core/config";
 import { ago, formatTime, runSummary, SEVERITY_VARIANT } from "../core/format";
 import { hasKey, t, translateOr, type MessageKey } from "../i18n";
 import type { Config, EventRecord, NoticeDelivery, StepResult, UiLang } from "../core/types";
@@ -72,9 +72,13 @@ export function LevelBadge({ level }: { level: string }) {
   return <Badge variant={variant}>{translateOr(lang, "level", level)}</Badge>;
 }
 
-/** A step result's title, from the event alone: its name, else its localized type. */
+/**
+ * A step result's title, from the event alone: its name, else its localized
+ * type. The forwarding step has no name of the user's: the backend names it
+ * in Chinese, so its title is the page's own.
+ */
 export function stepTitle(step: StepResult, lang: UiLang): string {
-  if (step.name) return step.name;
+  if (step.name && step.type !== "dnat") return step.name;
   if (step.type === "dnat") return t(lang, "steptitle.dnat");
   if (step.type === "notify") return t(lang, "steptitle.notify");
   const key = `step.type.${step.type}`;
@@ -92,7 +96,7 @@ export function reasonKey(step: StepResult): MessageKey | null {
 
 /** Why a step ended as it did, from its reason code and parameters; the raw message only without a code. */
 export function StepReason({ step }: { step: StepResult }) {
-  const { t: tr } = useApp();
+  const { config, t: tr } = useApp();
   const target = step.params?.target ?? step.target ?? "";
   const kept = step.reason === "sync_failed";
   const key = reasonKey(step);
@@ -117,17 +121,17 @@ export function StepReason({ step }: { step: StepResult }) {
       )}
       {sent.length > 0 && (
         <p className="text-xs text-kumo-subtle">
-          {tr("events.sentTo")} <span data-raw-value="true">{sent.join(" · ")}</span>
+          {tr("events.sentTo")} <span data-raw-value="true">{channelNames(config, sent)}</span>
         </p>
       )}
       {!!step.params?.pending?.length && (
         <p className="text-xs text-kumo-subtle">
-          {tr("events.pendingTo")} <span data-raw-value="true">{step.params.pending.join(" · ")}</span>
+          {tr("events.pendingTo")} <span data-raw-value="true">{channelNames(config, step.params.pending)}</span>
         </p>
       )}
       {failed.map((f) => (
         <p key={f.id} className="text-xs break-words text-kumo-danger">
-          <span data-raw-value="true">{f.id}</span>
+          <span data-raw-value="true">{channelNames(config, [f.id])}</span>
           {tr("punct.colon")}
           <span data-raw-value="true" lang="zh-CN">{f.error}</span>
         </p>
@@ -187,7 +191,7 @@ function StepLine({ step, title }: { step: StepResult; title: string }) {
 }
 
 function DeliveryLine({ d }: { d: NoticeDelivery }) {
-  const { lang, t: tr } = useApp();
+  const { config, lang, t: tr } = useApp();
   const state = translateOr(lang, "delivery.state", d.state);
   const reason = d.reason ? translateOr(lang, "delivery.reason", d.reason) : "";
   return (
@@ -201,12 +205,12 @@ function DeliveryLine({ d }: { d: NoticeDelivery }) {
           {reason && <li>{reason}</li>}
           {d.merged.length > 0 && (
             <li>
-              {tr("delivery.mergedInto")} <span data-raw-value="true">{d.merged.join(" · ")}</span>
+              {tr("delivery.mergedInto")} <span data-raw-value="true">{channelNames(config, d.merged)}</span>
             </li>
           )}
           {d.channels.map((c) => (
             <li key={c.id}>
-              <span data-raw-value="true">{c.id}</span>
+              <span data-raw-value="true">{channelNames(config, [c.id])}</span>
               {tr("punct.colon")}
               {translateOr(lang, "delivery.channel", c.state)}
               {c.attempts > 0 && <> · {tr("delivery.attempts", { n: c.attempts })}</>}

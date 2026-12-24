@@ -11,6 +11,7 @@ import { CHECKBOX_RING } from "../../components/checkbox";
 import { Field, TextAreaField, TextField } from "../../components/Fields";
 import { RpcError } from "../../core/rpc";
 import type { LuckyImportReply } from "../../core/types";
+import { hasKey } from "../../i18n";
 import { LastRow, Screen } from "./AddScreen";
 
 export function LuckyImport({ onBack, onClose }: { onBack: () => void; onClose: () => void }) {
@@ -194,9 +195,14 @@ export function ReloadedNote({ reloaded }: { reloaded?: LuckyImportReply["reload
       size="sm"
       title={t("save.reloadFailed")}
       description={
-        <span data-raw-value="true" lang="zh-CN">
-          {reloaded.error || tError(new RpcError(reloaded.code ?? "unknown"))}
-        </span>
+        // The page's own text for a code it knows; the backend's Chinese only without one.
+        reloaded.code && hasKey(`err.${reloaded.code}`) ? (
+          tError(new RpcError(reloaded.code))
+        ) : (
+          <span data-raw-value="true" lang="zh-CN">
+            {reloaded.error || tError(new RpcError(reloaded.code ?? "unknown"))}
+          </span>
+        )
       }
     />
   );
