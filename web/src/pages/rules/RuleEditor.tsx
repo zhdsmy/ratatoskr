@@ -17,6 +17,7 @@ import { RpcError } from "../../core/rpc";
 import { ConfirmDialog } from "../../components/ConfirmDialog";
 import { RestartHint, StatusBadge, StepReason } from "../../components/Bits";
 import { CHECKBOX_RING } from "../../components/checkbox";
+import { HostPicker } from "../../components/HostPicker";
 import {
   Field,
   IssueList,
@@ -460,13 +461,11 @@ export function RuleEditor({
                 onChange={(mode) => set({ dnat: { ...draft.dnat, mode } })}
               />
               {draft.dnat.mode !== "none" && (
-                <TextField
+                <HostPicker
                   label={t("rule.dnatHost")}
                   value={draft.dnat.host}
                   errors={dHostErr}
-                  mono
-                  placeholder="192.168.77.10"
-                  onChange={(host) => set({ dnat: { ...draft.dnat, host: host.trim() } })}
+                  onChange={(host) => set({ dnat: { ...draft.dnat, host } })}
                 />
               )}
               {draft.dnat.mode === "fixed" && (

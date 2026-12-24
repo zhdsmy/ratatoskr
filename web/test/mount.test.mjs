@@ -1,57 +1,26 @@
 import assert from "node:assert/strict";
 import { readdir, readFile, stat } from "node:fs/promises";
 import { test } from "node:test";
-import { chromium } from "playwright-core";
-import { choose, clickTab, openPreview, ready } from "./fixture.mjs";
-
-const CJK = /[㐀-鿿　-〿＀-￯]/u;
-// Headless runs use chromium_headless_shell; probe by launching it once.
-const hasBrowser = await chromium.launch().then(
-  (b) => b.close().then(() => true),
-  () => false,
-);
-const browserTest = (name, fn) => test(name, { skip: hasBrowser ? false : "no local Playwright Chromium" }, fn);
-
-/** The element at the centre of `locator` is the locator's element or inside it (shadow root hit test). */
-function hits(locator) {
-  return locator.evaluate((el) => {
-    const r = el.getBoundingClientRect();
-    const hit = el.getRootNode().elementFromPoint(r.x + r.width / 2, r.y + r.height / 2);
-    return hit !== null && (hit === el || el.contains(hit));
-  });
-}
-
-/** A second tab on the same preview, with its own check for external requests. */
-async function otherPage(t, context, origin) {
-  const page = await context.newPage();
-  page.setDefaultTimeout(8000);
-  const external = [];
-  page.on("request", (r) => {
-    const parsed = new URL(r.url());
-    if (parsed.protocol.startsWith("http") && parsed.origin !== origin) external.push(r.url());
-  });
-  t.after(() => assert.deepEqual(external, [], `unexpected external requests: ${external.join(", ")}`));
-  return page;
-}
-
-/** Saves another notification delay from `page`: a newer config version. */
-async function saveElsewhere(page, url) {
-  await page.goto(url);
-  await ready(page);
-  await clickTab(page, "通知");
-  await page.getByLabel("中断多久后通知（分钟）", { exact: true }).fill("12");
-  await page.getByRole("button", { name: "保存", exact: true }).click();
-  await page.getByText("已保存并应用", { exact: true }).first().waitFor();
-}
-
-/** Waits until `fn` is true. */
-async function until(fn, what, ms = 8000) {
-  const end = Date.now() + ms;
-  while (!(await fn())) {
-    if (Date.now() > end) throw new Error(`timed out: ${what}`);
-    await new Promise((r) => setTimeout(r, 50));
-  }
-}
+import {
+  browserTest,
+  choose,
+  CJK,
+  clickTab,
+  closeLucky,
+  hits,
+  layoutProblems,
+  openBlankRule,
+  openLucky,
+  openPreview,
+  openRuleEditor,
+  otherPage,
+  ready,
+  saveElsewhere,
+  stepRow,
+  stepSwitches,
+  until,
+  zh,
+} from "./fixture.mjs";
 
 test("bundle stays inside the size budget", async () => {
   const dir = new URL("../dist/res/", import.meta.url);
@@ -129,8 +98,7 @@ browserTest("rule editor shows issues next to fields and saves a new rule", asyn
   const { page, url } = await openPreview(t);
   await page.goto(url);
   await ready(page);
-  await clickTab(page, "规则");
-  await page.getByRole("button", { name: "新建规则" }).click();
+  await openBlankRule(page);
   await page.getByLabel("名称", { exact: true }).fill("Web Server");
   // The ID sits in the folded Advanced section.
   assert.equal(await page.getByLabel("ID", { exact: true }).count(), 0);
@@ -198,8 +166,7 @@ browserTest("Lucky import leaves scripts behind unless asked; a script for revie
   const { page, url } = await openPreview(t, { onUpload: (_name, text) => requests.push(text), onRun: (target) => runs.push(target) });
   await page.goto(url);
   await ready(page);
-  await clickTab(page, "规则");
-  await page.getByRole("button", { name: "从 Lucky 导入" }).click();
+  await openLucky(page);
   await page.getByRole("tab", { name: "粘贴导出的 JSON", exact: true }).click();
   const scripts = page.getByRole("checkbox", { name: "同时导入回调脚本", exact: true });
   assert.equal(await scripts.isChecked(), false, "scripts stay behind by default");
@@ -216,8 +183,8 @@ browserTest("Lucky import leaves scripts behind unless asked; a script for revie
   await page.getByText("1 个脚本步骤待确认", { exact: true }).waitFor();
 
   // The second import is the newest rule.
-  const row = page.getByRole("listitem").filter({ hasText: "NAS 网页（Lucky）" }).last();
-  await row.getByRole("button", { name: "编辑", exact: true }).click();
+  await closeLucky(page);
+  await openRuleEditor(page, "NAS 网页（Lucky）", { last: true });
   const step = page.getByRole("listitem").filter({ has: page.getByRole("switch", { name: "启用步骤 Lucky 回调脚本" }) });
   await step.getByText("待确认", { exact: true }).waitFor();
   // A step waiting for review never runs, not even once by hand.
@@ -325,7 +292,7 @@ browserTest("a save queued behind another is refused, not sent with the newer ve
   assert.equal(await page.getByRole("switch", { name: "多服务器校验", exact: true }).isChecked(), true);
 });
 
-browserTest("a renamed connection and channel show their check and test after saving", async (t) => {
+browserTest("a renamed connection shows its check after saving", async (t) => {
   const { page, url } = await openPreview(t);
   await page.goto(url);
   await ready(page);
@@ -337,11 +304,20 @@ browserTest("a renamed connection and channel show their check and test after sa
   await editing().getByRole("button", { name: "检查连接", exact: true }).last().click();
   await page.getByRole("button", { name: "保存并检查", exact: true }).click();
   await page.getByRole("listitem").filter({ hasText: "群晖下载" }).first().getByText("证书不受信任", { exact: false }).first().waitFor();
+});
 
-  // The toasts of this save are still up: the next confirm must sit above them.
-  await page.getByText("已保存并应用", { exact: true }).first().waitFor();
+browserTest("a renamed channel shows its test after saving; the confirmation sits above the toasts", async (t) => {
+  const { page, url } = await openPreview(t);
+  await page.goto(url);
+  await ready(page);
   await clickTab(page, "通知");
+  // The toast of this save is still up: the next confirm must sit above it.
+  await page.getByLabel("中断多久后通知（分钟）", { exact: true }).fill("10");
+  await page.getByRole("button", { name: "保存", exact: true }).click();
+  await page.getByText("已保存并应用", { exact: true }).first().waitFor();
   await page.getByRole("listitem").filter({ hasText: "Bark 手机" }).getByRole("button", { name: "编辑", exact: true }).click();
+  // The row that holds the open editor.
+  const editing = () => page.getByRole("listitem").filter({ has: page.getByLabel("名称", { exact: true }) });
   await editing().getByLabel("名称", { exact: true }).fill("Bark 平板");
   await editing().getByRole("button", { name: "发送测试", exact: true }).click();
   const confirm = page.getByRole("button", { name: "保存并测试", exact: true });
@@ -357,8 +333,7 @@ browserTest("a refused save focuses the field that is wrong", async (t) => {
   const { page, url } = await openPreview(t);
   await page.goto(url);
   await ready(page);
-  await clickTab(page, "规则");
-  await page.getByRole("listitem").filter({ hasText: "qBittorrent" }).getByRole("button", { name: "编辑", exact: true }).click();
+  await openRuleEditor(page, "qBittorrent");
   await page.getByLabel("名称", { exact: true }).first().fill("名".repeat(66));
   await page.getByRole("button", { name: "保存", exact: true }).click();
   await page.waitForFunction(() => {
@@ -371,8 +346,7 @@ browserTest("running a step with unsaved changes asks, saves, waits for the mapp
   const { page, url } = await openPreview(t);
   await page.goto(url);
   await ready(page);
-  await clickTab(page, "规则");
-  await page.getByRole("listitem").filter({ hasText: "qBittorrent" }).getByRole("button", { name: "编辑", exact: true }).click();
+  await openRuleEditor(page, "qBittorrent");
   await page.getByRole("button", { name: "展开", exact: true }).click();
   await page.getByLabel("保活间隔（秒）", { exact: true }).fill("30");
   const action = page.getByRole("listitem").filter({ has: page.getByRole("switch", { name: "启用步骤 更新 qB 监听端口" }) });
@@ -388,8 +362,7 @@ browserTest("a new local port is announced before saving and its public port rep
   const { page, url } = await openPreview(t);
   await page.goto(url);
   await ready(page);
-  await clickTab(page, "规则");
-  await page.getByRole("listitem").filter({ hasText: "qBittorrent" }).getByRole("button", { name: "编辑", exact: true }).click();
+  await openRuleEditor(page, "qBittorrent");
   const hint = page.getByText("会重新建立 STUN 会话", { exact: false });
   assert.equal(await hint.count(), 0, "no hint without a session change");
   await page.getByLabel("本地端口", { exact: true }).fill("41011");
@@ -461,14 +434,15 @@ browserTest("a connection creates a prefilled rule", async (t) => {
   await clickTab(page, "应用");
   const qb = page.getByRole("listitem").filter({ hasText: "http://192.168.77.10:8080" }).first();
   await qb.getByRole("button", { name: "创建规则", exact: true }).click();
-  await page.getByRole("heading", { name: "新建规则" }).waitFor();
-  assert.equal(await page.getByLabel("名称", { exact: true }).inputValue(), "qBittorrent");
-  assert.equal(await page.getByLabel("局域网主机", { exact: true }).inputValue(), "192.168.77.10");
-  // The app step sits under "地址变化后执行"; an unsaved rule cannot run it yet.
-  await page.getByText("地址变化后执行", { exact: true }).waitFor();
-  await page.getByRole("switch", { name: /^启用步骤 / }).first().waitFor();
-  await page.getByRole("button", { name: "保存", exact: true }).click();
-  await page.getByText("已保存并应用", { exact: false }).first().waitFor();
+  // From here on the rule editor: its text comes from the dictionary.
+  await page.getByRole("heading", { name: zh["rules.newTitle"] }).waitFor();
+  assert.equal(await page.getByLabel(zh["rule.name"], { exact: true }).inputValue(), "qBittorrent");
+  assert.equal(await page.getByLabel(zh["rule.dnatHost"], { exact: true }).inputValue(), "192.168.77.10");
+  // The app step sits in the list of steps; an unsaved rule cannot run it yet.
+  await page.getByText(zh["rule.actions"], { exact: true }).waitFor();
+  await stepSwitches(page).first().waitFor();
+  await page.getByRole("button", { name: zh["common.save"], exact: true }).click();
+  await page.getByText(zh["save.done"], { exact: false }).first().waitFor();
 });
 
 browserTest("查看记录 opens the rule's run record and focuses its heading", async (t) => {
@@ -597,38 +571,6 @@ for (const [label, init] of [
 }
 
 // D9: nothing overflows the plugin's area, and no address or port is cut.
-function layoutProblems() {
-  const host = document.getElementById("ratatoskr-app");
-  const main = host.shadowRoot.querySelector("main");
-  const box = main.getBoundingClientRect();
-  const bad = [];
-  if (host.scrollWidth > host.clientWidth) bad.push(`host ${host.scrollWidth} > ${host.clientWidth}`);
-  if (main.scrollWidth > main.clientWidth) bad.push(`main ${main.scrollWidth} > ${main.clientWidth}`);
-  const clippers = (el) => {
-    const out = [];
-    for (let p = el.parentElement; p && p !== main; p = p.parentElement) {
-      if (getComputedStyle(p).overflowX !== "visible") out.push(p);
-    }
-    return out;
-  };
-  const describe = (el) => `<${el.tagName.toLowerCase()}> "${el.textContent.slice(0, 40)}"`;
-  for (const el of main.querySelectorAll("*")) {
-    const r = el.getBoundingClientRect();
-    // Visually hidden inputs and labels are 1 px.
-    if (r.width <= 1 || r.height <= 1) continue;
-    const scroller = clippers(el).find((p) => ["auto", "scroll"].includes(getComputedStyle(p).overflowX));
-    if (!scroller && (r.right > box.right + 1 || r.left < box.left - 1)) bad.push(`${describe(el)} leaves the page`);
-    if (el.children.length === 0 && /\d{1,3}(?:\.\d{1,3}){3}:\d{1,5}/.test(el.textContent)) {
-      if (el.scrollWidth > el.clientWidth + 1 && getComputedStyle(el).overflowX !== "visible") bad.push(`${describe(el)} is cut`);
-      for (const p of clippers(el)) {
-        const c = p.getBoundingClientRect();
-        if (r.right > c.right + 1 || r.left < c.left - 1) bad.push(`${describe(el)} is clipped by <${p.tagName.toLowerCase()}>`);
-      }
-    }
-  }
-  return [...new Set(bad)];
-}
-
 for (const lang of ["zh-CN", "en"]) {
   const L = lang === "en"
     ? { rules: "Rules", record: "Run record", edit: "Edit", plex: "Run record of Plex" }
@@ -672,8 +614,7 @@ browserTest("a step run confirmed before another page saved does not run", async
   const { page, context, origin, url } = await openPreview(t, { onRun: (target) => runs.push(target) });
   await page.goto(url);
   await ready(page);
-  await clickTab(page, "规则");
-  await page.getByRole("listitem").filter({ hasText: "qBittorrent" }).getByRole("button", { name: "编辑", exact: true }).click();
+  await openRuleEditor(page, "qBittorrent");
   const action = page.getByRole("listitem").filter({ has: page.getByRole("switch", { name: "启用步骤 更新 qB 监听端口" }) });
   await action.getByRole("button", { name: "执行一次", exact: true }).click();
   await page.getByText("执行一次「更新 qB 监听端口」？", { exact: true }).waitFor();
@@ -707,8 +648,7 @@ browserTest("a step saved and waiting for its mapping does not run once another 
     }
     await route.continue();
   });
-  await clickTab(page, "规则");
-  await page.getByRole("listitem").filter({ hasText: "qBittorrent" }).getByRole("button", { name: "编辑", exact: true }).click();
+  await openRuleEditor(page, "qBittorrent");
   await page.getByRole("button", { name: "展开", exact: true }).click();
   await page.getByLabel("保活间隔（秒）", { exact: true }).fill("30");
   const action = page.getByRole("listitem").filter({ has: page.getByRole("switch", { name: "启用步骤 更新 qB 监听端口" }) });
@@ -746,18 +686,17 @@ browserTest("a Webhook test warns before sending; cancel sends nothing", async (
   const warning = dialog.getByText("Webhook 的自定义正文没有用 {{is_test}}", { exact: false });
 
   // A notify step that reaches the Webhook.
-  await clickTab(page, "规则");
-  await page.getByRole("listitem").filter({ hasText: "qBittorrent" }).getByRole("button", { name: "编辑", exact: true }).click();
-  const step = page.getByRole("listitem").filter({ has: page.getByRole("switch", { name: "启用步骤 通知" }) });
-  await step.getByRole("button", { name: "发送测试", exact: true }).click();
+  await openRuleEditor(page, "qBittorrent");
+  const step = stepRow(page, zh["steptitle.notify"]);
+  await step.getByRole("button", { name: zh["rule.sendTest"], exact: true }).click();
   await warning.waitFor();
   await dialog.getByRole("button", { name: "取消", exact: true }).click();
   await dialog.waitFor({ state: "detached" });
   assert.deepEqual(runs, []);
-  await step.getByRole("button", { name: "发送测试", exact: true }).click();
+  await step.getByRole("button", { name: zh["rule.sendTest"], exact: true }).click();
   await warning.waitFor();
-  await dialog.getByRole("button", { name: "发送测试", exact: true }).click();
-  await step.getByText("所有渠道都已接受", { exact: false }).first().waitFor();
+  await dialog.getByRole("button", { name: zh["rule.sendTest"], exact: true }).click();
+  await step.getByText(zh["reason.sent"], { exact: false }).first().waitFor();
   assert.deepEqual(runs, ["test_step"]);
 
   // The channel's own test.
@@ -793,14 +732,13 @@ for (const body of ["", "   ", "\n\t", "{{is_test}}", "custom"]) {
     await row.getByRole("button", { name: "发送测试", exact: true }).click();
     if (body === "custom") await cancel();
     else await row.getByText("HTTP 200", { exact: true }).waitFor();
-    await clickTab(page, "规则");
-    await page.getByRole("listitem").filter({ hasText: "qBittorrent" }).getByRole("button", { name: "编辑", exact: true }).click();
-    const step = page.getByRole("listitem").filter({ has: page.getByRole("switch", { name: "启用步骤 通知" }) });
-    const test = step.getByRole("button", { name: "发送测试", exact: true });
+    await openRuleEditor(page, "qBittorrent");
+    const step = stepRow(page, zh["steptitle.notify"]);
+    const test = step.getByRole("button", { name: zh["rule.sendTest"], exact: true });
     await test.click();
     if (body === "custom") await cancel();
-    else await step.getByText("所有渠道都已接受", { exact: false }).first().waitFor();
-    await page.getByLabel("名称", { exact: true }).first().fill("draft");
+    else await step.getByText(zh["reason.sent"], { exact: false }).first().waitFor();
+    await page.getByLabel(zh["rule.name"], { exact: true }).first().fill("draft");
     await test.click();
     await cancel();
     assert.deepEqual(runs, body === "custom" ? [] : ["test_channel", "test_step"]);
@@ -838,8 +776,7 @@ browserTest("a step the daemon has not loaded yet runs once it has, without a ne
   page.on("request", (r) => r.url().endsWith("/_api/") && posts.push(r.postData() ?? ""));
   await page.goto(url);
   await ready(page);
-  await clickTab(page, "规则");
-  await page.getByRole("listitem").filter({ hasText: "qBittorrent" }).getByRole("button", { name: "编辑", exact: true }).click();
+  await openRuleEditor(page, "qBittorrent");
   const action = page.getByRole("listitem").filter({ has: page.getByRole("switch", { name: "启用步骤 更新 qB 监听端口" }) });
   await action.getByRole("button", { name: "执行一次", exact: true }).click();
   await page.getByRole("alertdialog").getByRole("button", { name: "执行一次", exact: true }).click();

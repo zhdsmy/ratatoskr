@@ -22,6 +22,14 @@ const emptyAssets = new Map([
 
 const ASYNC_TARGETS = new Set(["test_step", "doctor", "nat_check", "ssh_trust", "import_lucky", "test_channel", "app_check", "plex_link"]);
 const LAN_IP = "192.168.77.1";
+// lan.rs order: online first, then named, then by address.
+const LAN_HOSTS = [
+  { ip: "192.168.77.10", name: "NAS", online: true },
+  { ip: "192.168.77.20", name: "客厅电视盒子", online: true },
+  { ip: "192.168.77.40", name: "游戏主机", online: true },
+  { ip: "192.168.77.55", name: "", online: true },
+  { ip: "192.168.77.30", name: "书房打印机", online: false },
+];
 const PUBLIC_IP = "203.0.113.45";
 const DEFAULT_STUN = [
   "stun.example.net:3478",
@@ -542,6 +550,8 @@ export function createPreviewServer({
   lifeBusy = false,
   // Names at their length limit, for layout tests.
   longData = false,
+  // What `lan_hosts` lists; an empty list is a router that knows no device.
+  lanHosts = LAN_HOSTS,
   // Tests: sees every uploaded request body.
   onUpload,
   // Tests: called when test_step or test_channel actually runs, with (target, input).
@@ -1078,6 +1088,7 @@ export function createPreviewServer({
         summary: proto === "udp" ? "映射与目标无关，过滤与地址和端口有关：端口受限锥形 NAT。" : "TCP 只检测映射行为。",
       };
     },
+    lan_hosts: () => ({ hosts: clone(lanHosts) }),
     ssh_keygen: (input) => {
       if (pubkey && !input?.force) throw new BackendError("已有密钥；重新生成需要确认");
       pubkey = `ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAI${fakeKey(Date.now() % 100000)} ratatoskr@router`;

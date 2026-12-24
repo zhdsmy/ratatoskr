@@ -17,7 +17,7 @@ import { RpcError } from "../core/rpc";
 import { APP_TYPES, type App, type AppCheck, type AppType, type Issue, type LoadData, type PlexLinkReply, type PlexPin } from "../core/types";
 import { AppEditor } from "./apps/AppEditor";
 import { AppGuide, PermissionNote, permKey, type CheckState, type LinkState } from "./apps/AppGuide";
-import { ReloadedNote } from "./RulesPage";
+import { ReloadedNote } from "./rules/LuckyImport";
 
 type Mode = "guide" | "edit";
 

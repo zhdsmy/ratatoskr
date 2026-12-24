@@ -522,6 +522,15 @@ export interface NatReport {
   summary: string;
 }
 
+/** One device on the LAN (ui-rpc.md `lan_hosts`, lan.rs `Host`). */
+export interface LanHost {
+  ip: string;
+  /** Empty when the router knows no name for the device. */
+  name: string;
+  /** In the ARP table now. */
+  online: boolean;
+}
+
 export interface LuckyImportReply {
   imported: string[];
   skipped: Array<{ name: string; reason: string }>;
