@@ -1,12 +1,20 @@
 // What the screens of the add wizard share: the card, the choices, the last
 // row, and saving the rule a screen put together.
-import { useEffect, useRef, useState, type ReactNode } from "react";
+import { useState, type ReactNode } from "react";
 import { Button } from "@cloudflare/kumo/components/button";
 import { useApp } from "../../app/context";
 import { IssueList, useErrorFocus } from "../../components/Fields";
 import { SectionCard } from "../../components/SectionCard";
 import { fieldIssues, issuesUnder } from "../../core/config";
 import type { Issue, Rule } from "../../core/types";
+
+/** The ref of a box that just opened: its heading takes the focus. */
+function focusHeading(box: HTMLElement | null) {
+  const heading = box?.querySelector("h2");
+  if (!heading) return;
+  heading.tabIndex = -1;
+  heading.focus();
+}
 
 /** One screen: its heading takes the focus when it opens, and `leave` leaves the wizard. */
 export function Screen({
@@ -23,16 +31,9 @@ export function Screen({
   children: ReactNode;
 }) {
   const { t } = useApp();
-  const box = useRef<HTMLDivElement>(null);
-  useEffect(() => {
-    const heading = box.current?.querySelector("h2");
-    if (!heading) return;
-    heading.tabIndex = -1;
-    heading.focus();
-  }, []);
   return (
     // A grid of one column: something wide scrolls in place, whatever holds the wizard.
-    <div ref={box} className="grid grid-cols-1">
+    <div ref={focusHeading} className="grid grid-cols-1">
       <SectionCard
         title={title}
         description={description}

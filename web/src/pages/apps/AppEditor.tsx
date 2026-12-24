@@ -89,7 +89,8 @@ export function AppEditor({
   const [auth, setAuth] = useState<AppAuth>(initialAuth);
   const isNew = initial.$orig === undefined;
   const dirty = isNew || differs(draft, initial) || clear.size > 0 || auth !== initialAuth;
-  const dirtyId = `app:${initial.$key ?? initial.id}`;
+  // Whatever takes the wizard's place asks about "add-wizard".
+  const dirtyId = guided ? "add-wizard" : `app:${initial.$key ?? initial.id}`;
   useEffect(() => {
     setDirty(dirtyId, dirty);
     return () => setDirty(dirtyId, false);

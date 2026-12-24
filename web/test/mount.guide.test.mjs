@@ -363,6 +363,31 @@ browserTest("a configuration changed elsewhere: the wizard keeps the form and as
   assert.deepEqual(asked, [zh["dirty.confirm"], zh["dirty.confirm"]]);
 });
 
+browserTest("another page that opens a rule asks before it replaces a form of the wizard", async (t) => {
+  const { page } = await open(t);
+  const create = async (answer) => {
+    await clickTab(page, zh["tab.apps"]);
+    const asked = page.waitForEvent("dialog", { timeout: 8000 }).then((d) => d[answer]());
+    await button(page, "创建规则").first().click();
+    await asked;
+  };
+  await openAddWizard(page);
+  await choice(page, "其他设备或服务").click();
+  const port = page.getByLabel("设备上的端口", { exact: true });
+  await port.fill("5000");
+  await create("dismiss");
+  assert.equal(await port.inputValue(), "5000");
+  await button(page, "返回").click();
+  await choice(page, "qBittorrent").click();
+  await choice(page, "新建连接").click();
+  const address = page.getByLabel(zh["conn.url"], { exact: true });
+  await address.fill("http://192.168.77.40:8080");
+  await create("dismiss");
+  assert.equal(await address.inputValue(), "http://192.168.77.40:8080");
+  await create("accept");
+  await page.getByRole("heading", { name: zh["rules.newTitle"], exact: true }).waitFor();
+});
+
 browserTest("the wizard hands what was filled in to the full editor", async (t) => {
   const { page } = await open(t);
   await openAddWizard(page);
