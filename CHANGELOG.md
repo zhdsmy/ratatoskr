@@ -15,7 +15,7 @@ All notable changes are listed here. Versions follow [Semantic Versioning](https
   service. Importing from Lucky and an empty rule are there too.
 - While there are no rules, the overview guides you through checking the
   network, adding the first rule and enabling the plugin.
-- The network check ends with a conclusion: whether your network allows
+- The network test ends with a conclusion: whether your network allows
   this, for TCP and UDP separately. It says nothing about reaching a device
   from the internet; try that from a phone on mobile data.
 - The overview says in one line whether everything is fine. If not, it lists
@@ -44,7 +44,7 @@ All notable changes are listed here. Versions follow [Semantic Versioning](https
   host appears once there is a key to log in with.
 - Apps tab: a connection names the rule that uses it, and a connection's ID,
   check interval and certificate fields are folded.
-- Diagnostics tab: the network check comes first. The environment check
+- Diagnostics tab: the network test comes first. The environment check
   starts with how many items need attention, lists those first and folds the
   rest.
 - The page, the notifications and the messages use the same plain words, for

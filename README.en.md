@@ -44,7 +44,7 @@ check on the Diagnostics tab tells you.
 - **Sync history**: a rule's details show what each step of a sync did, how
   it ended and whether the notifications arrived, with the reason when
   something failed.
-- **Diagnostics**: the network check says whether your network allows this,
+- **Diagnostics**: the network test says whether your network allows this,
   for TCP and UDP separately. The environment check finds port conflicts, a
   firewall that does not allow forwarding and the like. The log is here too.
 
