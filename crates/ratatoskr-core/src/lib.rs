@@ -8,6 +8,7 @@ pub mod ctl;
 pub mod daemon;
 pub mod diag;
 pub mod fw;
+pub mod lan;
 pub mod log;
 pub mod maint;
 pub mod notice;

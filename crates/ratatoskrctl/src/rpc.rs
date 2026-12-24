@@ -335,6 +335,10 @@ fn handle(paths: &Paths, target: &str, input: &Value, progress: &dyn Fn(Value)) 
             serde_json::to_value(diag::doctor(&SystemRunner, paths, running(paths))).map_err(|e| e.to_string().into())
         }
         "nat_check" => nat_check(paths, args(input)?),
+        "lan_hosts" => {
+            args::<NoArgs>(input)?;
+            Ok(json!({"hosts": ratatoskr_core::lan::hosts(&SystemRunner)}))
+        }
         "logs" => {
             let n = args::<LinesArg>(input)?.lines.unwrap_or(200).min(2000);
             Ok(json!({"lines": ratatoskr_core::log::tail(&paths.log(), n)}))
@@ -907,6 +911,11 @@ mod tests {
         assert_eq!(e.code, "bad_request");
         let e = handle(&p, "nope", &Value::Null, &|_| {}).unwrap_err();
         assert_eq!(e.code, "bad_request");
+        let e = handle(&p, "lan_hosts", &json!({"subnet": "x"}), &|_| {}).unwrap_err();
+        assert_eq!(e.code, "bad_request");
+        // Whatever this machine has, the reply is a list.
+        let out = handle(&p, "lan_hosts", &Value::Null, &|_| {}).unwrap();
+        assert!(out["hosts"].is_array(), "{out}");
         std::fs::remove_dir_all(p.ksroot.parent().unwrap()).unwrap();
     }
 

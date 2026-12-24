@@ -72,6 +72,7 @@
 | `inspect_step` | s | `{"rule": id, "step": id}` | `{"script": string, "review": bool, "config_version": string}`：脚本步骤的脚本原文，已知的已存秘密替换为 `***`。这是页面读到脚本原文的唯一途径，见 §3「`load`」。不是脚本步骤时返回 `bad_request`，步骤不存在时返回 `no_step` |
 | `doctor` | a | 无 | `[Check]` |
 | `nat_check` | a | `{"proto": "udp" \| "tcp", "port": n}`（都可省略；`port` 为 0 或省略表示随机端口） | `NatReport`，见下文 |
+| `lan_hosts` | s | 无 | `{"hosts": [LanHost]}`，见下文。只读 |
 | `ssh_keygen` | s | `{"force": bool}` | `{"pubkey": string}` |
 | `ssh_import` | s | `{"key_b64": base64}` 或 `{"key": 私钥文本}`，二选一 | `{"pubkey": string}`，见下文 |
 | `ssh_trust` | a | `{"target": "user@host", "port": n, "fingerprint": "SHA256:…"}`（`port` 默认 22；`fingerprint` 省略时只读取主机密钥） | 见下文 |
@@ -244,6 +245,17 @@
 - TCP 检测用端口 0 时，先占住一个本地端口，所有服务器都从这个端口发出。
 - 本机错误（端口被占用、接口不存在）在 `summary` 里写明，不当作网络结论。
 - 没有配置 WAN 接口且读不了 nvram 时，不检测，返回错误。
+
+### `lan_hosts`
+
+页面的「选择设备」用它列出局域网里的设备。`LanHost` 是 `{"ip": "192.168.77.10", "name": "nas", "online": true}`。
+
+- 设备来自三处的并集：`/proc/net/arp` 里 LAN 网桥（nvram `lan_ifname`，读不到时按 `br0`）上的完整条目（`online` 为 true）、dnsmasq 租约 `/var/lib/misc/dnsmasq.leases`、nvram `dhcp_staticlist` 的保留地址。只在后两处出现的设备 `online` 为 false。
+- `name` 按顺序取第一个非空的：用户在固件里起的名字（nvram `custom_clientlist`）、租约或保留地址的主机名、networkmap 的名称（`/jffs/nmp_cl_json.js`）。都没有时为空字符串。名称去掉控制字符，最长 64 个字符。
+- 租约或保留地址记的 MAC 和 ARP 表里占着这个地址的 MAC 不同时，不用它的主机名。
+- 只列能当转发目标的地址：私有 IPv4，在 `lan_ipaddr`/`lan_netmask` 的网段内（读不到时不按网段筛），不含路由器自己、网络地址和广播地址。
+- 顺序：在线的在前，其次有名称的，再按地址。最多 128 台。回复不含 MAC。
+- 从不报错：某个来源读不到就当它是空的，列表为空时页面仍然可以手动填写地址。
 
 ### `ssh_keygen` 和 `ssh_import`
 
@@ -419,6 +431,7 @@
 | `Status` `RuleStatus` `LiveRule` `FwStatus` `PersistStatus` `Quorum` `AppStatus` `NoticeStatus` `Delivery` `Started` | `crates/ratatoskr-core/src/daemon.rs` |
 | `EventRecord` `StepResult` `Mapping` `ChannelDelivery` `Incident` `PendingNote` | `crates/ratatoskr-core/src/state.rs` |
 | `Check` `NatReport` | `crates/ratatoskr-core/src/diag.rs` |
+| `LanHost`（`lan::Host`） | `crates/ratatoskr-core/src/lan.rs` |
 | `Refused`（`test_step` 的拒绝） | `crates/ratatoskr-core/src/pipeline.rs` |
 | `Rev`（`config.rev`） | `crates/ratatoskr-core/src/config.rs` |
 | 安装锁、配置备份和恢复、遗留请求文件清理 | `crates/ratatoskr-core/src/maint.rs` |
