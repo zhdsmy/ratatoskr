@@ -85,9 +85,18 @@ const facts = ({ name, enabled, proto, local_port, dnat, steps }) =>
 browserTest("the network test gives a verdict per protocol and what to do next", async (t) => {
   const { page, requests } = await open(t, { nat: { tcp: "independent", udp: "dependent" } });
   await clickTab(page, zh["tab.diagnostics"]);
+  // Hold the second call, the UDP one, on its way to the router: its running
+  // state lasts until the test has seen it, however soon the result is there.
+  const gate = Promise.withResolvers();
+  let calls = 0;
+  await page.route("**/_api/", async (route) => {
+    if (route.request().postData()?.includes(":nat_check:") && ++calls === 2) await gate.promise;
+    await route.continue();
+  });
   await page.getByRole("button", { name: "开始检测", exact: true }).click();
   await page.getByText("正在检测 TCP…", { exact: true }).waitFor();
   await page.getByText("正在检测 UDP…", { exact: true }).waitFor();
+  gate.resolve();
   await verdict(page, "no").waitFor();
   assert.match(await verdict(page, "yes").innerText(), /可以穿透[^]*TCP[^]*手机流量/);
   assert.doesNotMatch(await verdict(page, "yes").innerText(), /UDP/);
