@@ -157,8 +157,16 @@ browserTest("async targets go through running and show their result", async (t) 
   await page.goto(url);
   await ready(page);
   await clickTab(page, zh["tab.diagnostics"]);
+  // Hold the call on its way to the router: the running state lasts until the
+  // test has seen it, however soon the result is there.
+  const gate = Promise.withResolvers();
+  await page.route("**/_api/", async (route) => {
+    if (route.request().postData()?.includes(":doctor:")) await gate.promise;
+    await route.continue();
+  });
   await page.getByRole("button", { name: "运行检查" }).click();
   await page.getByText("正在检查…", { exact: true }).waitFor();
+  gate.resolve();
   await page.getByText("路由器自带的端口转发", { exact: true }).waitFor();
   await page.getByText("警告", { exact: true }).first().waitFor();
 });
