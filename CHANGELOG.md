@@ -4,6 +4,8 @@ All notable changes are listed here. Versions follow [Semantic Versioning](https
 
 ## [Unreleased]
 
+## [0.6.1] - 2026-12-25
+
 ### Fixed
 
 - A probe round always has time to ask the next server when one does not
@@ -625,7 +627,8 @@ Not published; these changes were first released in 0.5.1.
   install and upgrade that keep the configuration and roll back on failure,
   uninstall, watchdog.
 
-[Unreleased]: https://github.com/zhdsmy/ratatoskr/compare/v0.6.0...HEAD
+[Unreleased]: https://github.com/zhdsmy/ratatoskr/compare/v0.6.1...HEAD
+[0.6.1]: https://github.com/zhdsmy/ratatoskr/compare/v0.6.0...v0.6.1
 [0.6.0]: https://github.com/zhdsmy/ratatoskr/compare/v0.5.2...v0.6.0
 [0.5.2]: https://github.com/zhdsmy/ratatoskr/compare/v0.5.1...v0.5.2
 [0.5.1]: https://github.com/zhdsmy/ratatoskr/compare/v0.4.1...v0.5.1
