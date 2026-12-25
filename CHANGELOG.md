@@ -4,6 +4,23 @@ All notable changes are listed here. Versions follow [Semantic Versioning](https
 
 ## [Unreleased]
 
+### Fixed
+
+- A probe round always has time to ask the next server when one does not
+  answer: at least one probe timeout for each answer it needs and one more
+  (9 s with the defaults). Since 0.5.0 a round ended at the next keepalive
+  with one probe timeout as its minimum. A rule whose keepalive interval was
+  no longer than its probe timeout therefore had one timeout for the whole
+  round, and every time one of the first servers in the list did not
+  answer, the log read "探测失败" and, a few seconds later, "STUN 已恢复".
+  Rules with longer intervals were hit when a round began shortly before a
+  keepalive. A keepalive can now be up to two probe timeouts later than
+  before.
+
+### Changed
+
+- A round that runs out of time names the servers that did not answer.
+
 ## [0.6.0] - 2026-12-25
 
 ### Added

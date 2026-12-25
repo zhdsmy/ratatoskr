@@ -78,11 +78,20 @@ pub trait Transport {
     fn keepalive(&mut self, budget: &Budget<'_>) -> Ka;
 }
 
-/// The deadline of a round: the next keepalive, but at least one probe
-/// timeout and at most [`ROUND_PROBES`] of them from now.
-fn round_deadline(until: Instant, timeout: Duration) -> Instant {
+/// The deadline of a round: the next keepalive, but at least `floor` probe
+/// timeouts and at most [`ROUND_PROBES`] of them from now.
+fn round_deadline(until: Instant, timeout: Duration, floor: u32) -> Instant {
     let now = Instant::now();
-    until.max(now + timeout).min(now + timeout.saturating_mul(ROUND_PROBES))
+    until
+        .max(now + timeout.saturating_mul(floor))
+        .min(now + timeout.saturating_mul(ROUND_PROBES))
+}
+
+/// The probe timeouts a probe round always gets, however soon the next
+/// keepalive is due: one for each answer it needs and one more, so a server
+/// that never answers cannot end the round before the next ones are asked.
+fn probe_floor(need: usize) -> u32 {
+    u32::try_from(need.saturating_add(1)).map_or(ROUND_PROBES, |n| n.min(ROUND_PROBES))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -208,7 +217,12 @@ fn accept(r: Round, need: usize) -> Result<Mapped, String> {
         });
     }
     if r.cut {
-        return Err("这一轮没能在时限内查出公网地址，稍后重试".into());
+        let why = failures(&r);
+        return Err(if why.is_empty() {
+            "这一轮没能在时限内查出公网地址，稍后重试".into()
+        } else {
+            format!("这一轮没能在时限内查出公网地址（{}），稍后重试", why.join("；"))
+        });
     }
     if r.inconsistent() {
         return Err(
@@ -227,17 +241,21 @@ fn accept(r: Round, need: usize) -> Result<Mapped, String> {
             "只有 {answered} 台 STUN 服务器应答，至少要 {need} 台的结果一致"
         ));
     }
-    let why: Vec<String> = r
-        .attempts
-        .iter()
-        .take(3)
-        .filter_map(|a| a.result.as_ref().err().map(|e| format!("{}：{e}", a.server)))
-        .collect();
+    let why = failures(&r);
     if why.is_empty() {
         Err("没有可以查询公网地址的 STUN 服务器".into())
     } else {
         Err(format!("查询公网地址的 STUN 服务器都没有应答（{}）", why.join("；")))
     }
+}
+
+/// Why the first servers of a round gave no mapping, one entry per server.
+fn failures(r: &Round) -> Vec<String> {
+    r.attempts
+        .iter()
+        .take(3)
+        .filter_map(|a| a.result.as_ref().err().map(|e| format!("{}：{e}", a.server)))
+        .collect()
 }
 
 pub struct TcpTransport {
@@ -406,7 +424,7 @@ impl Transport for TcpTransport {
             timeout: self.timeout,
         };
         let budget = Budget {
-            deadline: round_deadline(budget.deadline, self.timeout),
+            deadline: round_deadline(budget.deadline, self.timeout, probe_floor(self.need)),
             halt: budget.halt,
         };
         accept(probe::round(&mut prober, &self.servers, self.need, &budget), self.need)
@@ -417,7 +435,7 @@ impl Transport for TcpTransport {
         // connection's ping, then every host's resolution, connect and
         // HEAD share it, each host at most one timeout of it. However many
         // hosts hang, the round ends by it.
-        let deadline = round_deadline(budget.deadline, self.timeout);
+        let deadline = round_deadline(budget.deadline, self.timeout, 1);
         let mut last = "没有填写保活（keepalive）主机".to_owned();
         if let Some((stream, host)) = &mut self.conn {
             match ping(stream, host, deadline.min(Instant::now() + self.timeout)) {
@@ -492,7 +510,7 @@ impl Transport for UdpTransport {
         let sock = self.sock()?;
         let mut prober = UdpProber { sock, timeout };
         let budget = Budget {
-            deadline: round_deadline(budget.deadline, timeout),
+            deadline: round_deadline(budget.deadline, timeout, probe_floor(need)),
             halt: budget.halt,
         };
         let round = probe::round(&mut prober, &servers, need, &budget);
@@ -1038,9 +1056,89 @@ mod tests {
     fn round_deadlines_are_bounded() {
         let now = Instant::now();
         let t = Duration::from_secs(2);
-        let soon = round_deadline(now, t);
+        let soon = round_deadline(now, t, 1);
         assert!(soon >= now + t, "at least one probe");
-        let far = round_deadline(now + Duration::from_secs(3600), t);
+        assert!(soon <= Instant::now() + t);
+        let room = round_deadline(now, t, 3);
+        assert!(room >= now + t * 3, "at least the probes asked for");
+        let far = round_deadline(now + Duration::from_secs(3600), t, 3);
         assert!(far <= Instant::now() + t * ROUND_PROBES);
+    }
+
+    /// A TCP STUN server on localhost that tells everyone `mapped`.
+    fn tcp_stun_server(mapped: SocketAddrV4) -> String {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        std::thread::spawn(move || {
+            for s in listener.incoming() {
+                let Ok(mut s) = s else { return };
+                let mut req = [0u8; 20];
+                if s.read_exact(&mut req).is_err() {
+                    continue;
+                }
+                let mut resp = vec![0x01, 0x01, 0, 12];
+                resp.extend_from_slice(&req[4..20]);
+                resp.extend_from_slice(&[0, 0x20, 0, 8, 0, 1]);
+                resp.extend_from_slice(&(mapped.port() ^ 0x2112).to_be_bytes());
+                resp.extend_from_slice(&(u32::from(*mapped.ip()) ^ 0x2112_A442).to_be_bytes());
+                let _ = s.write_all(&resp);
+            }
+        });
+        addr
+    }
+
+    /// The next keepalive is due at once, as it is when the keepalive
+    /// interval is no longer than the probe timeout. A round still outlasts
+    /// one server that never answers and asks the next ones.
+    #[test]
+    fn one_silent_server_does_not_end_a_round() {
+        use std::sync::Arc;
+        use std::sync::atomic::AtomicBool;
+        let timeout = Duration::from_millis(200);
+        let mapped = SocketAddrV4::new([203, 0, 113, 5].into(), 41000);
+        // Takes the connection and never answers.
+        let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let servers = vec![
+            silent.local_addr().unwrap().to_string(),
+            tcp_stun_server(mapped),
+            tcp_stun_server(mapped),
+        ];
+        let mut tcp = TcpTransport::new(Bind::default(), servers.clone(), vec![], 2, timeout);
+        let m = tcp.round(&Budget::until(Instant::now())).unwrap();
+        assert_eq!((m.addr, m.servers.as_slice()), (mapped, &servers[1..]));
+
+        let (off, on) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(true)));
+        let servers = vec![udp_server(off), udp_server(Arc::clone(&on)), udp_server(on)];
+        let mut udp = UdpTransport::new(Bind::default(), servers.clone(), 2, timeout);
+        let m = udp.round(&Budget::until(Instant::now())).unwrap();
+        assert_eq!(m.servers, servers[1..]);
+    }
+
+    /// A round that ran out of time says which servers used it up.
+    #[test]
+    fn a_cut_round_names_the_servers_that_did_not_answer() {
+        let cut = |attempts| Round {
+            mapped: None,
+            agreeing: vec![],
+            attempts,
+            cut: true,
+            endpoints: 1,
+        };
+        let e = accept(
+            cut(vec![probe::Attempt {
+                server: "stun.example.net:3478".into(),
+                result: Err(probe::ProbeError::Timeout),
+            }]),
+            2,
+        )
+        .unwrap_err();
+        assert_eq!(
+            e,
+            "这一轮没能在时限内查出公网地址（stun.example.net:3478：超时），稍后重试"
+        );
+        assert_eq!(
+            accept(cut(vec![]), 2).unwrap_err(),
+            "这一轮没能在时限内查出公网地址，稍后重试"
+        );
     }
 }
