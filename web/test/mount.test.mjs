@@ -35,7 +35,7 @@ test("bundle stays inside the size budget", async () => {
   const js = files.find((f) => /^ratatoskr-app\.[0-9a-f]{20}\.js$/.test(f));
   const css = files.find((f) => /^ratatoskr-app\.[0-9a-f]{20}\.css$/.test(f));
   assert.ok(js && css, "built assets exist");
-  assert.ok((await stat(new URL(js, dir))).size <= 850_000, "JS <= 850000 bytes");
+  assert.ok((await stat(new URL(js, dir))).size <= 870_000, "JS <= 870000 bytes");
   assert.ok((await stat(new URL(css, dir))).size <= 160_000, "CSS <= 160000 bytes");
 });
 

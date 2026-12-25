@@ -62,6 +62,7 @@ All notable changes are listed here. Versions follow [Semantic Versioning](https
 - Messages from the daemon, the installer and the uninstaller say what
   happened and what to do next, and the plugin's entry in the software
   center says in one sentence what it is for.
+- The page script budget is 870 KB (was 850 KB).
 
 ### Fixed
 
